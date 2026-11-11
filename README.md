@@ -19,12 +19,13 @@ mdBook installed, run `mdbook build` or `mdbook serve --open` to read locally.
 | [macOS](drivers/macos/) | Black-box Accessibility driver for macOS apps | Swift / macOS |
 | [iOS](drivers/ios/) | Black-box XCTest automation through a separate WebDriverAgent runner | Swift / Xcode |
 | [Rune](drivers/rune/) | Opt-in grey-box Rune runtime, input and offscreen rendering | Rust / Rune |
+| [Linux](drivers/linux/) | Black-box AT-SPI / Hyprland input, journals and disposable-VM control | Rust / Linux |
 
 For an optional Nix environment, enter a shell from the repository root with
 `nix develop .#flutter`, `nix develop .#android`, `nix develop .#macos`, or
 `nix develop .#ios`. Run project commands from the corresponding `drivers/`
-directory. For Rune on Linux, use
-`nix develop .#rune`. Direnv selects the shell when you enter a driver directory.
+directory. On Linux, use `nix develop .#linux` or `nix develop .#rune`.
+Direnv selects the shell when you enter a driver directory.
 
 The framework-independent [Swift RPC SDK](lib/swift/) is shared by Swift
 drivers. Build it with `swift build` from `lib/swift/`, or use the optional
