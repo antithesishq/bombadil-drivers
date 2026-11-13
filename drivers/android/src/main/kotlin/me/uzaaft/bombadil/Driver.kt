@@ -8,8 +8,10 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
+import java.io.FileDescriptor
+import java.io.FileOutputStream
+import java.io.OutputStream
 import java.time.Instant
-import java.util.Base64
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
@@ -84,7 +86,7 @@ sealed interface BombadilMessage {
 
 /**
  * Runs [driver] for one Bombadil session, reading Bombadil's messages
- * with [readLine] and writing the driver's with [writeLine] (stdin and
+ * with [readLine] and writing the driver's to [output] (stdin and
  * stdout by default), until Bombadil terminates it or closes the input.
  *
  * Errors from the driver are reported to Bombadil and rethrown. Log to
@@ -93,21 +95,26 @@ sealed interface BombadilMessage {
 fun runDriver(
     driver: BombadilDriver,
     readLine: () -> String? = ::readlnOrNull,
-    writeLine: (String) -> Unit = { println(it); System.out.flush() },
+    output: OutputStream = FileOutputStream(FileDescriptor.out),
 ) {
-    fun send(message: JsonObject) = writeLine(message.toString())
+    fun send(message: JsonObject, screenshot: ByteArray? = null) {
+        output.write((message.toString() + "\n").toByteArray(Charsets.UTF_8))
+        screenshot?.let { output.write(it) }
+        output.flush()
+    }
     var lastTimestampUs = Long.MIN_VALUE
     fun state(result: StateResult, initial: Boolean = false) {
         require(!initial || result.notApplied == null) { "initial state cannot have not_applied" }
         lastTimestampUs = maxOf(lastTimestampUs, result.timestampUs)
+        val screenshot = driver.screenshotPng()
         send(buildJsonObject {
             put("type", "state")
             put("state", result.state)
             put("settled", result.settled)
             result.notApplied?.let { put("not_applied", it) }
             put("timestamp_us", lastTimestampUs)
-            driver.screenshotPng()?.let { put("screenshot_png", Base64.getEncoder().encodeToString(it)) }
-        })
+            screenshot?.let { put("screenshot_png_bytes", it.size) }
+        }, screenshot)
     }
 
     send(buildJsonObject {

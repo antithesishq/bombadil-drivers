@@ -9,7 +9,11 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.long
 import kotlinx.serialization.json.put
+import java.awt.image.BufferedImage
+import java.io.ByteArrayOutputStream
+import javax.imageio.ImageIO
 import kotlin.test.Test
+import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
@@ -36,20 +40,40 @@ class FakeDriver : BombadilDriver {
 class DriverTest {
     private fun session(driver: BombadilDriver, input: List<String>, output: MutableList<String>) {
         val lines = input.iterator()
-        runDriver(driver, { if (lines.hasNext()) lines.next() else null }, { output += it })
+        val bytes = ByteArrayOutputStream()
+        try {
+            runDriver(driver, { if (lines.hasNext()) lines.next() else null }, bytes)
+        } finally {
+            output += bytes.toString(Charsets.UTF_8).lineSequence().filter { it.isNotEmpty() }.toList()
+        }
     }
 
     @Test
     fun attachesScreenshotsToTheirStates() {
         val fake = FakeDriver()
+        val png = ByteArrayOutputStream().also {
+            ImageIO.write(BufferedImage(1, 1, BufferedImage.TYPE_INT_ARGB), "png", it)
+        }.toByteArray()
+        assertContentEquals(byteArrayOf(137.toByte(), 80, 78, 71, 13, 10, 26, 10), png.copyOf(8))
+        assertTrue(png.any { it < 0 } && png.any { it == 0.toByte() })
         val driver = object : BombadilDriver by fake {
-            override fun screenshotPng() = byteArrayOf(137.toByte(), 80, fake.applied.size.toByte(), 255.toByte())
+            override fun screenshotPng() = if (fake.applied.isEmpty()) png else null
         }
-        val output = mutableListOf<String>()
-        session(driver, listOf("""{"type":"apply_action","action":"Back"}"""), output)
-        val states = output.drop(1).map { Json.parseToJsonElement(it).jsonObject }
-        assertEquals(listOf("iVAA/w==", "iVAB/w=="), states.map { it["screenshot_png"]!!.jsonPrimitive.content })
-        assertEquals(Json.parseToJsonElement("""{"applied":1}"""), states.last()["state"])
+        val flushed = mutableListOf<ByteArray>()
+        val output = object : ByteArrayOutputStream() {
+            override fun flush() { flushed += toByteArray() }
+        }
+        val input = listOf("""{"type":"apply_action","action":"Back"}""").iterator()
+        runDriver(driver, { if (input.hasNext()) input.next() else null }, output)
+        val hello = """{"type":"hello","protocol":0,"name":"fake"}""" + "\n"
+        val first = """{"type":"state","state":{"applied":0},"settled":true,"timestamp_us":1000000,"screenshot_png_bytes":${png.size}}""" + "\n"
+        val next = """{"type":"state","state":{"applied":1},"settled":true,"timestamp_us":1000001}""" + "\n"
+        val throughPayload = (hello + first).toByteArray(Charsets.UTF_8) + png
+        assertContentEquals(throughPayload + next.toByteArray(Charsets.UTF_8), output.toByteArray())
+        assertEquals(3, flushed.size)
+        assertContentEquals(hello.toByteArray(Charsets.UTF_8), flushed[0])
+        assertContentEquals(throughPayload, flushed[1])
+        assertContentEquals(output.toByteArray(), flushed[2])
     }
 
     @Test
@@ -155,7 +179,7 @@ class DriverTest {
         assertEquals(listOf(true, false), states.map { it.getValue("settled").jsonPrimitive.boolean })
         assertTrue("not_applied" !in states.first())
         assertEquals(JsonPrimitive("no matching node"), states.last()["not_applied"])
-        assertTrue(states.all { it["state"] == appState && "screenshot_png" !in it })
+        assertTrue(states.all { it["state"] == appState && "screenshot_png" !in it && "screenshot_png_bytes" !in it })
     }
 
     @Test
