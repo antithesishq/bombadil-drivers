@@ -570,7 +570,7 @@ public final class MacAppDriver: BombadilDriver {
         defer { profile("screenshot", since: started) }
         func omitted(_ reason: String) -> Data? {
             if screenshotDiagnostic != reason {
-                log("screenshot_png omitted: \(reason)")
+                log("PNG screenshot omitted: \(reason)")
                 screenshotDiagnostic = reason
             }
             return nil
