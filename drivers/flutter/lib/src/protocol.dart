@@ -61,7 +61,7 @@ class State extends DriverMessage {
     'settled': settled,
     if (notApplied case final reason?) 'not_applied': reason,
     if (timestampUs case final timestamp?) 'timestamp_us': timestamp,
-    if (screenshotPng case final bytes?) 'screenshot_png': base64Encode(bytes),
+    if (screenshotPng case final bytes?) 'screenshot_png_bytes': bytes.length,
   };
 
   @override

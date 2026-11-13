@@ -5,6 +5,10 @@ import 'dart:io';
 import 'package:bombadil_flutter/bombadil_flutter.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+// PNG signature followed by bytes that must not pass through a text encoder
+// or newline-delimited parser.
+const screenshot = [137, 80, 78, 71, 13, 10, 26, 10, 0, 255, 128, 13, 10];
+
 class FakeDriver implements BombadilDriver {
   final applied = <Object?>[];
   var stopped = false;
@@ -27,7 +31,7 @@ class FakeDriver implements BombadilDriver {
 
   @override
   Future<List<int>?> screenshotPng() async =>
-      capture ? [137, 80, applied.length, 255] : null;
+      capture ? [...screenshot, applied.length] : null;
 
   @override
   Future<void> stop() async => stopped = true;
@@ -37,14 +41,12 @@ class FakeDriver implements BombadilDriver {
 /// error it failed with.
 Future<(List<Object?>, Object?)> session(
   BombadilDriver driver,
-  List<String> input,
-) async {
+  List<String> input, {
+  List<int>? wire,
+}) async {
   final output = StreamController<List<int>>();
-  final sent = output.stream
-      .transform(utf8.decoder)
-      .transform(const LineSplitter())
-      .map(jsonDecode)
-      .toList();
+  final bytes = wire ?? <int>[];
+  final collected = output.stream.forEach(bytes.addAll);
   Object? error;
   try {
     await runDriver(
@@ -57,7 +59,20 @@ Future<(List<Object?>, Object?)> session(
   } finally {
     await output.close();
   }
-  return (await sent, error);
+  await collected;
+  final sent = <Object?>[];
+  var offset = 0;
+  while (offset < bytes.length) {
+    final newline = bytes.indexOf(10, offset);
+    expect(newline, greaterThanOrEqualTo(offset));
+    final message = jsonDecode(utf8.decode(bytes.sublist(offset, newline)));
+    sent.add(message);
+    offset = newline + 1;
+    final length = (message as Map)['screenshot_png_bytes'] as int? ?? 0;
+    expect(offset + length, lessThanOrEqualTo(bytes.length));
+    offset += length;
+  }
+  return (sent, error);
 }
 
 void main() {
@@ -65,21 +80,31 @@ void main() {
     'attaches screenshots to their states outside the application JSON',
     () async {
       final driver = FakeDriver()..capture = true;
+      final wire = <int>[];
       final (sent, error) = await session(driver, [
         '{"type":"apply_action","action":"Back"}',
         '{"type":"terminate"}',
-      ]);
+      ], wire: wire);
       expect(error, isNull);
-      expect((sent[1] as Map)['screenshot_png'], 'iVAA/w==');
-      expect((sent[2] as Map)['screenshot_png'], 'iVAB/w==');
+      expect((sent[1] as Map)['screenshot_png_bytes'], screenshot.length + 1);
+      expect((sent[2] as Map)['screenshot_png_bytes'], screenshot.length + 1);
       expect((sent[2] as Map)['state'], {'applied': 1});
+      expect(wire, [
+        ...utf8.encode('${jsonEncode(sent[0])}\n'),
+        ...utf8.encode('${jsonEncode(sent[1])}\n'),
+        ...screenshot,
+        0,
+        ...utf8.encode('${jsonEncode(sent[2])}\n'),
+        ...screenshot,
+        1,
+      ]);
       for (final state in [
         const EncodedJson('{"applied":1}'),
         {'applied': 1},
       ]) {
         final message = State(
           state,
-          screenshotPng: [137, 80, 1, 255],
+          screenshotPng: [...screenshot, 1],
           timestampUs: (sent[2] as Map)['timestamp_us'] as int,
         );
         expect(jsonDecode(message.encode()), sent[2]);
@@ -87,6 +112,24 @@ void main() {
       }
     },
   );
+
+  test('writes a supplied PNG then a state without a screenshot', () async {
+    final driver = FakeDriver()
+      ..initial = const State(EncodedJson('null'), screenshotPng: screenshot);
+    final wire = <int>[];
+    final (sent, error) = await session(driver, [
+      '{"type":"apply","action":"Back"}',
+    ], wire: wire);
+    expect(error, isNull);
+    expect((sent[1] as Map)['screenshot_png_bytes'], screenshot.length);
+    expect((sent[2] as Map).containsKey('screenshot_png_bytes'), isFalse);
+    expect(wire, [
+      ...utf8.encode('${jsonEncode(sent[0])}\n'),
+      ...utf8.encode('${jsonEncode(sent[1])}\n'),
+      ...screenshot,
+      ...utf8.encode('${jsonEncode(sent[2])}\n'),
+    ]);
+  });
 
   test('reports a state for the start and for every applied action', () async {
     final driver = FakeDriver();
@@ -161,7 +204,7 @@ void main() {
           settled: false,
           notApplied: 'no node "missing"\ntry again',
           timestampUs: 1700000000000001,
-          screenshotPng: [137, 80, 1, 255],
+          screenshotPng: screenshot,
         );
         final expected = {
           'type': 'state',
@@ -169,7 +212,7 @@ void main() {
           'settled': false,
           'not_applied': 'no node "missing"\ntry again',
           'timestamp_us': 1700000000000001,
-          'screenshot_png': 'iVAB/w==',
+          'screenshot_png_bytes': screenshot.length,
         };
         expect(message.toJson(), expected);
         expect(jsonDecode(message.encode()), expected);

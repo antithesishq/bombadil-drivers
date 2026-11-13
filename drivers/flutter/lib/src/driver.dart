@@ -38,7 +38,15 @@ Future<void> runDriver(
   Duration? stallTimeout,
 }) async {
   final sink = output ?? stdout;
-  void send(DriverMessage message) => sink.writeln(message.encode());
+  Future<void> send(DriverMessage message) async {
+    // Queue the complete frame on one binary sink without yielding between
+    // its JSON header and PNG payload.
+    sink.add(utf8.encode('${message.encode()}\n'));
+    if (message case State(screenshotPng: final bytes?)) {
+      sink.add(bytes);
+    }
+    await sink.flush();
+  }
 
   int? previousTimestamp;
   Future<void> sendState(State state) async {
@@ -47,7 +55,7 @@ Future<void> runDriver(
         ? previousTimestamp!
         : captured;
     previousTimestamp = timestamp;
-    send(
+    await send(
       State(
         state.state,
         settled: state.settled,
@@ -63,7 +71,7 @@ Future<void> runDriver(
       .transform(const LineSplitter())
       .where((line) => line.trim().isNotEmpty);
 
-  send(Hello(driver.name, stallTimeout: stallTimeout));
+  await send(Hello(driver.name, stallTimeout: stallTimeout));
   try {
     final initial = await driver.start();
     if (initial.notApplied != null) {
@@ -80,7 +88,7 @@ Future<void> runDriver(
       }
     }
   } catch (error) {
-    send(DriverError('$error'));
+    await send(DriverError('$error'));
     rethrow;
   } finally {
     await driver.stop();
