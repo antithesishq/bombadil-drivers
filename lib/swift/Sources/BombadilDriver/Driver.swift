@@ -41,23 +41,32 @@ private enum StateMetadataError: Error {
 }
 
 /// Runs `driver` for one Bombadil session, reading Bombadil's messages
-/// with `readLine` and writing the driver's with `writeLine` (stdin and
+/// with `readLine` and writing the driver's with `write` (stdin and
 /// stdout by default), until Bombadil terminates it or closes the input.
+///
+/// `write` receives a complete frame: JSON, a newline, and any raw PNG.
+/// Write these bytes unchanged, in order, and flush after the complete frame.
+/// The default FileHandle writer is unbuffered and needs no explicit flush.
 ///
 /// Errors from the driver are reported to Bombadil and rethrown. Log to
 /// stderr: stdout carries the protocol.
 public func runDriver(
     _ driver: BombadilDriver,
     readLine: () -> String? = { Swift.readLine() },
-    writeLine: (String) -> Void = { line in
-        FileHandle.standardOutput.write(Data((line + "\n").utf8))
+    write: (Data) throws -> Void = { bytes in
+        try FileHandle.standardOutput.write(contentsOf: bytes)
     }
 ) throws {
     let encoder = JSONEncoder()
     encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
     let decoder = JSONDecoder()
     func send(_ message: DriverMessage) throws {
-        writeLine(String(decoding: try encoder.encode(message), as: UTF8.self))
+        var frame = try encoder.encode(message)
+        frame.append(0x0a)
+        if case .state(_, let screenshotPNG?, _) = message {
+            frame.append(screenshotPNG)
+        }
+        try write(frame)
     }
 
     var lastTimestamp: UInt64 = 0

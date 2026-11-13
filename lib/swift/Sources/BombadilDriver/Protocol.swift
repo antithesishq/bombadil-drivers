@@ -29,7 +29,7 @@ public enum DriverMessage: Equatable, Encodable {
     private enum CodingKeys: String, CodingKey {
         case type, `protocol`, name, state, message
         case stallTimeoutMs = "stall_timeout_ms"
-        case screenshotPNG = "screenshot_png"
+        case screenshotPNGBytes = "screenshot_png_bytes"
         case settled
         case notApplied = "not_applied"
         case timestampUs = "timestamp_us"
@@ -44,9 +44,18 @@ public enum DriverMessage: Equatable, Encodable {
             try container.encode(name, forKey: .name)
             try container.encodeIfPresent(stallTimeoutMs, forKey: .stallTimeoutMs)
         case .state(let state, let screenshotPNG, let metadata):
+            if let screenshotPNG {
+                guard screenshotPNG.count <= 256 * 1024 * 1024,
+                    screenshotPNG.starts(with: [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+                else {
+                    throw EncodingError.invalidValue(screenshotPNG, .init(
+                        codingPath: encoder.codingPath,
+                        debugDescription: "Screenshot must start with the PNG signature and be at most 256 MiB"))
+                }
+            }
             try container.encode("state", forKey: .type)
             try container.encode(state, forKey: .state)
-            try container.encodeIfPresent(screenshotPNG?.base64EncodedString(), forKey: .screenshotPNG)
+            try container.encodeIfPresent(screenshotPNG?.count, forKey: .screenshotPNGBytes)
             try container.encode(metadata.settled, forKey: .settled)
             try container.encodeIfPresent(metadata.notApplied, forKey: .notApplied)
             try container.encodeIfPresent(metadata.timestampUs, forKey: .timestampUs)

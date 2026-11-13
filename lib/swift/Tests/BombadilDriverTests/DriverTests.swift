@@ -34,7 +34,9 @@ func session(_ driver: BombadilDriver, _ input: [String]) -> ([String], Error?) 
     var input = input.makeIterator()
     var output: [String] = []
     do {
-        try runDriver(driver, readLine: { input.next() }, writeLine: { output.append($0) })
+        try runDriver(driver, readLine: { input.next() }, write: {
+            output.append(String(decoding: $0.dropLast(), as: UTF8.self))
+        })
         return (output, nil)
     } catch {
         return (output, error)
@@ -47,7 +49,9 @@ final class DriverTests: XCTestCase {
             "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/l9sAAAAASUVORK5CYII="))
         let driver = FakeDriver()
         driver.screenshots = [png, nil, png]
-        var output: [String] = []
+        driver.stateMetadata.timestampUs = 123
+        var output = Data()
+        var frames = 0
         var input = [
             #"{"type":"apply_action","action":"First"}"#,
             #"{"type":"apply_action","action":"Second"}"#,
@@ -55,21 +59,44 @@ final class DriverTests: XCTestCase {
         ].makeIterator()
         var reads = 0
         try runDriver(driver, readLine: {
-            XCTAssertEqual(output.count, reads + 2, "state and capture must precede the next input")
+            XCTAssertEqual(frames, reads + 2, "state and capture must precede the next input")
             reads += 1
             return input.next()
-        }, writeLine: { output.append($0) })
-        let states = try output.dropFirst().map {
-            try XCTUnwrap(JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any])
+        }, write: {
+            frames += 1
+            output.append($0)
+        })
+        var expected = Data((#"{"name":"fake","protocol":0,"type":"hello"}"# + "\n").utf8)
+        for index in 0..<3 {
+            let screenshotField = index == 1 ? "" : "\"screenshot_png_bytes\":\(png.count),"
+            expected.append(Data(("{\(screenshotField)\"settled\":true,\"state\":{\"applied\":\(index)},\"timestamp_us\":123,\"type\":\"state\"}\n").utf8))
+            if index != 1 { expected.append(png) }
         }
-        XCTAssertEqual(states.count, 3)
-        for index in [0, 2] {
-            let encoded = try XCTUnwrap(states[index]["screenshot_png"] as? String)
-            XCTAssertEqual(Data(base64Encoded: encoded), png)
-        }
-        XCTAssertNil(states[1]["screenshot_png"])
-        XCTAssertTrue(states.allSatisfy { ($0["state"] as? [String: Any])?["screenshot_png"] == nil })
+        XCTAssertEqual(output, expected, "PNG bytes must be followed immediately by the next JSON frame")
         XCTAssertTrue(driver.stopped)
+    }
+
+    func testRejectsInvalidScreenshotsBeforeWritingTheState() {
+        for png in [Data(), Data([0x89, 0x50, 0x4e, 0x47]), Data("not PNG".utf8)] {
+            let driver = FakeDriver()
+            driver.screenshots = [png]
+            let (output, error) = session(driver, [])
+            XCTAssertNotNil(error)
+            XCTAssertEqual(output.count, 2) // hello and error, never a partial state
+            XCTAssertTrue(output.last?.contains(#""type":"error""#) == true)
+            XCTAssertTrue(driver.stopped)
+        }
+    }
+
+    func testScreenshotSizeLimitIs256MiBInclusive() throws {
+        var png = Data([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+        png.count = 256 * 1024 * 1024
+        let encoded = try JSONEncoder().encode(DriverMessage.state(nil, screenshotPNG: png))
+        XCTAssertEqual(try JSONDecoder().decode(JSONValue.self, from: encoded), [
+            "type": "state", "state": nil, "settled": true, "screenshot_png_bytes": .int(png.count),
+        ])
+        png.append(0)
+        XCTAssertThrowsError(try JSONEncoder().encode(DriverMessage.state(nil, screenshotPNG: png)))
     }
 
     func testReportsAStateForTheStartAndEveryAppliedAction() {
