@@ -50,7 +50,6 @@ use std::io::{BufRead, Write};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
-use base64::Engine;
 use rune::{Key, Runtime};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -117,7 +116,7 @@ where
         }
     }
 
-    /// Include a base64-encoded PNG in each observation.
+    /// Include a raw PNG screenshot blob after each state message.
     ///
     /// Creates an offscreen GPU renderer. Returns an error if the runtime is
     /// transparent, its dimensions are invalid, or GPU setup fails.
@@ -143,13 +142,19 @@ where
     /// Advance frames and return a JSONL state message as a JSON value.
     ///
     /// The message contains the element tree, viewport, settling status, and a
-    /// host timestamp in epoch microseconds. With screenshots enabled, it also
-    /// contains `screenshot_png`. The `accessibility` field is null because the
-    /// elements come from Rune, not OS accessibility.
+    /// host timestamp in epoch microseconds. With screenshots enabled, `blobs`
+    /// declares the PNG screenshot written after the JSON line by [`run`](Self::run).
+    /// The `accessibility` field is null because the elements come from Rune,
+    /// not OS accessibility.
     ///
     /// This method does not write to the session's output. Use [`run`](Self::run)
-    /// to exchange messages and keep timestamps nondecreasing within a session.
+    /// to exchange messages, write raw PNG blobs, and keep timestamps
+    /// nondecreasing within a session.
     pub fn observe(&mut self) -> Result<Value> {
+        self.observe_with_screenshot().map(|(message, _)| message)
+    }
+
+    fn observe_with_screenshot(&mut self) -> Result<(Value, Option<Vec<u8>>)> {
         let mut settled = false;
         // Commit queued input even when the caller allows no settling frames.
         let mut moving = self.runtime.frame(0.0);
@@ -189,12 +194,18 @@ where
             },
             "timestamp_us": u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_micros())?,
         });
-        if let Some(screenshot) = &mut self.screenshot {
-            message["screenshot_png"] = base64::prelude::BASE64_STANDARD
-                .encode(screenshot.capture(&mut self.runtime)?)
-                .into();
-        }
-        Ok(message)
+        let png = if let Some(screenshot) = &mut self.screenshot {
+            let bytes = screenshot.capture(&mut self.runtime)?;
+            message["blobs"] = json!([{
+                "name": "screenshot",
+                "media_type": "image/png",
+                "bytes": bytes.len(),
+            }]);
+            Some(bytes)
+        } else {
+            None
+        };
+        Ok((message, png))
     }
 
     /// Send input, or return a reason for rejecting it before dispatch.
@@ -294,6 +305,7 @@ where
             send(
                 &mut output,
                 &json!({"type":"error", "message": error.to_string()}),
+                None,
             )?;
         }
         result
@@ -305,7 +317,11 @@ where
         input: impl BufRead,
         output: &mut impl Write,
     ) -> Result<()> {
-        send(output, &json!({"type":"hello", "protocol":0, "name":name}))?;
+        send(
+            output,
+            &json!({"type":"initialized", "protocol":0, "name":name}),
+            None,
+        )?;
         let mut previous = 0;
         self.send_state(output, None, &mut previous)?;
         for line in input.lines() {
@@ -333,7 +349,7 @@ where
         rejected: Option<String>,
         previous: &mut u64,
     ) -> Result<()> {
-        let mut message = self.observe()?;
+        let (mut message, screenshot) = self.observe_with_screenshot()?;
         *previous = message["timestamp_us"]
             .as_u64()
             .context("missing capture timestamp")?
@@ -342,13 +358,16 @@ where
         if let Some(reason) = rejected {
             message["not_applied"] = reason.into();
         }
-        send(output, &message)
+        send(output, &message, screenshot.as_deref())
     }
 }
 
-fn send(output: &mut impl Write, message: &Value) -> Result<()> {
+fn send(output: &mut impl Write, message: &Value, blob: Option<&[u8]>) -> Result<()> {
     serde_json::to_writer(&mut *output, message)?;
     output.write_all(b"\n")?;
+    if let Some(bytes) = blob {
+        output.write_all(bytes)?;
+    }
     output.flush()?;
     Ok(())
 }

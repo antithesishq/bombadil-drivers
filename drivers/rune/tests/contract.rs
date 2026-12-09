@@ -36,11 +36,35 @@ fn runtime() -> Runtime<u32> {
     rune::App::new(spec).headless_runtime((320.0, 240.0), Env::new(true, 1.0))
 }
 
+fn frames(output: Vec<u8>) -> Vec<(Value, Vec<Vec<u8>>)> {
+    let mut parsed = Vec::new();
+    let mut offset = 0;
+    while offset < output.len() {
+        let newline = output[offset..]
+            .iter()
+            .position(|&byte| byte == b'\n')
+            .expect("missing message newline")
+            + offset;
+        let message: Value = serde_json::from_slice(&output[offset..newline]).unwrap();
+        offset = newline + 1;
+        let mut blobs = Vec::new();
+        if let Some(declared) = message.get("blobs").and_then(Value::as_array) {
+            for blob in declared {
+                let len = usize::try_from(blob["bytes"].as_u64().unwrap()).unwrap();
+                assert!(offset + len <= output.len());
+                blobs.push(output[offset..offset + len].to_vec());
+                offset += len;
+            }
+        }
+        parsed.push((message, blobs));
+    }
+    parsed
+}
+
 fn messages(output: Vec<u8>) -> Vec<Value> {
-    String::from_utf8(output)
-        .unwrap()
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
+    frames(output)
+        .into_iter()
+        .map(|(message, _)| message)
         .collect()
 }
 
@@ -72,7 +96,7 @@ fn session(actions: &[Value]) -> Vec<Value> {
 
 #[test]
 fn handshake_eof_and_termination() {
-    let expected = json!({"type":"hello", "protocol":0, "name":"contract"});
+    let expected = json!({"type":"initialized", "protocol":0, "name":"contract"});
     let result = session(&[]);
     assert_eq!(result.len(), 2);
     assert_eq!(result[0], expected);
@@ -82,6 +106,7 @@ fn handshake_eof_and_termination() {
     assert_eq!(initial["state"]["viewport"], json!([320.0, 240.0]));
     assert_eq!(initial["state"]["accessibility"], Value::Null);
     assert!(initial.get("not_applied").is_none());
+    assert!(initial.get("blobs").is_none());
     assert!(initial.get("screenshot_png").is_none());
     assert!(initial["timestamp_us"].as_u64().unwrap() > 0);
     assert_eq!(count(initial), 0);
@@ -257,7 +282,6 @@ fn transparent_screenshots_fail_explicitly_before_gpu_setup() {
 #[test]
 #[ignore = "requires an offscreen GPU backend (Vulkan/lavapipe on Linux) and fonts"]
 fn opaque_screenshots_decode_and_change_with_counter() {
-    use base64::Engine;
     let mut output = Vec::new();
     Driver::new(runtime(), |_, _| true)
         .with_screenshots()
@@ -270,13 +294,20 @@ fn opaque_screenshots_decode_and_change_with_counter() {
             &mut output,
         )
         .unwrap();
-    let result = messages(output);
+    let result = frames(output);
+    assert_eq!(result.len(), 3);
+    assert_eq!(result[0].0["type"], "initialized");
     let pixels: Vec<_> = result[1..]
         .iter()
-        .map(|state| {
-            let png = base64::prelude::BASE64_STANDARD
-                .decode(state["screenshot_png"].as_str().unwrap())
-                .unwrap();
+        .map(|(state, blobs)| {
+            assert!(state.get("screenshot_png").is_none());
+            assert_eq!(blobs.len(), 1);
+            let png = &blobs[0];
+            assert_eq!(
+                state["blobs"],
+                json!([{"name": "screenshot", "media_type": "image/png", "bytes": png.len()}])
+            );
+            assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
             let mut decoder = png::Decoder::new(Cursor::new(png)).read_info().unwrap();
             let mut pixels = vec![0; decoder.output_buffer_size().unwrap()];
             let info = decoder.next_frame(&mut pixels).unwrap();
@@ -285,7 +316,7 @@ fn opaque_screenshots_decode_and_change_with_counter() {
             pixels
         })
         .collect();
-    assert_eq!(count(&result[1]), 0);
-    assert_eq!(count(&result[2]), 1);
+    assert_eq!(count(&result[1].0), 0);
+    assert_eq!(count(&result[2].0), 1);
     assert_ne!(pixels[0], pixels[1]);
 }
