@@ -122,8 +122,8 @@ class AdbAppDriver(
     virtualFrameClock: Boolean = false,
     /** Capture and send a screenshot with every state. */
     private val screenshots: Boolean = true,
-    /** Screenshot encoding format: `"jpeg"` (on-device q50, fast) or `"png"`. */
-    private val screenshotFormat: String = "jpeg",
+    /** Screenshot encoding format: [ScreenshotFormat.JPEG] (on-device q50, default) or [ScreenshotFormat.PNG]. */
+    private val screenshotFormat: ScreenshotFormat = ScreenshotFormat.JPEG,
     /** A file to append each step's timings to, as JSON lines. */
     private val timingLog: File? = null,
     override val stallTimeoutMs: Long? = 120_000,
@@ -249,11 +249,11 @@ class AdbAppDriver(
             reuseLastScreenshot = false
             lastScreenshot?.let { return it }
         }
-        val blob = if (screenshotFormat == "jpeg") {
-            helper.screenshotJpeg(usePrefetch = !inAgent)?.let { ScreenshotBlob("image/jpeg", it) }
-                ?: screenshotPng()?.let { ScreenshotBlob("image/png", it) }
+        val blob = if (screenshotFormat == ScreenshotFormat.JPEG) {
+            helper.screenshotJpeg(usePrefetch = !inAgent)?.let { ScreenshotBlob(ScreenshotFormat.JPEG.mediaType, it) }
+                ?: screenshotPng()?.let { ScreenshotBlob(ScreenshotFormat.PNG.mediaType, it) }
         } else {
-            screenshotPng()?.let { ScreenshotBlob("image/png", it) }
+            screenshotPng()?.let { ScreenshotBlob(ScreenshotFormat.PNG.mediaType, it) }
         }
         lastScreenshot = blob
         return blob
@@ -380,7 +380,7 @@ class AdbAppDriver(
      */
     private fun settle(lastAction: JsonElement, started: Long, initial: Boolean = false, fromTop: String? = null): StateResult {
         val acted = System.nanoTime()
-        val prefetchJpeg = screenshots && screenshotFormat == "jpeg" && agent == null
+        val prefetchJpeg = screenshots && screenshotFormat == ScreenshotFormat.JPEG && agent == null
         val response = when {
             initial -> helper.request("settle", "quietMs" to quietMs, "timeoutMs" to settleTimeoutMs)
             fromTop != null -> helper.request(
@@ -480,7 +480,7 @@ class AdbAppDriver(
     }
 
     private fun finish(lastAction: JsonElement, started: Long, initial: Boolean, captured: StateResult): StateResult {
-        if (screenshots && screenshotFormat == "jpeg" && !reuseLastScreenshot) {
+        if (screenshots && screenshotFormat == ScreenshotFormat.JPEG && !reuseLastScreenshot) {
             helper.beginScreenshotJpeg(usePrefetch = !inAgent)
         }
         val fresh = captured.state.jsonObject
@@ -545,7 +545,7 @@ fun main(args: Array<String>) {
     var allowExternal = false
     var virtualClock = false
     var screenshots = true
-    var screenshotFormat = "jpeg"
+    var screenshotFormat = ScreenshotFormat.JPEG
     val rest = args.iterator()
     while (rest.hasNext()) {
         when (val arg = rest.next()) {
@@ -556,12 +556,7 @@ fun main(args: Array<String>) {
             "--allow-external-activities" -> allowExternal = true
             "--virtual-frame-clock" -> virtualClock = true
             "--no-screenshots" -> screenshots = false
-            "--screenshot-format" -> {
-                screenshotFormat = rest.next()
-                require(screenshotFormat == "jpeg" || screenshotFormat == "png") {
-                    "unknown --screenshot-format `$screenshotFormat` (expected `jpeg` or `png`)"
-                }
-            }
+            "--screenshot-format" -> screenshotFormat = ScreenshotFormat.parse(rest.next())
             else -> error("unknown argument `$arg`")
         }
     }
