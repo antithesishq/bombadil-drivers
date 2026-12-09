@@ -338,6 +338,7 @@ class Helper : Instrumentation() {
             }
             val now = System.nanoTime()
             var until: Long
+            var waitDeadline: Long
             if (windowChanged || newTop != null) {
                 // An activity or window came or went: the response is over
                 // once frames and accessibility events pause for a gap and
@@ -351,15 +352,18 @@ class Helper : Instrumentation() {
                     now >= windowDeadline -> "windowCap"
                     else -> null
                 }
-                until = minOf(quietSince + gap, windowDeadline)
+                until = quietSince + gap
+                waitDeadline = windowDeadline
             } else if (frames > 0) {
                 // Accessibility events count as output too.
                 val quietSince = maxOf(lastFrame, if (lastEvent > since) lastEvent else 0)
                 signal = if (now - quietSince >= frameGap) "frame" else if (now >= drainDeadline) "drainCap" else null
-                until = minOf(quietSince + frameGap, drainDeadline)
+                until = quietSince + frameGap
+                waitDeadline = drainDeadline
             } else {
                 signal = if (now >= deadline) "timeout" else null
                 until = deadline
+                waitDeadline = deadline
             }
             if (signal != null) {
                 waitedAt = System.nanoTime()
@@ -370,9 +374,12 @@ class Helper : Instrumentation() {
                 if (tree.startsWith("{\"package\":\"") || System.nanoTime() >= windowDeadline) break
                 retries++
                 until = now + refreshNanos
+                waitDeadline = windowDeadline
             }
             idleLock.withLock {
-                event.await(maxOf(1, minOf(refreshNanos, until - now) / 1_000_000), TimeUnit.MILLISECONDS)
+                if (lastEventNanos == lastEvent) {
+                    event.await(pollWaitMs(now, until, waitDeadline, refreshNanos), TimeUnit.MILLISECONDS)
+                }
             }
         }
         val waited = waitedAt
@@ -431,9 +438,11 @@ class Helper : Instrumentation() {
                 else -> null
             }
             if (signal != null) break
-            val until = if (newTop != null) minOf(lastEvent + gap, deadline) else deadline
+            val target = if (newTop != null) lastEvent + gap else deadline
             idleLock.withLock {
-                event.await(maxOf(1, minOf(refreshNanos, until - now) / 1_000_000), TimeUnit.MILLISECONDS)
+                if (lastEventNanos == lastEvent) {
+                    event.await(pollWaitMs(now, target, deadline, refreshNanos), TimeUnit.MILLISECONDS)
+                }
             }
         }
         val waited = System.nanoTime()
@@ -795,6 +804,15 @@ class Helper : Instrumentation() {
             val event = MotionEvent.obtain(down, time, action, x.toFloat(), y.toFloat(), 0)
             event.source = InputDevice.SOURCE_TOUCHSCREEN
             return event
+        }
+
+        fun pollWaitMs(now: Long, target: Long, deadline: Long, refreshNanos: Long): Long {
+            // Once a quiet target is already in the past while waiting for another
+            // condition (like an activity window becoming active), poll once per
+            // refresh period instead of busy-spinning every 1ms.
+            val remaining = (if (target > now) minOf(target, deadline) else deadline) - now
+            val waitNanos = minOf(refreshNanos, remaining)
+            return maxOf(1L, (waitNanos + 999_999L) / 1_000_000L)
         }
 
         fun sleepUntil(uptime: Long) {
