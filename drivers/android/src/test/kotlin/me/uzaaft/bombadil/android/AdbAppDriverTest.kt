@@ -12,11 +12,23 @@ import java.nio.file.Files
 import kotlin.concurrent.thread
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class AdbAppDriverTest {
+    @Test
+    fun rejectsUnsupportedAndroidBeforeChangingDeviceOrApp() {
+        Fixture(sdk = 33).use { fixture ->
+            val failure = assertFailsWith<IllegalStateException> { fixture.driver().start() }
+            assertTrue(failure.message!!.contains("API 34"))
+            assertTrue(failure.message!!.contains("runs API 33"))
+            val commands = fixture.commands.readLines()
+            assertTrue(commands.none { "settings put" in it || "install" in it || "pm clear" in it || "force-stop" in it })
+        }
+    }
+
     @Test
     fun helperSignalsAndSkippedActionsBecomeMetadataWithoutChangingState() {
         Fixture().use { fixture ->
@@ -138,19 +150,22 @@ class AdbAppDriverTest {
     }
 
     /** Exercises the public driver over real host sockets and an adb command stub. */
-    private class Fixture : AutoCloseable {
+    private class Fixture(sdk: Int = 34) : AutoCloseable {
         val appState = Json.parseToJsonElement("""{"package":"app","windows":[]}""").jsonObject
         val helper = Responder(helper = true)
         val agent = Responder(helper = false)
         private val directory = Files.createTempDirectory("bombadil-driver-test").toFile()
+        val commands = File(directory, "commands")
         private val adb = File(directory, "adb").apply {
             writeText("""
                 |#!/bin/sh
+                |printf '%s\n' "${'$'}*" >> '${commands.path}'
                 |case "${'$'}*" in
                 |  *"forward --list"*)
                 |    echo "test tcp:${helper.port} localabstract:bombadil-helper"
                 |    echo "test tcp:${agent.port} localabstract:bombadil-agent" ;;
                 |  *"getprop sys.boot_completed"*) echo 1 ;;
+                |  *"getprop ro.build.version.sdk"*) echo $sdk ;;
                 |  *"pm clear app"*) echo Success ;;
                 |  *"resolve-activity"*) echo app/Main ;;
                 |esac

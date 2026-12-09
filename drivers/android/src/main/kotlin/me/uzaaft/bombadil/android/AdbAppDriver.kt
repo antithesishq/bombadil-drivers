@@ -146,6 +146,8 @@ class AdbAppDriver(
         lastTimestampUs = Long.MIN_VALUE
         adb.run("wait-for-device", timeoutSeconds = 60)
         waitUntil(60_000, "boot") { adb.shell("getprop sys.boot_completed").trim() == "1" }
+        val sdk = adb.shell("getprop ro.build.version.sdk").trim().toInt()
+        check(sdk >= 34) { "Android 14 (API 34) or newer is required; ${adb.serial} runs API $sdk" }
         for (setting in listOf("window_animation_scale", "transition_animation_scale", "animator_duration_scale")) {
             adb.shell("settings put global $setting 0")
         }
@@ -220,7 +222,11 @@ class AdbAppDriver(
         return fresh.copy(notApplied = notApplied)
     }
 
-    override fun screenshotPng(): ByteArray = adb.runBytes("exec-out", "screencap", "-p", timeoutSeconds = 10)
+    override fun screenshotPng(): ByteArray {
+        return helper.screenshotPng()
+            ?: adb.screencap(consume = ::screencapPng)
+            ?: adb.screencap(png = true) { it.readBytes() }
+    }
 
     override fun cancel() {
         helper.cancel()

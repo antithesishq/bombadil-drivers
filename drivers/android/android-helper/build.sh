@@ -26,7 +26,7 @@ done
 
 rm -rf "$work/dex" "$work/unsigned.apk" "$work/aligned.apk"
 mkdir -p "$work/dex" "$(dirname "$apk")"
-java -cp "$tools/lib/d8.jar" com.android.tools.r8.R8 --release --min-api 26 --lib "$android_jar" \
+java -cp "$tools/lib/d8.jar" com.android.tools.r8.R8 --release --min-api 34 --lib "$android_jar" \
   --pg-conf "$here/rules.pro" --output "$work/dex" "${inputs[@]}"
 "$tools/aapt2" link -I "$android_jar" --manifest "$here/AndroidManifest.xml" -o "$work/unsigned.apk"
 jar --update --no-manifest --file "$work/unsigned.apk" -C "$work/dex" classes.dex

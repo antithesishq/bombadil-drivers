@@ -14,11 +14,11 @@ abstract interface class Activity {
 /// Waits until [app] is idle, and returns true; or until [cap] has passed,
 /// and returns false.
 ///
-/// Each round first yields to the event loop, so that everything already
-/// queued (tasks, and the microtasks they schedule) runs. Then, if [app]
-/// is still busy, it waits for its next [Activity.changed]: settling
-/// follows the app's own signals, and [cap] is only a fallback for apps
-/// that never go idle, like one showing a spinner.
+/// Yields to the event loop initially and before confirming idle, so that
+/// queued tasks and their microtasks run before settling succeeds. While
+/// [app] stays busy, waiting for [Activity.changed] already yields: no
+/// extra event-loop turn is needed between its signals. [cap] is only a
+/// fallback for apps that never go idle, like one showing a spinner.
 ///
 /// [yieldToEventLoop] defaults to a zero-delay timer. [onWait] hears why
 /// each wait happens, for timing logs.
@@ -30,8 +30,8 @@ Future<bool> settle(
 }) async {
   final elapsed = Stopwatch()..start();
   final yield_ = yieldToEventLoop ?? () => Future<void>(() {});
+  await yield_();
   while (true) {
-    await yield_();
     final busy = app.busy;
     if (busy == null) return true;
     onWait?.call(busy);
@@ -41,5 +41,6 @@ Future<bool> settle(
     final timer = Timer(left, timeout.complete);
     await Future.any([app.changed, timeout.future]);
     timer.cancel();
+    if (app.busy == null) await yield_();
   }
 }

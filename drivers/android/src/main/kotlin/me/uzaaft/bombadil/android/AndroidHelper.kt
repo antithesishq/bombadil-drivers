@@ -2,6 +2,9 @@ package me.uzaaft.bombadil.android
 
 import kotlinx.serialization.json.jsonPrimitive
 import java.io.File
+import java.io.IOException
+import java.net.InetSocketAddress
+import java.net.Socket
 import java.security.MessageDigest
 
 /**
@@ -38,6 +41,45 @@ import java.security.MessageDigest
  * same APK, and otherwise installs and starts it.
  */
 class AndroidHelper(adb: Adb) : DeviceSocket(adb, SOCKET) {
+    private var screenshotPort: Int? = null
+    private var capture: Socket? = null
+    @Volatile private var captureCancelled = false
+
+    /** Captures through the existing instrumentation; null requests native fallback. */
+    fun screenshotPng(): ByteArray? {
+        check(!captureCancelled) { "cancelled" }
+        if (!connected) return null
+        val port = screenshotPort ?: forward("$SOCKET-screenshot").also { screenshotPort = it }
+        val socket = synchronized(this) {
+            check(!captureCancelled) { "cancelled" }
+            Socket().also { capture = it }
+        }
+        try {
+            socket.connect(InetSocketAddress("127.0.0.1", port), 10_000)
+            socket.soTimeout = 10_000
+            socket.tcpNoDelay = true
+            socket.getOutputStream().write(1)
+            val png = socket.getInputStream().buffered().use(::screencapPng)
+            check(!captureCancelled) { "cancelled" }
+            return png
+        } catch (e: IOException) {
+            check(!captureCancelled) { "cancelled" }
+            System.err.println("[bombadil-helper] screenshot unavailable, using screencap: ${e.message}")
+            return null
+        } finally {
+            socket.close()
+            synchronized(this) { if (capture === socket) capture = null }
+        }
+    }
+
+    override fun cancel() {
+        synchronized(this) {
+            captureCancelled = true
+            capture?.close()
+        }
+        super.cancel()
+    }
+
     /** Connects to the helper, installing and starting it first if needed. */
     fun connect() {
         if (open(forward()) && runCatching { ping() }.getOrNull() == apkSha256) return

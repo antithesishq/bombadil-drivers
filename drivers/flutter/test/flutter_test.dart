@@ -1,11 +1,13 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:typed_data';
 import 'dart:ui' as ui;
 
 import 'package:bombadil_flutter/src/flutter/actions.dart';
 import 'package:bombadil_flutter/src/flutter/app_driver.dart';
 import 'package:bombadil_flutter/src/flutter/binding.dart';
 import 'package:bombadil_flutter/src/flutter/platform.dart';
+import 'package:bombadil_flutter/src/flutter/png.dart';
 import 'package:bombadil_flutter/src/flutter/semantics.dart';
 import 'package:bombadil_flutter/src/flutter/settle.dart';
 import 'package:flutter/material.dart';
@@ -148,6 +150,74 @@ class DriverBinding extends Fake implements BombadilBinding {
 }
 
 void main() {
+  test(
+    'screenshot PNG preserves pixels, alpha, dimensions and color space',
+    () async {
+      final pixels = Uint8List(7 * 2 * 4);
+      const alphas = [0, 1, 64, 127, 128, 254, 255];
+      for (var y = 0; y < 2; y++) {
+        for (var x = 0; x < 7; x++) {
+          final alpha = alphas[x];
+          final offset = (y * 7 + x) * 4;
+          pixels.setRange(offset, offset + 4, [
+            alpha * (y == 0 ? 17 : 211) ~/ 255,
+            alpha * 133 ~/ 255,
+            alpha * (y == 0 ? 241 : 43) ~/ 255,
+            alpha,
+          ]);
+        }
+      }
+      final precise = Float32List(7 * 2 * 4);
+      for (var i = 0; i < precise.length; i += 4) {
+        precise.setRange(i, i + 4, [0.12345, 0.56789, 0.87654, 0.625]);
+      }
+      for (final (bytes, format) in [
+        (pixels, ui.PixelFormat.rgba8888),
+        (precise.buffer.asUint8List(), ui.PixelFormat.rgbaFloat32),
+      ]) {
+        final ready = Completer<ui.Image>();
+        ui.decodeImageFromPixels(bytes, 7, 2, format, ready.complete);
+        final image = await ready.future;
+        try {
+          final native = (await image.toByteData(
+            format: ui.ImageByteFormat.png,
+          ))!;
+          final png = await encodePng(image);
+          Future<Uint8List> decode(Uint8List bytes) async {
+            final codec = await ui.instantiateImageCodec(bytes);
+            final decoded = (await codec.getNextFrame()).image;
+            try {
+              expect([decoded.width, decoded.height], [7, 2]);
+              expect(decoded.colorSpace, image.colorSpace);
+              final data = (await decoded.toByteData(
+                format: ui.ImageByteFormat.rawExtendedRgba128,
+              ))!;
+              return data.buffer.asUint8List(
+                data.offsetInBytes,
+                data.lengthInBytes,
+              );
+            } finally {
+              decoded.dispose();
+              codec.dispose();
+            }
+          }
+
+          expect(
+            await decode(png),
+            await decode(
+              native.buffer.asUint8List(
+                native.offsetInBytes,
+                native.lengthInBytes,
+              ),
+            ),
+          );
+        } finally {
+          image.dispose();
+        }
+      }
+    },
+  );
+
   testWidgets('app driver reports settling, capture time and real rejection', (
     tester,
   ) async {
@@ -192,6 +262,13 @@ void main() {
       expect(applied['settled'], isTrue);
       expect(applied.containsKey('not_applied'), isFalse);
       expect(applied['state']['lastAction']['ok'], isTrue);
+      final png = Uint8List.fromList((await driver.screenshotPng())!);
+      final codec = await ui.instantiateImageCodec(png);
+      final screenshot = (await codec.getNextFrame()).image;
+      expect(screenshot.width, tester.view.physicalSize.width);
+      expect(screenshot.height, tester.view.physicalSize.height);
+      screenshot.dispose();
+      codec.dispose();
     });
     handle.dispose();
   });
@@ -482,6 +559,24 @@ void main() {
       Timer.run(() => app.busy = null);
       expect(await settle(app, cap: const Duration(seconds: 5)), isTrue);
       expect(app.waits, isEmpty);
+
+      // A change can look idle before an already-queued task starts more work.
+      app.busy = 'frame';
+      var finished = false;
+      final settled = settle(app, cap: const Duration(seconds: 5));
+      await pumpEventQueue();
+      app.busy = null;
+      app.change();
+      Timer.run(() {
+        app.busy = 'timer';
+        Timer.run(() {
+          finished = true;
+          app.busy = null;
+          app.change();
+        });
+      });
+      expect(await settled, isTrue);
+      expect(finished, isTrue);
     });
 
     test('gives up after the cap, for apps that never go idle', () async {

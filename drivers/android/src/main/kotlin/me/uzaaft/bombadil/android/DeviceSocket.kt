@@ -67,7 +67,7 @@ open class DeviceSocket(protected val adb: Adb, private val socketName: String) 
     )
 
     /** Aborts the request in progress, from another thread, and makes later ones fail. */
-    fun cancel() {
+    open fun cancel() {
         cancelled = true
         close()
     }
@@ -93,7 +93,7 @@ open class DeviceSocket(protected val adb: Adb, private val socketName: String) 
     }
 
     /** The host port forwarded to the socket, set up if needed. */
-    protected fun forward(): Int {
+    protected fun forward(socketName: String = this.socketName): Int {
         val existing = adb.run("forward", "--list").lines().map { it.trim().split(Regex("\\s+")) }
             .firstOrNull { it.size == 3 && it[0] == adb.serial && it[2] == "localabstract:$socketName" }
         if (existing != null) return existing[1].removePrefix("tcp:").toInt()

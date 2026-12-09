@@ -9,7 +9,6 @@ import android.graphics.Region
 import android.hardware.display.DisplayManager
 import android.net.LocalServerSocket
 import android.net.LocalSocket
-import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -20,6 +19,7 @@ import android.view.Choreographer
 import android.view.Display
 import android.view.InputDevice
 import android.view.MotionEvent
+import android.view.SurfaceControl
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowInsets
@@ -42,6 +42,7 @@ import androidx.compose.ui.text.AnnotatedString
 import me.uzaaft.bombadil.helper.Tree
 import org.json.JSONArray
 import org.json.JSONObject
+import java.lang.ref.WeakReference
 import java.util.WeakHashMap
 import kotlin.math.roundToInt
 import java.util.concurrent.CountDownLatch
@@ -487,6 +488,25 @@ class Agent : Instrumentation() {
         val check = object : Runnable, Choreographer.FrameCallback, MessageQueue.IdleHandler {
             var rounds = 0
             var waiting = false
+            var finished = false
+
+            // A RenderThread frame commit only submits the buffer. A transaction
+            // committed by SurfaceFlinger, merged atomically with that buffer,
+            // also orders a subsequent full-display screenshot after its latch.
+            val renderFences = LinkedHashMap<View, RenderFence>()
+            val renderExecutor = java.util.concurrent.Executor { main.post(it) }
+            var waitingForRender = false
+            val timeout = Runnable { run() }
+
+            fun cleanup() {
+                main.removeCallbacks(this)
+                async.removeCallbacks(this)
+                main.removeCallbacks(timeout)
+                Looper.myQueue().removeIdleHandler(this)
+                Choreographer.getInstance().removeFrameCallback(this)
+                renderFences.values.forEach { it.close() }
+                renderFences.clear()
+            }
 
             // Frames since settling began, for [drawing].
             var frames = 0
@@ -497,13 +517,17 @@ class Agent : Instrumentation() {
             var lastCheck = start
 
             override fun run() {
+                if (finished) return
                 waiting = false
+                waitingForRender = false
                 rounds++
                 try {
                     check()
                 } catch (e: Throwable) {
                     // Never take the app down with the agent.
                     Log.e(TAG, "settling failed", e)
+                    finished = true
+                    cleanup()
                     error = e
                     done.countDown()
                 }
@@ -522,7 +546,7 @@ class Agent : Instrumentation() {
                 // or two later. If it doesn't within FOCUS_WAIT_MS (a fallback),
                 // something outside the app is in front, and the driver asks the
                 // helper.
-                val reason = (if (virtualClock) virtualBusy(virtualFrames, frames > framesAtVirtual) else busy())
+                var reason = (if (virtualClock) virtualBusy(virtualFrames, frames > framesAtVirtual) else busy())
                     ?: drawing(frames, lastCheck)
                     ?: if (resumed.isNotEmpty() && !frontFocused() && now < start + FOCUS_WAIT_MS) {
                         "focus"
@@ -531,10 +555,46 @@ class Agent : Instrumentation() {
                     } else {
                         null
                     }
+                val windows = roots().map { it.first }.filter(::visible)
+                // Watch while the app is still busy, so its final draw can
+                // satisfy the fence without requesting another draw after idle.
+                for (view in renderFences.keys.toList()) {
+                    if (view !in windows) renderFences.remove(view)!!.close()
+                }
+                for (view in windows) {
+                    renderFences.getOrPut(view) {
+                        RenderFence(view, renderExecutor) {
+                            if (!finished && waitingForRender) {
+                                waitingForRender = false
+                                main.post(this)
+                            }
+                        }
+                    }
+                }
+                if (reason == null) {
+                    // The public on-draw transaction/commit APIs are the fence;
+                    // don't silently claim a weaker guarantee on unsupported roots.
+                    if (windows.any {
+                        !it.isHardwareAccelerated || it.rootSurfaceControl == null
+                    }) {
+                        reason = "renderUnsupported"
+                    } else {
+                        if (composeRoots.keys.any { visible(it.view) && it.view.isDirty }) {
+                            windows.forEach { it.invalidate() }
+                        }
+                        reason = when {
+                            renderFences.values.any { it.failed } -> "renderUnsupported"
+                            renderFences.values.any { !it.ready } -> "render"
+                            else -> null
+                        }
+                    }
+                }
                 lastReason?.let { busyMs[it] = (busyMs[it] ?: 0) + now - lastCheck }
                 lastReason = reason
                 lastCheck = now
-                if (reason == null || SystemClock.uptimeMillis() >= deadline) {
+                if (reason == null || reason == "renderUnsupported" || SystemClock.uptimeMillis() >= deadline) {
+                    finished = true
+                    cleanup()
                     if (virtualClock) VirtualFrameClock.virtual = false
                     val built = SystemClock.uptimeMillis()
                     val tree = tree()
@@ -547,6 +607,10 @@ class Agent : Instrumentation() {
                 }
                 waiting = true
                 when (reason) {
+                    "render" -> {
+                        waitingForRender = true
+                        renderFences.values.forEach { it.requestDraw() }
+                    }
                     // Nothing but frame requests left: run the frame now, and
                     // check again once the coroutines it resumed have run.
                     "frame" -> {
@@ -589,6 +653,7 @@ class Agent : Instrumentation() {
                 return false
             }
         }
+        main.postAtTime(check.timeout, deadline)
         main.post(check)
         val inTime = done.await(capMs + 100, TimeUnit.MILLISECONDS)
         error?.let { throw IllegalStateException("settling failed: $it", it) }
@@ -597,6 +662,8 @@ class Agent : Instrumentation() {
             // Recomposer whose frames are paused), or blocked: take the tree
             // as it is if the main thread is free at all.
             main.post {
+                check.finished = true
+                check.cleanup()
                 if (virtualClock) VirtualFrameClock.virtual = false
                 try {
                     if (result == null) {
@@ -614,6 +681,59 @@ class Agent : Instrumentation() {
             }
         }
         return result!!
+    }
+
+    /** Tracks every draw until settling ends, including work queued by a draw. Main thread only. */
+    private class RenderFence(
+        private val view: View,
+        private val executor: java.util.concurrent.Executor,
+        private val onCommit: () -> Unit,
+    ) : android.view.ViewTreeObserver.OnPreDrawListener {
+        private val observer = view.viewTreeObserver
+        private var draws = 0L
+        private var committed = 0L
+        private var closed = false
+        var failed = false
+            private set
+
+        init { observer.addOnPreDrawListener(this) }
+
+        val ready get() = draws > 0 && committed == draws && !view.isDirty && !view.isLayoutRequested
+
+        fun requestDraw() {
+            if (draws == 0L || view.isDirty || view.isLayoutRequested) view.invalidate()
+        }
+
+        override fun onPreDraw(): Boolean {
+            if (closed) return true
+            val surface = view.rootSurfaceControl ?: return true
+            val frame = ++draws
+            val owner = WeakReference(this)
+            try {
+                SurfaceControl.Transaction().use { transaction ->
+                    transaction.addTransactionCommittedListener(executor) {
+                        owner.get()?.let { fence ->
+                            if (!fence.closed) {
+                                fence.committed = maxOf(fence.committed, frame)
+                                fence.onCommit()
+                            }
+                        }
+                    }
+                    check(surface.applyTransactionOnDraw(transaction))
+                }
+            } catch (error: RuntimeException) {
+                // An instrumentation failure must not escape an app's traversal.
+                failed = true
+                Log.e(TAG, "render fence failed", error)
+                onCommit()
+            }
+            return true
+        }
+
+        fun close() {
+            closed = true
+            if (observer.isAlive) observer.removeOnPreDrawListener(this)
+        }
     }
 
     /** Front windows of plain Views, watched for drawing. Main thread only. */
@@ -690,11 +810,10 @@ class Agent : Instrumentation() {
      * the window's insets don't show it yet, or the other way round. Back
      * then goes to the keyboard, though the state would show none (or
      * the other way round), so it isn't settled until the two agree. False
-     * where it can't tell (before API 33, legacy back, or hidden APIs out
+     * where it can't tell (legacy back or hidden APIs out
      * of reach). Main thread only.
      */
     private fun keyboardBusy(): Boolean {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return false
         val front = topFocusable() ?: return false
         val dispatcher = front.findOnBackInvokedDispatcher() ?: return false
         val owner = runCatching {
@@ -846,8 +965,6 @@ class Agent : Instrumentation() {
      * keyboard before it goes back in the app.
      */
     private fun keyboard(front: View?): Tree.Window? {
-        // Before API 30 there's no way to tell from inside the app.
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
         val insets = front?.rootWindowInsets ?: return null
         if (!insets.isVisible(WindowInsets.Type.ime())) return null
         val height = insets.getInsets(WindowInsets.Type.ime()).bottom

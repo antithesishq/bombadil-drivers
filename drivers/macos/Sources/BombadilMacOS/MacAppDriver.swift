@@ -52,7 +52,8 @@ public struct MacAppConfiguration {
 /// (`windows`), and optionally its main menu (`menuBar`):
 ///
 /// ```json
-/// {"running": true, "pid": 123, "actionError": null, "truncated": false,
+/// {"running": true, "pid": 123, "exit": null, "responsive": true,
+///  "actionError": null, "truncated": false,
 ///  "statusItems": [<node>], "windows": [<node>], "menuBar": []}
 /// ```
 ///
@@ -64,6 +65,12 @@ public struct MacAppConfiguration {
 ///  "enabled": true, "focused": false, "selected": null, "checked": null,
 ///  "frame": {"x": 0, "y": 0, "width": 80, "height": 24}, "children": []}
 /// ```
+///
+/// `exit` has the app's exit `status` and whether a signal killed it
+/// (`signaled`) once it stopped. `responsive` is false if the app didn't
+/// answer a read within 3 seconds, and then the rest of the tree is
+/// missing. Closed menus of menu bar extras are in the tree too, with a
+/// zero size.
 ///
 /// It performs `MacAppAction`s. Actions that fail (an element that is
 /// gone, an AX error) don't end the run: the next state has
@@ -100,9 +107,8 @@ public final class MacAppDriver: BombadilDriver {
         stateMetadata = StateMetadata()
         actionError = nil
         try Self.requireAccessibility()
-        // A menu that is open blocks AXPress on its status item until it
-        // closes, so keep messages short and treat timeouts as success.
-        AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), 1.0)
+        // Bound every read, so that a hung app can't stall the driver.
+        AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), 3.0)
 
         let process = Process()
         process.executableURL = URL(fileURLWithPath: configuration.executable)
@@ -233,9 +239,17 @@ public final class MacAppDriver: BombadilDriver {
         var budget = configuration.maxNodes
         defer { profile("tree", since: started, details: "nodes=\(configuration.maxNodes - budget) responsive=\(!unresponsive)") }
         unresponsive = false
+        var exit: JSONValue = .null
+        if let process, !process.isRunning {
+            exit = [
+                "status": .int(Int(process.terminationStatus)),
+                "signaled": .bool(process.terminationReason == .uncaughtSignal),
+            ]
+        }
         var state: [String: JSONValue] = [
             "running": .bool(process?.isRunning ?? false),
             "pid": .int(Int(process?.processIdentifier ?? 0)),
+            "exit": exit,
             "actionError": actionError.map { .string($0) } ?? .null,
             "statusItems": [],
             "windows": [],
@@ -249,6 +263,7 @@ public final class MacAppDriver: BombadilDriver {
             }
         }
         state["truncated"] = .bool(budget <= 0)
+        state["responsive"] = .bool(!unresponsive)
         return .object(state)
     }
 
@@ -429,6 +444,9 @@ public final class MacAppDriver: BombadilDriver {
         else {
             throw MacAppDriverError("the element has no press action, only \(actions)")
         }
+        // Pressing a status item blocks the app's reply until its menu
+        // closes, so don't wait long; `check` takes the timeout as success.
+        AXUIElementSetMessagingTimeout(element, 1.0)
         actionAttempted = true
         try check(AXUIElementPerformAction(element, action as CFString), action)
     }
@@ -496,13 +514,17 @@ public final class MacAppDriver: BombadilDriver {
         throw MacAppDriverError("no element matches \(query)")
     }
 
-    /// The first open menu, if any.
+    /// The first open menu, if any. Closed menus of menu bar items are in
+    /// the tree too, with a zero size.
     func openMenu() -> AXUIElement? {
         var budget = configuration.maxNodes
         func search(_ element: AXUIElement, depth: Int) -> AXUIElement? {
             budget -= 1
             let role: String? = attribute(element, kAXRoleAttribute)
-            if role == kAXMenuRole as String { return element }
+            if role == kAXMenuRole as String {
+                let size: AnyObject? = attribute(element, kAXSizeAttribute)
+                if let size = size.flatMap(self.size), size.width > 0 { return element }
+            }
             guard depth < configuration.maxDepth else { return nil }
             for child in children(element) where budget > 0 {
                 if let found = search(child, depth: depth + 1) { return found }

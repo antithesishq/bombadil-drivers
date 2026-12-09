@@ -9,6 +9,7 @@ import '../driver.dart';
 import '../protocol.dart';
 import 'actions.dart';
 import 'binding.dart';
+import 'png.dart';
 import 'semantics.dart';
 import 'settle.dart' as quiescence;
 
@@ -110,12 +111,7 @@ class FlutterAppDriver implements BombadilDriver, ActionTarget {
         _view.physicalSize.height.ceil(),
       );
       try {
-        final bytes = await image.toByteData(format: ui.ImageByteFormat.png);
-        if (bytes == null) throw StateError('PNG screenshot encoding failed');
-        return bytes.buffer.asUint8List(
-          bytes.offsetInBytes,
-          bytes.lengthInBytes,
-        );
+        return await encodePng(image);
       } finally {
         image.dispose();
       }

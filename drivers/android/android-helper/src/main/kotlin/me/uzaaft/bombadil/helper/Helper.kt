@@ -7,10 +7,11 @@ import android.app.Instrumentation
 import android.app.UiAutomation
 import android.content.ComponentName
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.ColorSpace
 import android.graphics.Rect
 import android.net.LocalServerSocket
 import android.net.LocalSocket
-import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
 import android.util.Log
@@ -25,6 +26,8 @@ import android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction
 import android.view.accessibility.AccessibilityWindowInfo
 import org.json.JSONObject
 import java.io.FileInputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.locks.ReentrantLock
@@ -68,7 +71,21 @@ class Helper : Instrumentation() {
             ui.serviceInfo = info
             ui.setOnAccessibilityEventListener { onEvent(it) }
             // For the task stack, see [topActivity].
-            if (Build.VERSION.SDK_INT >= 29) ui.adoptShellPermissionIdentity()
+            ui.adoptShellPermissionIdentity()
+            // A separate binary connection avoids base64/JSON copies of full-display
+            // pixels and lets cancellation close a transfer independently of actions.
+            val screenshots = LocalServerSocket("$SOCKET-screenshot")
+            Thread({
+                screenshots.use { server ->
+                    while (true) {
+                        try {
+                            server.accept().use { screenshot(it) }
+                        } catch (e: Exception) {
+                            Log.w(TAG, "screenshot connection ended", e)
+                        }
+                    }
+                }
+            }, "bombadil-screenshot").apply { isDaemon = true; start() }
             LocalServerSocket(SOCKET).use { server ->
                 Log.i(TAG, "listening on @$SOCKET")
                 while (true) {
@@ -84,6 +101,28 @@ class Helper : Instrumentation() {
             val result = Bundle()
             result.putString("error", e.toString())
             finish(1, result)
+        }
+    }
+
+    /** One synchronous full-display capture, in screencap's raw wire format. */
+    private fun screenshot(socket: LocalSocket) {
+        // Wait for an explicit request: adb forward may probe a listening socket.
+        if (socket.inputStream.read() != 1) return
+        val bitmap = ui.takeScreenshot()
+        if (bitmap == null) return
+        try {
+            // Leave color/alpha conversion and unsupported formats to native screencap.
+            if (bitmap.config != Bitmap.Config.ARGB_8888 ||
+                bitmap.colorSpace != ColorSpace.get(ColorSpace.Named.SRGB) || bitmap.hasAlpha() ||
+                bitmap.width <= 0 || bitmap.height <= 0 || bitmap.rowBytes != bitmap.width * 4) return
+            val pixels = ByteBuffer.allocate(bitmap.byteCount)
+            bitmap.copyPixelsToBuffer(pixels)
+            val header = ByteBuffer.allocate(16).order(ByteOrder.LITTLE_ENDIAN)
+                .putInt(bitmap.width).putInt(bitmap.height).putInt(1).putInt(1).array()
+            socket.outputStream.write(header)
+            socket.outputStream.write(pixels.array())
+        } finally {
+            bitmap.recycle()
         }
     }
 
@@ -550,19 +589,17 @@ class Helper : Instrumentation() {
         // to the app. On API 35 a batch occasionally comes back malformed
         // (an NPE inside AccessibilityInteractionClient); fetch node by node
         // then.
-        if (Build.VERSION.SDK_INT >= 33) {
-            try {
-                return tree(PREFETCH)
-            } catch (e: RuntimeException) {
-                Log.w(TAG, "prefetching failed; fetching node by node", e)
-            }
+        try {
+            return tree(PREFETCH)
+        } catch (e: RuntimeException) {
+            Log.w(TAG, "prefetching failed; fetching node by node", e)
         }
         return tree(0)
     }
 
     private fun tree(prefetch: Int): String {
         // The node cache misses changes that apps don't send events for.
-        if (Build.VERSION.SDK_INT >= 34) ui.clearCache()
+        ui.clearCache()
         val infos = ArrayList(ui.windows)
         infos.sortWith { a, b -> b.layer.compareTo(a.layer) }
         val windows = ArrayList<Tree.Window>()
@@ -621,7 +658,7 @@ class Helper : Instrumentation() {
         val node = (if (request.has("node")) find(request) else ui.findFocus(AccessibilityNodeInfo.FOCUS_INPUT))
         if (node == null || !node.isEditable) return "!no editable node"
         var current = node.text?.toString() ?: ""
-        if (Build.VERSION.SDK_INT >= 26 && node.isShowingHintText) current = ""
+        if (node.isShowingHintText) current = ""
         val text = if (request.optBoolean("replace")) request.getString("text") else current + request.getString("text")
         val arguments = Bundle()
         arguments.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
@@ -729,7 +766,7 @@ class Helper : Instrumentation() {
             node.selected = info.isSelected
             node.focused = info.isFocused
             node.editable = info.isEditable
-            if (node.editable && Build.VERSION.SDK_INT >= 26 && info.isShowingHintText) node.text = ""
+            if (node.editable && info.isShowingHintText) node.text = ""
             val r = Rect()
             info.getBoundsInScreen(r)
             node.left = r.left

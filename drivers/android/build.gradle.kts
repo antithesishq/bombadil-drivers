@@ -127,7 +127,7 @@ val agentDex by tasks.registering(Exec::class) {
     outputs.dir(out)
     argumentProviders.add {
         listOf(
-            "--release", "--min-api", "26",
+            "--release", "--min-api", "34",
             "--lib", androidHome.get() + "/platforms/android-35/android.jar",
             "--output", out.get().asFile.also { it.mkdirs() }.path,
         ) + agent.compileClasspath.files.filter { it.extension == "jar" }.flatMap { listOf("--classpath", it.path) } +
