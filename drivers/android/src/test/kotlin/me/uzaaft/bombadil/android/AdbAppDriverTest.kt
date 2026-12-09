@@ -59,13 +59,23 @@ class AdbAppDriverTest {
                     previous = result.timestampUs
                 }
                 signal = "frame"
-                done = false
-                assertEquals("refused by device", driver.apply(JsonPrimitive("Back")).notApplied)
                 done = null
                 assertNull(driver.apply(JsonPrimitive("Back")).notApplied)
+                done = false
+                var nextCallsAfterRefusal = 0
+                val originalReply = fixture.helper.reply
+                fixture.helper.reply = { command ->
+                    if (command == "next") nextCallsAfterRefusal++
+                    originalReply(command)
+                }
+                val refused = driver.apply(JsonPrimitive("Back"))
+                assertEquals("refused by device", refused.notApplied)
+                assertEquals(0, nextCallsAfterRefusal)
                 val skipped = driver.apply(Json.parseToJsonElement("""{"Tap":{"text":"missing"}}"""))
                 assertTrue(skipped.notApplied != null)
                 assertTrue(skipped.settled)
+                assertEquals(0, nextCallsAfterRefusal)
+                fixture.helper.reply = originalReply
                 stable = true
                 assertTrue(driver.start().settled)
             } finally {

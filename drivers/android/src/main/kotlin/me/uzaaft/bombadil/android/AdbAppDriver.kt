@@ -145,10 +145,15 @@ class AdbAppDriver(
     /** Hand-offs the agent blocked during the current step. */
     private val blockedIntents = ArrayList<JsonElement>()
     private var state: JsonObject? = null
+    private var lastSettled = true
+    private var lastScreenshot: ScreenshotBlob? = null
+    private var reuseLastScreenshot = false
     private var lastTimestampUs = Long.MIN_VALUE
 
     override fun start(): StateResult {
         lastTimestampUs = Long.MIN_VALUE
+        lastScreenshot = null
+        reuseLastScreenshot = false
         adb.run("wait-for-device", timeoutSeconds = 60)
         waitUntil(60_000, "boot") { adb.shell("getprop sys.boot_completed").trim() == "1" }
         val sdk = adb.shell("getprop ro.build.version.sdk").trim().toInt()
@@ -177,6 +182,7 @@ class AdbAppDriver(
     override fun apply(action: JsonElement): StateResult {
         val started = System.nanoTime()
         step.clear()
+        reuseLastScreenshot = false
         val (tag, args) = when (action) {
             is JsonPrimitive -> action.content to JsonObject(emptyMap())
             is JsonObject -> action.entries.single().let { it.key to it.value.jsonObject }
@@ -219,6 +225,16 @@ class AdbAppDriver(
             result?.get("done") == JsonPrimitive(false) -> result["reason"]?.jsonPrimitive?.contentOrNull ?: "action refused"
             else -> null
         }
+        val currentState = state
+        if (notApplied != null && currentState != null && (agent == null || (result == null && agent.connected))) {
+            reuseLastScreenshot = lastScreenshot != null
+            return finish(
+                action,
+                started,
+                initial = false,
+                captured = StateResult(currentState, settled = lastSettled, notApplied = notApplied),
+            )
+        }
         val fresh = if (agent == null || tag == "Home") {
             settle(action, started, fromTop = if (agent != null) lastTop else null)
         } else {
@@ -229,10 +245,18 @@ class AdbAppDriver(
 
     override fun screenshot(): ScreenshotBlob? {
         if (!screenshots) return null
-        if (screenshotFormat == "jpeg") {
-            helper.screenshotJpeg(usePrefetch = !inAgent)?.let { return ScreenshotBlob("image/jpeg", it) }
+        if (reuseLastScreenshot) {
+            reuseLastScreenshot = false
+            lastScreenshot?.let { return it }
         }
-        return screenshotPng()?.let { ScreenshotBlob("image/png", it) }
+        val blob = if (screenshotFormat == "jpeg") {
+            helper.screenshotJpeg(usePrefetch = !inAgent)?.let { ScreenshotBlob("image/jpeg", it) }
+                ?: screenshotPng()?.let { ScreenshotBlob("image/png", it) }
+        } else {
+            screenshotPng()?.let { ScreenshotBlob("image/png", it) }
+        }
+        lastScreenshot = blob
+        return blob
     }
 
     override fun screenshotPng(): ByteArray? {
@@ -456,11 +480,12 @@ class AdbAppDriver(
     }
 
     private fun finish(lastAction: JsonElement, started: Long, initial: Boolean, captured: StateResult): StateResult {
-        if (screenshots && screenshotFormat == "jpeg") {
+        if (screenshots && screenshotFormat == "jpeg" && !reuseLastScreenshot) {
             helper.beginScreenshotJpeg(usePrefetch = !inAgent)
         }
         val fresh = captured.state.jsonObject
         state = fresh
+        lastSettled = captured.settled
         timingLog?.appendText(
             JsonObject(
                 step + mapOf(

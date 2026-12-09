@@ -840,18 +840,40 @@ class Helper : Instrumentation() {
     private fun scroll(request: JSONObject): String {
         val node = find(request) ?: return "!no such node"
         val direction = request.getString("direction")
-        val (directional, relative) = when (direction) {
-            "down" -> AccessibilityAction.ACTION_SCROLL_DOWN to AccessibilityAction.ACTION_SCROLL_FORWARD
-            "up" -> AccessibilityAction.ACTION_SCROLL_UP to AccessibilityAction.ACTION_SCROLL_BACKWARD
-            "right" -> AccessibilityAction.ACTION_SCROLL_RIGHT to AccessibilityAction.ACTION_SCROLL_FORWARD
-            "left" -> AccessibilityAction.ACTION_SCROLL_LEFT to AccessibilityAction.ACTION_SCROLL_BACKWARD
+        val (directional, relative, oppositeDirectional, oppositeRelative) = when (direction) {
+            "down" -> listOf(
+                AccessibilityAction.ACTION_SCROLL_DOWN,
+                AccessibilityAction.ACTION_SCROLL_FORWARD,
+                AccessibilityAction.ACTION_SCROLL_UP,
+                AccessibilityAction.ACTION_SCROLL_BACKWARD,
+            )
+            "up" -> listOf(
+                AccessibilityAction.ACTION_SCROLL_UP,
+                AccessibilityAction.ACTION_SCROLL_BACKWARD,
+                AccessibilityAction.ACTION_SCROLL_DOWN,
+                AccessibilityAction.ACTION_SCROLL_FORWARD,
+            )
+            "right" -> listOf(
+                AccessibilityAction.ACTION_SCROLL_RIGHT,
+                AccessibilityAction.ACTION_SCROLL_FORWARD,
+                AccessibilityAction.ACTION_SCROLL_LEFT,
+                AccessibilityAction.ACTION_SCROLL_BACKWARD,
+            )
+            "left" -> listOf(
+                AccessibilityAction.ACTION_SCROLL_LEFT,
+                AccessibilityAction.ACTION_SCROLL_BACKWARD,
+                AccessibilityAction.ACTION_SCROLL_RIGHT,
+                AccessibilityAction.ACTION_SCROLL_FORWARD,
+            )
             else -> throw IllegalArgumentException("unknown direction $direction")
         }
         val actions = node.actionList
         if (actions.contains(directional)) return if (node.performAction(directional.id)) "action" else "!at the end"
-        val vertical = direction == "down" || direction == "up"
         // Forward/backward is ambiguous for nodes that scroll both ways; trust it for the other cases.
         if (actions.contains(relative)) return if (node.performAction(relative.id)) "action" else "!at the end"
+        // Android/Compose removes a direction's scroll action once at that end while keeping the opposite one.
+        if (actions.contains(oppositeDirectional) || actions.contains(oppositeRelative)) return "!at the end"
+        val vertical = direction == "down" || direction == "up"
         val r = Rect()
         node.getBoundsInScreen(r)
         val dx = if (vertical) 0 else r.width() * 3 / 10
