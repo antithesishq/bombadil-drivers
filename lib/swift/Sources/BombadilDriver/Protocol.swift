@@ -18,18 +18,30 @@ public struct StateMetadata: Equatable {
     }
 }
 
+/// Binary payload declared on a `state` message, written raw right after the JSON newline.
+private struct Blob: Encodable {
+    let name: String
+    let mediaType: String
+    let bytes: Int
+
+    private enum CodingKeys: String, CodingKey {
+        case name
+        case mediaType = "media_type"
+        case bytes
+    }
+}
+
 /// Messages the driver sends to Bombadil.
 public enum DriverMessage: Equatable, Encodable {
     /// `stallTimeoutMs`, if set, replaces Bombadil's default stall timeout
     /// (30 seconds) for every `state`, the first included.
-    case hello(name: String, stallTimeoutMs: Int? = nil)
+    case initialized(name: String, stallTimeoutMs: Int? = nil)
     case state(JSONValue, screenshotPNG: Data? = nil, metadata: StateMetadata = StateMetadata())
     case error(message: String)
 
     private enum CodingKeys: String, CodingKey {
-        case type, `protocol`, name, state, message
+        case type, `protocol`, name, state, message, blobs
         case stallTimeoutMs = "stall_timeout_ms"
-        case screenshotPNGBytes = "screenshot_png_bytes"
         case settled
         case notApplied = "not_applied"
         case timestampUs = "timestamp_us"
@@ -38,12 +50,13 @@ public enum DriverMessage: Equatable, Encodable {
     public func encode(to encoder: Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
         switch self {
-        case .hello(let name, let stallTimeoutMs):
-            try container.encode("hello", forKey: .type)
+        case .initialized(let name, let stallTimeoutMs):
+            try container.encode("initialized", forKey: .type)
             try container.encode(protocolVersion, forKey: .protocol)
             try container.encode(name, forKey: .name)
             try container.encodeIfPresent(stallTimeoutMs, forKey: .stallTimeoutMs)
         case .state(let state, let screenshotPNG, let metadata):
+            let blobs: [Blob]?
             if let screenshotPNG {
                 guard screenshotPNG.count <= 256 * 1024 * 1024,
                     screenshotPNG.starts(with: [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
@@ -52,10 +65,13 @@ public enum DriverMessage: Equatable, Encodable {
                         codingPath: encoder.codingPath,
                         debugDescription: "Screenshot must start with the PNG signature and be at most 256 MiB"))
                 }
+                blobs = [Blob(name: "screenshot", mediaType: "image/png", bytes: screenshotPNG.count)]
+            } else {
+                blobs = nil
             }
             try container.encode("state", forKey: .type)
             try container.encode(state, forKey: .state)
-            try container.encodeIfPresent(screenshotPNG?.count, forKey: .screenshotPNGBytes)
+            try container.encodeIfPresent(blobs, forKey: .blobs)
             try container.encode(metadata.settled, forKey: .settled)
             try container.encodeIfPresent(metadata.notApplied, forKey: .notApplied)
             try container.encodeIfPresent(metadata.timestampUs, forKey: .timestampUs)
@@ -68,7 +84,7 @@ public enum DriverMessage: Equatable, Encodable {
 
 /// Messages Bombadil sends to the driver.
 public enum BombadilMessage: Equatable, Decodable {
-    case apply(action: JSONValue)
+    case applyAction(action: JSONValue)
     case terminate
 
     private enum CodingKeys: String, CodingKey {
@@ -79,7 +95,7 @@ public enum BombadilMessage: Equatable, Decodable {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         switch try container.decode(String.self, forKey: .type) {
         case "apply_action":
-            self = .apply(action: try container.decode(JSONValue.self, forKey: .action))
+            self = .applyAction(action: try container.decode(JSONValue.self, forKey: .action))
         case "terminate":
             self = .terminate
         case let type:

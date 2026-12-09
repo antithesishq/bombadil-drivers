@@ -71,7 +71,7 @@ Future<void> runDriver(
       .transform(const LineSplitter())
       .where((line) => line.trim().isNotEmpty);
 
-  await send(Hello(driver.name, stallTimeout: stallTimeout));
+  await send(Initialized(driver.name, stallTimeout: stallTimeout));
   try {
     final initial = await driver.start();
     if (initial.notApplied != null) {

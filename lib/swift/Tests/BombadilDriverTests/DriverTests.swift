@@ -66,10 +66,12 @@ final class DriverTests: XCTestCase {
             frames += 1
             output.append($0)
         })
-        var expected = Data((#"{"name":"fake","protocol":0,"type":"hello"}"# + "\n").utf8)
+        var expected = Data((#"{"name":"fake","protocol":0,"type":"initialized"}"# + "\n").utf8)
         for index in 0..<3 {
-            let screenshotField = index == 1 ? "" : "\"screenshot_png_bytes\":\(png.count),"
-            expected.append(Data(("{\(screenshotField)\"settled\":true,\"state\":{\"applied\":\(index)},\"timestamp_us\":123,\"type\":\"state\"}\n").utf8))
+            let blobsField = index == 1
+                ? ""
+                : "\"blobs\":[{\"bytes\":\(png.count),\"media_type\":\"image/png\",\"name\":\"screenshot\"}],"
+            expected.append(Data(("{\(blobsField)\"settled\":true,\"state\":{\"applied\":\(index)},\"timestamp_us\":123,\"type\":\"state\"}\n").utf8))
             if index != 1 { expected.append(png) }
         }
         XCTAssertEqual(output, expected, "PNG bytes must be followed immediately by the next JSON frame")
@@ -82,7 +84,7 @@ final class DriverTests: XCTestCase {
             driver.screenshots = [png]
             let (output, error) = session(driver, [])
             XCTAssertNotNil(error)
-            XCTAssertEqual(output.count, 2) // hello and error, never a partial state
+            XCTAssertEqual(output.count, 2) // initialized and error, never a partial state
             XCTAssertTrue(output.last?.contains(#""type":"error""#) == true)
             XCTAssertTrue(driver.stopped)
         }
@@ -93,7 +95,8 @@ final class DriverTests: XCTestCase {
         png.count = 256 * 1024 * 1024
         let encoded = try JSONEncoder().encode(DriverMessage.state(nil, screenshotPNG: png))
         XCTAssertEqual(try JSONDecoder().decode(JSONValue.self, from: encoded), [
-            "type": "state", "state": nil, "settled": true, "screenshot_png_bytes": .int(png.count),
+            "type": "state", "state": nil, "settled": true,
+            "blobs": [["name": "screenshot", "media_type": "image/png", "bytes": .int(png.count)]],
         ])
         png.append(0)
         XCTAssertThrowsError(try JSONEncoder().encode(DriverMessage.state(nil, screenshotPNG: png)))
@@ -110,7 +113,7 @@ final class DriverTests: XCTestCase {
         ])
         XCTAssertNil(error)
         XCTAssertEqual(output, [
-            #"{"name":"fake","protocol":0,"type":"hello"}"#,
+            #"{"name":"fake","protocol":0,"type":"initialized"}"#,
             #"{"settled":true,"state":{"applied":0},"timestamp_us":123,"type":"state"}"#,
             #"{"settled":true,"state":{"applied":1},"timestamp_us":123,"type":"state"}"#,
             #"{"settled":true,"state":{"applied":2},"timestamp_us":123,"type":"state"}"#,
@@ -173,7 +176,7 @@ final class DriverTests: XCTestCase {
         driver.stateMetadata.notApplied = "invalid initial outcome"
         let (output, error) = session(driver, [])
         XCTAssertNotNil(error)
-        XCTAssertEqual(output.count, 2) // hello and error, no invalid state
+        XCTAssertEqual(output.count, 2) // initialized and error, no invalid state
         XCTAssertTrue(driver.stopped)
     }
 
@@ -183,7 +186,7 @@ final class DriverTests: XCTestCase {
         driver.appliedMetadata = StateMetadata(timestampUs: 122)
         let (output, error) = session(driver, [#"{"type":"apply_action","action":"Tap"}"#])
         XCTAssertNotNil(error)
-        XCTAssertEqual(output.count, 3) // hello, initial state, error
+        XCTAssertEqual(output.count, 3) // initialized, initial state, error
         XCTAssertTrue(driver.stopped)
     }
 
@@ -211,7 +214,7 @@ final class DriverTests: XCTestCase {
         XCTAssertTrue(driver.stopped)
     }
 
-    func testAnnouncesTheStallTimeoutInTheHello() {
+    func testAnnouncesTheStallTimeoutInInitialized() {
         final class SlowDriver: BombadilDriver {
             let name = "slow"
             let stallTimeoutMs: Int? = 90_000
@@ -222,7 +225,7 @@ final class DriverTests: XCTestCase {
         let (output, error) = session(SlowDriver(), [#"{"type":"terminate"}"#])
         XCTAssertNil(error)
         XCTAssertEqual(
-            output.first, #"{"name":"slow","protocol":0,"stall_timeout_ms":90000,"type":"hello"}"#)
+            output.first, #"{"name":"slow","protocol":0,"stall_timeout_ms":90000,"type":"initialized"}"#)
     }
 
     func testDecodesIntegersAsIntegers() throws {

@@ -68,7 +68,10 @@ Future<(List<Object?>, Object?)> session(
     final message = jsonDecode(utf8.decode(bytes.sublist(offset, newline)));
     sent.add(message);
     offset = newline + 1;
-    final length = (message as Map)['screenshot_png_bytes'] as int? ?? 0;
+    final blobs = (message as Map)['blobs'] as List?;
+    final length = blobs == null
+        ? 0
+        : blobs.fold<int>(0, (sum, b) => sum + ((b as Map)['bytes'] as int));
     expect(offset + length, lessThanOrEqualTo(bytes.length));
     offset += length;
   }
@@ -86,8 +89,21 @@ void main() {
         '{"type":"terminate"}',
       ], wire: wire);
       expect(error, isNull);
-      expect((sent[1] as Map)['screenshot_png_bytes'], screenshot.length + 1);
-      expect((sent[2] as Map)['screenshot_png_bytes'], screenshot.length + 1);
+      expect((sent[1] as Map)['blobs'], [
+        {
+          'name': 'screenshot',
+          'media_type': 'image/png',
+          'bytes': screenshot.length + 1,
+        },
+      ]);
+      expect((sent[2] as Map)['blobs'], [
+        {
+          'name': 'screenshot',
+          'media_type': 'image/png',
+          'bytes': screenshot.length + 1,
+        },
+      ]);
+      expect((sent[2] as Map).containsKey('screenshot_png_bytes'), isFalse);
       expect((sent[2] as Map)['state'], {'applied': 1});
       expect(wire, [
         ...utf8.encode('${jsonEncode(sent[0])}\n'),
@@ -118,11 +134,17 @@ void main() {
       ..initial = const State(EncodedJson('null'), screenshotPng: screenshot);
     final wire = <int>[];
     final (sent, error) = await session(driver, [
-      '{"type":"apply","action":"Back"}',
+      '{"type":"apply_action","action":"Back"}',
     ], wire: wire);
     expect(error, isNull);
-    expect((sent[1] as Map)['screenshot_png_bytes'], screenshot.length);
-    expect((sent[2] as Map).containsKey('screenshot_png_bytes'), isFalse);
+    expect((sent[1] as Map)['blobs'], [
+      {
+        'name': 'screenshot',
+        'media_type': 'image/png',
+        'bytes': screenshot.length,
+      },
+    ]);
+    expect((sent[2] as Map).containsKey('blobs'), isFalse);
     expect(wire, [
       ...utf8.encode('${jsonEncode(sent[0])}\n'),
       ...utf8.encode('${jsonEncode(sent[1])}\n'),
@@ -149,7 +171,7 @@ void main() {
       (state as Map).remove('timestamp_us');
     }
     expect(sent, [
-      {'type': 'hello', 'protocol': 0, 'name': 'fake'},
+      {'type': 'initialized', 'protocol': 0, 'name': 'fake'},
       {
         'type': 'state',
         'settled': true,
@@ -212,7 +234,13 @@ void main() {
           'settled': false,
           'not_applied': 'no node "missing"\ntry again',
           'timestamp_us': 1700000000000001,
-          'screenshot_png_bytes': screenshot.length,
+          'blobs': [
+            {
+              'name': 'screenshot',
+              'media_type': 'image/png',
+              'bytes': screenshot.length,
+            },
+          ],
         };
         expect(message.toJson(), expected);
         expect(jsonDecode(message.encode()), expected);
@@ -258,7 +286,7 @@ void main() {
     final (sent, error) = await session(driver, []);
     expect(error, isStateError);
     expect(sent, [
-      {'type': 'hello', 'protocol': 0, 'name': 'fake'},
+      {'type': 'initialized', 'protocol': 0, 'name': 'fake'},
       {
         'type': 'error',
         'message': 'Bad state: initial state must not contain not_applied',

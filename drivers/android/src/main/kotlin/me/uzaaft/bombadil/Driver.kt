@@ -4,6 +4,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -113,12 +114,25 @@ fun runDriver(
             put("settled", result.settled)
             result.notApplied?.let { put("not_applied", it) }
             put("timestamp_us", lastTimestampUs)
-            screenshot?.let { put("screenshot_png_bytes", it.size) }
+            screenshot?.let {
+                put(
+                    "blobs",
+                    buildJsonArray {
+                        add(
+                            buildJsonObject {
+                                put("name", "screenshot")
+                                put("media_type", "image/png")
+                                put("bytes", it.size)
+                            },
+                        )
+                    },
+                )
+            }
         }, screenshot)
     }
 
     send(buildJsonObject {
-        put("type", "hello")
+        put("type", "initialized")
         put("protocol", PROTOCOL_VERSION)
         put("name", driver.name)
         driver.stallTimeoutMs?.let { put("stall_timeout_ms", it) }

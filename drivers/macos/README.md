@@ -15,8 +15,9 @@ Build with `/usr/bin/swift build -c release`, then run
 `.build/release/bombadil-macos -- <app executable> [arguments...]`.
 Use `--profile` to log tree-read, settling, action, and screenshot timings
 to stderr. Protocol JSON lines and their raw PNG payloads go to stdout.
-The shared Swift SDK writes `screenshot_png_bytes` and sends the PNG immediately
-after the state line, without a separator before the next message.
+The shared Swift SDK declares the screenshot in `blobs` (`image/png`) and sends
+the raw PNG immediately after the state line, without a separator before the
+next message.
 
 See the [action model](Sources/BombadilMacOS/MacAppAction.swift) and
 [GUI session launcher](scripts/run-in-gui-session.sh). The default settling

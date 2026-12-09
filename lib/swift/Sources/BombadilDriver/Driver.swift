@@ -82,14 +82,14 @@ public func runDriver(
         try send(.state(state, screenshotPNG: driver.screenshotPNG(), metadata: metadata))
     }
 
-    try send(.hello(name: driver.name, stallTimeoutMs: driver.stallTimeoutMs))
+    try send(.initialized(name: driver.name, stallTimeoutMs: driver.stallTimeoutMs))
     defer { driver.stop() }
     do {
         try sendState(driver.start(), initial: true)
         while let line = readLine() {
             if line.allSatisfy(\.isWhitespace) { continue }
             switch try decoder.decode(BombadilMessage.self, from: Data(line.utf8)) {
-            case .apply(let action):
+            case .applyAction(let action):
                 try sendState(driver.apply(action))
             case .terminate:
                 return

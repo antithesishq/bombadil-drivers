@@ -65,13 +65,13 @@ class DriverTest {
         }
         val input = listOf("""{"type":"apply_action","action":"Back"}""").iterator()
         runDriver(driver, { if (input.hasNext()) input.next() else null }, output)
-        val hello = """{"type":"hello","protocol":0,"name":"fake"}""" + "\n"
-        val first = """{"type":"state","state":{"applied":0},"settled":true,"timestamp_us":1000000,"screenshot_png_bytes":${png.size}}""" + "\n"
+        val initialized = """{"type":"initialized","protocol":0,"name":"fake"}""" + "\n"
+        val first = """{"type":"state","state":{"applied":0},"settled":true,"timestamp_us":1000000,"blobs":[{"name":"screenshot","media_type":"image/png","bytes":${png.size}}]}""" + "\n"
         val next = """{"type":"state","state":{"applied":1},"settled":true,"timestamp_us":1000001}""" + "\n"
-        val throughPayload = (hello + first).toByteArray(Charsets.UTF_8) + png
+        val throughPayload = (initialized + first).toByteArray(Charsets.UTF_8) + png
         assertContentEquals(throughPayload + next.toByteArray(Charsets.UTF_8), output.toByteArray())
         assertEquals(3, flushed.size)
-        assertContentEquals(hello.toByteArray(Charsets.UTF_8), flushed[0])
+        assertContentEquals(initialized.toByteArray(Charsets.UTF_8), flushed[0])
         assertContentEquals(throughPayload, flushed[1])
         assertContentEquals(output.toByteArray(), flushed[2])
     }
@@ -92,7 +92,7 @@ class DriverTest {
         )
         assertEquals(
             listOf(
-                """{"type":"hello","protocol":0,"name":"fake"}""",
+                """{"type":"initialized","protocol":0,"name":"fake"}""",
                 """{"type":"state","state":{"applied":0},"settled":true,"timestamp_us":1000000}""",
                 """{"type":"state","state":{"applied":1},"settled":true,"timestamp_us":1000001}""",
                 """{"type":"state","state":{"applied":2},"settled":true,"timestamp_us":1000002}""",
@@ -115,19 +115,19 @@ class DriverTest {
         }
         assertEquals("unknown message type `apply`", error.message)
         assertTrue(driver.applied.isEmpty())
-        assertEquals(listOf("hello", "state", "error"), output.map { Json.parseToJsonElement(it).jsonObject["type"]!!.jsonPrimitive.content })
+        assertEquals(listOf("initialized", "state", "error"), output.map { Json.parseToJsonElement(it).jsonObject["type"]!!.jsonPrimitive.content })
         assertTrue(driver.stopped)
     }
 
     @Test
-    fun announcesTheStallTimeoutInTheHello() {
+    fun announcesTheStallTimeoutInInitialized() {
         val driver = object : BombadilDriver by FakeDriver() {
             override val stallTimeoutMs = 120_000L
         }
         val output = mutableListOf<String>()
         session(driver, listOf("""{"type":"terminate"}"""), output)
         assertEquals(
-            Json.parseToJsonElement("""{"type":"hello","protocol":0,"name":"fake","stall_timeout_ms":120000}"""),
+            Json.parseToJsonElement("""{"type":"initialized","protocol":0,"name":"fake","stall_timeout_ms":120000}"""),
             Json.parseToJsonElement(output.first()),
         )
     }
@@ -148,7 +148,7 @@ class DriverTest {
         val output = mutableListOf<String>()
         session(driver, listOf("""{"type":"apply_action","action":"Slow"}""", """{"type":"terminate"}"""), output)
         // The aborted action is no error: Bombadil asked to stop.
-        assertEquals(listOf("hello", "state"), output.map { Json.parseToJsonElement(it).jsonObject["type"]!!.jsonPrimitive.content })
+        assertEquals(listOf("initialized", "state"), output.map { Json.parseToJsonElement(it).jsonObject["type"]!!.jsonPrimitive.content })
         assertTrue(fake.stopped)
     }
 
@@ -179,7 +179,7 @@ class DriverTest {
         assertEquals(listOf(true, false), states.map { it.getValue("settled").jsonPrimitive.boolean })
         assertTrue("not_applied" !in states.first())
         assertEquals(JsonPrimitive("no matching node"), states.last()["not_applied"])
-        assertTrue(states.all { it["state"] == appState && "screenshot_png" !in it && "screenshot_png_bytes" !in it })
+        assertTrue(states.all { it["state"] == appState && "blobs" !in it && "screenshot_png" !in it && "screenshot_png_bytes" !in it })
     }
 
     @Test
@@ -190,7 +190,7 @@ class DriverTest {
         }
         val output = mutableListOf<String>()
         assertFailsWith<IllegalArgumentException> { session(driver, emptyList(), output) }
-        assertEquals(listOf("hello", "error"), output.map { Json.parseToJsonElement(it).jsonObject["type"]!!.jsonPrimitive.content })
+        assertEquals(listOf("initialized", "error"), output.map { Json.parseToJsonElement(it).jsonObject["type"]!!.jsonPrimitive.content })
         assertTrue(fake.stopped)
     }
 

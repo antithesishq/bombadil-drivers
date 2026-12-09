@@ -13,8 +13,8 @@ sealed class DriverMessage {
   String encode() => jsonEncode(toJson());
 }
 
-class Hello extends DriverMessage {
-  const Hello(this.name, {this.stallTimeout});
+class Initialized extends DriverMessage {
+  const Initialized(this.name, {this.stallTimeout});
 
   final String name;
 
@@ -24,7 +24,7 @@ class Hello extends DriverMessage {
 
   @override
   Map<String, Object?> toJson() => {
-    'type': 'hello',
+    'type': 'initialized',
     'protocol': protocolVersion,
     'name': name,
     if (stallTimeout case final timeout?)
@@ -61,7 +61,14 @@ class State extends DriverMessage {
     'settled': settled,
     if (notApplied case final reason?) 'not_applied': reason,
     if (timestampUs case final timestamp?) 'timestamp_us': timestamp,
-    if (screenshotPng case final bytes?) 'screenshot_png_bytes': bytes.length,
+    if (screenshotPng case final bytes?)
+      'blobs': [
+        {
+          'name': 'screenshot',
+          'media_type': 'image/png',
+          'bytes': bytes.length,
+        },
+      ],
   };
 
   @override
@@ -107,7 +114,7 @@ sealed class BombadilMessage {
   factory BombadilMessage.fromJson(Object? json) {
     if (json is Map<String, Object?>) {
       switch (json['type']) {
-        case 'apply_action':
+        case 'apply_action' when json.containsKey('action'):
           return ApplyAction(json['action']);
         case 'terminate':
           return const Terminate();
