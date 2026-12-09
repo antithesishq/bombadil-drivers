@@ -30,6 +30,9 @@ data class StateResult(
     val timestampUs: Long = Instant.now().let { it.epochSecond * 1_000_000 + it.nano / 1_000 },
 )
 
+/** Encoded screenshot blob returned by a driver. */
+class ScreenshotBlob(val mediaType: String, val bytes: ByteArray)
+
 /**
  * Drives one app session for Bombadil.
  *
@@ -54,6 +57,8 @@ interface BombadilDriver {
     fun apply(action: JsonElement): StateResult
 
     fun screenshotPng(): ByteArray? = null
+
+    fun screenshot(): ScreenshotBlob? = null
 
     /** Shuts the app down. */
     fun stop()
@@ -107,7 +112,7 @@ fun runDriver(
     fun state(result: StateResult, initial: Boolean = false) {
         require(!initial || result.notApplied == null) { "initial state cannot have not_applied" }
         lastTimestampUs = maxOf(lastTimestampUs, result.timestampUs)
-        val screenshot = driver.screenshotPng()
+        val screenshot = driver.screenshot() ?: driver.screenshotPng()?.let { ScreenshotBlob("image/png", it) }
         send(buildJsonObject {
             put("type", "state")
             put("state", result.state)
@@ -121,14 +126,14 @@ fun runDriver(
                         add(
                             buildJsonObject {
                                 put("name", "screenshot")
-                                put("media_type", "image/png")
-                                put("bytes", it.size)
+                                put("media_type", it.mediaType)
+                                put("bytes", it.bytes.size)
                             },
                         )
                     },
                 )
             }
-        }, screenshot)
+        }, screenshot?.bytes)
     }
 
     send(buildJsonObject {

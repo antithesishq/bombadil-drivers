@@ -25,6 +25,7 @@ import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction
 import android.view.accessibility.AccessibilityWindowInfo
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.io.FileInputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -104,7 +105,11 @@ class Helper : Instrumentation() {
         }
     }
 
-    /** Persistent full-display capture connection using framed replies (0=unsupported, 1=unchanged, 2=raw). */
+    /**
+     * Persistent full-display capture connection using framed replies:
+     * - request `1` (raw RGBA for host PNG): replies `0`=unsupported, `1`=unchanged, `2`+16B header+pixels.
+     * - request `2` (on-device JPEG q50): replies `0`=unsupported, `3`+4B LE length+JPEG bytes.
+     */
     private fun screenshot(socket: LocalSocket) {
         val input = socket.inputStream
         val output = socket.outputStream
@@ -114,10 +119,14 @@ class Helper : Instrumentation() {
         var previousWidth = 0
         var previousHeight = 0
         val header = ByteBuffer.allocate(17).order(ByteOrder.LITTLE_ENDIAN)
+        val jpegHeader = ByteBuffer.allocate(5).order(ByteOrder.LITTLE_ENDIAN)
+        val jpegOut = object : ByteArrayOutputStream(128 * 1024) {
+            fun rawBuffer(): ByteArray = buf
+        }
         while (true) {
             // Wait for an explicit request: adb forward may probe a listening socket.
             val req = input.read()
-            if (req != 1) return
+            if (req != 1 && req != 2) return
             val bitmap = ui.takeScreenshot()
             if (bitmap == null) {
                 hasPrevious = false
@@ -126,6 +135,23 @@ class Helper : Instrumentation() {
                 continue
             }
             try {
+                if (req == 2) {
+                    hasPrevious = false
+                    jpegOut.reset()
+                    if (!bitmap.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, jpegOut) || jpegOut.size() <= 0) {
+                        output.write(0)
+                        output.flush()
+                        continue
+                    }
+                    val size = jpegOut.size()
+                    jpegHeader.clear()
+                    jpegHeader.put(3.toByte())
+                    jpegHeader.putInt(size)
+                    output.write(jpegHeader.array())
+                    output.write(jpegOut.rawBuffer(), 0, size)
+                    output.flush()
+                    continue
+                }
                 // Leave color/alpha conversion and unsupported formats to native screencap.
                 if (bitmap.config != Bitmap.Config.ARGB_8888 ||
                     bitmap.colorSpace != ColorSpace.get(ColorSpace.Named.SRGB) || bitmap.hasAlpha() ||
@@ -783,6 +809,7 @@ class Helper : Instrumentation() {
     private companion object {
         const val TAG = "BombadilHelper"
         const val SOCKET = "bombadil-helper"
+        const val JPEG_QUALITY = 50
 
         // A node and up to 50 descendants per round trip, without stopping
         // early when the next request comes in. Measured on API 35, Now in

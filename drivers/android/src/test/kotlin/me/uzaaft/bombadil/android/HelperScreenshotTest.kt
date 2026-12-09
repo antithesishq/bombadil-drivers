@@ -92,6 +92,35 @@ class HelperScreenshotTest {
     }
 
     @Test
+    fun persistentJpegCaptureAndFallback() = withHelper { helper, server ->
+        val sampleJpeg = byteArrayOf(0xff.toByte(), 0xd8.toByte(), 0xff.toByte(), 0xe0.toByte(), 0x00, 0x10, 0xff.toByte(), 0xd9.toByte())
+        val peer = CompletableFuture.runAsync {
+            server.accept().use { socket ->
+                val input = socket.getInputStream()
+                val output = socket.getOutputStream()
+                // 1. Valid JPEG (status 3 + 4B LE len + payload).
+                assertEquals(2, input.read())
+                val frame = ByteBuffer.allocate(5 + sampleJpeg.size).order(ByteOrder.LITTLE_ENDIAN)
+                    .put(3.toByte()).putInt(sampleJpeg.size).put(sampleJpeg).array()
+                output.write(frame)
+                output.flush()
+                // 2. Unsupported/failed (status 0) keeps socket open.
+                assertEquals(2, input.read())
+                output.write(0)
+                output.flush()
+                // 3. Subsequent JPEG on the same socket succeeds.
+                assertEquals(2, input.read())
+                output.write(frame)
+                output.flush()
+            }
+        }
+        assertContentEquals(sampleJpeg, helper.screenshotJpeg())
+        assertNull(helper.screenshotJpeg())
+        assertContentEquals(sampleJpeg, helper.screenshotJpeg())
+        peer.get(3, TimeUnit.SECONDS)
+    }
+
+    @Test
     fun truncatedAndUnavailableCaptureRequestNativeFallback() = withHelper { helper, server ->
         val peer = CompletableFuture.runAsync {
             server.accept().use { socket ->

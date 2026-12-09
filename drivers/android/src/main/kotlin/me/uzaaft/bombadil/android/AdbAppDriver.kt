@@ -14,6 +14,7 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.long
 import me.uzaaft.bombadil.BombadilDriver
+import me.uzaaft.bombadil.ScreenshotBlob
 import me.uzaaft.bombadil.StateResult
 import me.uzaaft.bombadil.runDriver
 import java.io.File
@@ -119,8 +120,10 @@ class AdbAppDriver(
      * the app animates in virtual time. Needs [agentApk].
      */
     virtualFrameClock: Boolean = false,
-    /** Capture and send a PNG screenshot with every state. */
+    /** Capture and send a screenshot with every state. */
     private val screenshots: Boolean = true,
+    /** Screenshot encoding format: `"jpeg"` (on-device q50, fast) or `"png"`. */
+    private val screenshotFormat: String = "jpeg",
     /** A file to append each step's timings to, as JSON lines. */
     private val timingLog: File? = null,
     override val stallTimeoutMs: Long? = 120_000,
@@ -222,6 +225,14 @@ class AdbAppDriver(
             settleAfterAgent(action, started, result)
         }
         return fresh.copy(notApplied = notApplied)
+    }
+
+    override fun screenshot(): ScreenshotBlob? {
+        if (!screenshots) return null
+        if (screenshotFormat == "jpeg") {
+            helper.screenshotJpeg()?.let { return ScreenshotBlob("image/jpeg", it) }
+        }
+        return screenshotPng()?.let { ScreenshotBlob("image/png", it) }
     }
 
     override fun screenshotPng(): ByteArray? {
@@ -487,6 +498,7 @@ class AdbAppDriver(
  * ```
  * bombadil-android --package <package> [--apk <file>] [--agent <apk>] [--grant <permission>]...
  *                  [--allow-external-activities] [--virtual-frame-clock] [--no-screenshots]
+ *                  [--screenshot-format jpeg|png]
  * ```
  *
  * The device is the first serial in `BOMBADIL_ANDROID_SERIALS`
@@ -503,6 +515,7 @@ fun main(args: Array<String>) {
     var allowExternal = false
     var virtualClock = false
     var screenshots = true
+    var screenshotFormat = "jpeg"
     val rest = args.iterator()
     while (rest.hasNext()) {
         when (val arg = rest.next()) {
@@ -513,6 +526,12 @@ fun main(args: Array<String>) {
             "--allow-external-activities" -> allowExternal = true
             "--virtual-frame-clock" -> virtualClock = true
             "--no-screenshots" -> screenshots = false
+            "--screenshot-format" -> {
+                screenshotFormat = rest.next()
+                require(screenshotFormat == "jpeg" || screenshotFormat == "png") {
+                    "unknown --screenshot-format `$screenshotFormat` (expected `jpeg` or `png`)"
+                }
+            }
             else -> error("unknown argument `$arg`")
         }
     }
@@ -529,6 +548,7 @@ fun main(args: Array<String>) {
             allowExternalActivities = allowExternal,
             virtualFrameClock = virtualClock,
             screenshots = screenshots,
+            screenshotFormat = screenshotFormat,
         ),
     )
 }

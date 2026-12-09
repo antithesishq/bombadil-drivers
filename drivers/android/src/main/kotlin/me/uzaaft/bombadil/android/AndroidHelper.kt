@@ -7,6 +7,8 @@ import java.io.IOException
 import java.io.OutputStream
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.security.MessageDigest
 
 /**
@@ -50,6 +52,64 @@ class AndroidHelper(adb: Adb) : DeviceSocket(adb, SOCKET) {
     private var lastPng: ByteArray? = null
     private var pngEncoder: PngEncoder? = null
     @Volatile private var captureCancelled = false
+
+    /** Captures a JPEG on-device through the helper's persistent screenshot socket; null requests fallback. */
+    fun screenshotJpeg(): ByteArray? {
+        check(!captureCancelled) { "cancelled" }
+        if (!connected) return null
+        val lenBuf = ByteArray(4)
+        for (attempt in 0..1) {
+            val reused = capture != null
+            try {
+                val (input, output) = ensureScreenshotSocket()
+                output.write(2)
+                output.flush()
+                val status = input.read()
+                check(!captureCancelled) { "cancelled" }
+                when (status) {
+                    -1 -> {
+                        closeScreenshotSocket()
+                        if (reused && attempt == 0) continue
+                        return null
+                    }
+                    0 -> {
+                        lastPng = null
+                        return null
+                    }
+                    3 -> {
+                        if (!readFully(input, lenBuf, 4)) {
+                            closeScreenshotSocket()
+                            return null
+                        }
+                        val length = ByteBuffer.wrap(lenBuf).order(ByteOrder.LITTLE_ENDIAN).int
+                        if (length <= 0 || length > MAX_JPEG_BYTES) {
+                            closeScreenshotSocket()
+                            return null
+                        }
+                        val jpeg = ByteArray(length)
+                        if (!readFully(input, jpeg, length)) {
+                            closeScreenshotSocket()
+                            return null
+                        }
+                        check(!captureCancelled) { "cancelled" }
+                        lastPng = null
+                        return jpeg
+                    }
+                    else -> {
+                        closeScreenshotSocket()
+                        return null
+                    }
+                }
+            } catch (e: IOException) {
+                check(!captureCancelled) { "cancelled" }
+                closeScreenshotSocket()
+                if (reused && attempt == 0) continue
+                System.err.println("[bombadil-helper] screenshot unavailable, using screencap: ${e.message}")
+                return null
+            }
+        }
+        return null
+    }
 
     /** Captures through the existing instrumentation on a persistent socket; null requests native fallback. */
     fun screenshotPng(): ByteArray? {
@@ -192,6 +252,17 @@ class AndroidHelper(adb: Adb) : DeviceSocket(adb, SOCKET) {
     companion object {
         const val PACKAGE = "me.uzaaft.bombadil.helper"
         const val SOCKET = "bombadil-helper"
+        private const val MAX_JPEG_BYTES = 64 * 1024 * 1024
+
+        private fun readFully(input: BufferedInputStream, dst: ByteArray, length: Int): Boolean {
+            var offset = 0
+            while (offset < length) {
+                val n = input.read(dst, offset, length - offset)
+                if (n <= 0) return false
+                offset += n
+            }
+            return true
+        }
 
         val apk: ByteArray by lazy {
             AndroidHelper::class.java.getResourceAsStream("bombadil-helper.apk")?.use { it.readBytes() }

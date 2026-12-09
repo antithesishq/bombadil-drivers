@@ -25,6 +25,8 @@ if [[ -n ${NIA_ALLOW_EXTERNAL:-} ]]; then agent+=(--allow-external-activities); 
 if [[ -n ${NIA_VIRTUAL_CLOCK:-} ]]; then agent+=(--virtual-frame-clock); fi
 # NIA_NO_SCREENSHOTS=1: omit screenshots for higher fuzzing throughput.
 if [[ -n ${NIA_NO_SCREENSHOTS:-} ]]; then agent+=(--no-screenshots); fi
+# NIA_SCREENSHOT_FORMAT=jpeg|png: screenshot format (default jpeg).
+if [[ -n ${NIA_SCREENSHOT_FORMAT:-} ]]; then agent+=(--screenshot-format "$NIA_SCREENSHOT_FORMAT"); fi
 
 exec "$repo/build/install/bombadil-compose/bin/bombadil-android" \
   --package "$NIA_PACKAGE" \

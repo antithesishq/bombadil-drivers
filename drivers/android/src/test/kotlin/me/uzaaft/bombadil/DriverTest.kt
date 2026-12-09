@@ -77,6 +77,20 @@ class DriverTest {
     }
 
     @Test
+    fun attachesJpegScreenshotsWithJpegMediaType() {
+        val fake = FakeDriver()
+        val jpeg = byteArrayOf(0xff.toByte(), 0xd8.toByte(), 0xff.toByte(), 0xe0.toByte(), 0x00, 0x10, 0xff.toByte(), 0xd9.toByte())
+        val driver = object : BombadilDriver by fake {
+            override fun screenshot() = ScreenshotBlob("image/jpeg", jpeg)
+        }
+        val output = ByteArrayOutputStream()
+        runDriver(driver, { null }, output)
+        val initialized = """{"type":"initialized","protocol":0,"name":"fake"}""" + "\n"
+        val first = """{"type":"state","state":{"applied":0},"settled":true,"timestamp_us":1000000,"blobs":[{"name":"screenshot","media_type":"image/jpeg","bytes":${jpeg.size}}]}""" + "\n"
+        assertContentEquals((initialized + first).toByteArray(Charsets.UTF_8) + jpeg, output.toByteArray())
+    }
+
+    @Test
     fun reportsAStateForTheStartAndEveryAppliedAction() {
         val driver = FakeDriver()
         val output = mutableListOf<String>()
