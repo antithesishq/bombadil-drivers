@@ -230,7 +230,7 @@ class AdbAppDriver(
     override fun screenshot(): ScreenshotBlob? {
         if (!screenshots) return null
         if (screenshotFormat == "jpeg") {
-            helper.screenshotJpeg()?.let { return ScreenshotBlob("image/jpeg", it) }
+            helper.screenshotJpeg(usePrefetch = !inAgent)?.let { return ScreenshotBlob("image/jpeg", it) }
         }
         return screenshotPng()?.let { ScreenshotBlob("image/png", it) }
     }
@@ -356,15 +356,17 @@ class AdbAppDriver(
      */
     private fun settle(lastAction: JsonElement, started: Long, initial: Boolean = false, fromTop: String? = null): StateResult {
         val acted = System.nanoTime()
+        val prefetchJpeg = screenshots && screenshotFormat == "jpeg" && agent == null
         val response = when {
             initial -> helper.request("settle", "quietMs" to quietMs, "timeoutMs" to settleTimeoutMs)
             fromTop != null -> helper.request(
                 "await", "fromTop" to fromTop, "gapMs" to gapMs, "windowTimeoutMs" to activityTimeoutMs,
-                "sinceActionMs" to (acted - started) / 1_000_000,
+                "sinceActionMs" to (acted - started) / 1_000_000, "prefetchJpeg" to prefetchJpeg,
             )
             else -> helper.request(
                 "next", "gapMs" to gapMs, "foreignGapMs" to foreignGapMs, "appPackage" to packageName,
                 "frameTimeoutMs" to frameTimeoutMs, "windowTimeoutMs" to windowTimeoutMs, "drainMaxMs" to drainMaxMs,
+                "prefetchJpeg" to prefetchJpeg,
             )
         }
         record(if (initial) "settle" else if (fromTop != null) "await" else "next", response, helper, acted)
@@ -454,6 +456,9 @@ class AdbAppDriver(
     }
 
     private fun finish(lastAction: JsonElement, started: Long, initial: Boolean, captured: StateResult): StateResult {
+        if (screenshots && screenshotFormat == "jpeg") {
+            helper.beginScreenshotJpeg(usePrefetch = !inAgent)
+        }
         val fresh = captured.state.jsonObject
         state = fresh
         timingLog?.appendText(

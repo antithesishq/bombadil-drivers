@@ -30,6 +30,9 @@ import java.io.FileInputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.security.MessageDigest
+import java.util.concurrent.Callable
+import java.util.concurrent.Executors
+import java.util.concurrent.Future
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
@@ -55,6 +58,14 @@ class Helper : Instrumentation() {
     @Volatile
     private var activityNanos = 0L
     private val isActivity = HashMap<String, Boolean>()
+
+    private val captureLock = Any()
+    private val jpegOut = ByteArrayOutputStream(128 * 1024)
+    private val screenshotPool = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "bombadil-screenshot-worker").apply { isDaemon = true }
+    }
+    private val prefetchLock = Any()
+    private var prefetchedJpeg: Future<ByteArray?>? = null
 
     override fun onCreate(arguments: Bundle?) {
         super.onCreate(arguments)
@@ -105,10 +116,55 @@ class Helper : Instrumentation() {
         }
     }
 
+    /** Captures a JPEG on-device; serialized so concurrent prefetches never overlap `takeScreenshot()`. */
+    private fun captureJpeg(): ByteArray? = synchronized(captureLock) {
+        val bitmap = ui.takeScreenshot() ?: return null
+        try {
+            jpegOut.reset()
+            if (!bitmap.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, jpegOut) || jpegOut.size() <= 0) {
+                return null
+            }
+            return jpegOut.toByteArray()
+        } finally {
+            bitmap.recycle()
+        }
+    }
+
+    private fun clearPrefetchedJpeg() {
+        val old = synchronized(prefetchLock) {
+            val prev = prefetchedJpeg
+            prefetchedJpeg = null
+            prev
+        }
+        old?.cancel(false)
+    }
+
+    private fun publishPrefetchedJpeg(future: Future<ByteArray?>) {
+        val old = synchronized(prefetchLock) {
+            val prev = prefetchedJpeg
+            prefetchedJpeg = future
+            prev
+        }
+        if (old !== future) old?.cancel(false)
+    }
+
+    private fun startPrefetchJpeg(): Future<ByteArray?> {
+        val future = screenshotPool.submit(Callable { captureJpeg() })
+        publishPrefetchedJpeg(future)
+        return future
+    }
+
+    private fun takePrefetchedJpeg(): Future<ByteArray?>? = synchronized(prefetchLock) {
+        val pending = prefetchedJpeg
+        prefetchedJpeg = null
+        pending
+    }
+
     /**
      * Persistent full-display capture connection using framed replies:
      * - request `1` (raw RGBA for host PNG): replies `0`=unsupported, `1`=unchanged, `2`+16B header+pixels.
-     * - request `2` (on-device JPEG q50): replies `0`=unsupported, `3`+4B LE length+JPEG bytes.
+     * - request `2` (fresh on-device JPEG q50): replies `0`=unsupported, `3`+4B LE length+JPEG bytes.
+     * - request `3` (prefetched on-device JPEG if ready, else fresh): same reply framing as `2`.
      */
     private fun screenshot(socket: LocalSocket) {
         val input = socket.inputStream
@@ -120,14 +176,33 @@ class Helper : Instrumentation() {
         var previousHeight = 0
         val header = ByteBuffer.allocate(17).order(ByteOrder.LITTLE_ENDIAN)
         val jpegHeader = ByteBuffer.allocate(5).order(ByteOrder.LITTLE_ENDIAN)
-        val jpegOut = object : ByteArrayOutputStream(128 * 1024) {
-            fun rawBuffer(): ByteArray = buf
-        }
         while (true) {
             // Wait for an explicit request: adb forward may probe a listening socket.
             val req = input.read()
-            if (req != 1 && req != 2) return
-            val bitmap = ui.takeScreenshot()
+            if (req != 1 && req != 2 && req != 3) return
+            if (req == 2 || req == 3) {
+                hasPrevious = false
+                val jpeg = if (req == 3) {
+                    val pending = takePrefetchedJpeg()
+                    if (pending != null) runCatching { pending.get() }.getOrNull() ?: captureJpeg() else captureJpeg()
+                } else {
+                    clearPrefetchedJpeg()
+                    captureJpeg()
+                }
+                if (jpeg == null) {
+                    output.write(0)
+                    output.flush()
+                    continue
+                }
+                jpegHeader.clear()
+                jpegHeader.put(3.toByte())
+                jpegHeader.putInt(jpeg.size)
+                output.write(jpegHeader.array())
+                output.write(jpeg)
+                output.flush()
+                continue
+            }
+            val bitmap = synchronized(captureLock) { ui.takeScreenshot() }
             if (bitmap == null) {
                 hasPrevious = false
                 output.write(0)
@@ -135,23 +210,6 @@ class Helper : Instrumentation() {
                 continue
             }
             try {
-                if (req == 2) {
-                    hasPrevious = false
-                    jpegOut.reset()
-                    if (!bitmap.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, jpegOut) || jpegOut.size() <= 0) {
-                        output.write(0)
-                        output.flush()
-                        continue
-                    }
-                    val size = jpegOut.size()
-                    jpegHeader.clear()
-                    jpegHeader.put(3.toByte())
-                    jpegHeader.putInt(size)
-                    output.write(jpegHeader.array())
-                    output.write(jpegOut.rawBuffer(), 0, size)
-                    output.flush()
-                    continue
-                }
                 // Leave color/alpha conversion and unsupported formats to native screencap.
                 if (bitmap.config != Bitmap.Config.ARGB_8888 ||
                     bitmap.colorSpace != ColorSpace.get(ColorSpace.Named.SRGB) || bitmap.hasAlpha() ||
@@ -346,6 +404,7 @@ class Helper : Instrumentation() {
      */
     private fun next(
         frameTimeoutMs: Long, windowTimeoutMs: Long, gapMs: Long, foreignGapMs: Long, drainMaxMs: Long, appPackage: String,
+        prefetchJpeg: Boolean,
     ): String {
         val start = System.nanoTime()
         val since = if (actedAt == 0L) start else actedAt
@@ -377,6 +436,8 @@ class Helper : Instrumentation() {
         var signal: String?
         var tree: String
         var waitedAt: Long
+        var specQuietSince = Long.MIN_VALUE
+        var specFuture: Future<ByteArray?>? = null
         while (true) {
             // Only the windows armed before the action: polling the stats of
             // a window that has just appeared delayed its first frame by
@@ -429,6 +490,13 @@ class Helper : Instrumentation() {
                 signal = if (now - quietSince >= frameGap) "frame" else if (now >= drainDeadline) "drainCap" else null
                 until = quietSince + frameGap
                 waitDeadline = drainDeadline
+                // One refresh period into the quiet gap with no new frame or event,
+                // start capturing speculatively so it overlaps the rest of gapMs + tree().
+                if (prefetchJpeg && signal == null && now - quietSince >= refreshNanos && specQuietSince != quietSince) {
+                    specFuture?.cancel(false)
+                    specQuietSince = quietSince
+                    specFuture = screenshotPool.submit(Callable { captureJpeg() })
+                }
             } else {
                 signal = if (now >= deadline) "timeout" else null
                 until = deadline
@@ -436,11 +504,28 @@ class Helper : Instrumentation() {
             }
             if (signal != null) {
                 waitedAt = System.nanoTime()
+                if (prefetchJpeg) {
+                    val frameQuietSince = if (!windowChanged && newTop == null && frames > 0) {
+                        maxOf(lastFrame, if (lastEvent > since) lastEvent else 0)
+                    } else {
+                        Long.MIN_VALUE
+                    }
+                    val reused = specFuture?.takeIf { specQuietSince != Long.MIN_VALUE && specQuietSince == frameQuietSince }
+                    if (reused != null) {
+                        publishPrefetchedJpeg(reused)
+                    } else {
+                        specFuture?.cancel(false)
+                        startPrefetchJpeg()
+                    }
+                    specFuture = null
+                    specQuietSince = Long.MIN_VALUE
+                }
                 tree = tree()
                 // Between one app's window going and another's coming, no
                 // window is active; that's not worth reporting. Fallback:
                 // after the window cap, report it anyway.
                 if (tree.startsWith("{\"package\":\"") || System.nanoTime() >= windowDeadline) break
+                if (prefetchJpeg) clearPrefetchedJpeg()
                 retries++
                 until = now + refreshNanos
                 waitDeadline = windowDeadline
@@ -473,7 +558,9 @@ class Helper : Instrumentation() {
      * [windowTimeoutMs], if the activity never changes (a start that
      * failed) or no window becomes active.
      */
-    private fun await(fromTop: String?, gapMs: Long, windowTimeoutMs: Long, sinceActionMs: Long): String {
+    private fun await(
+        fromTop: String?, gapMs: Long, windowTimeoutMs: Long, sinceActionMs: Long, prefetchJpeg: Boolean,
+    ): String {
         val start = System.nanoTime()
         // The agent may answer only after the new activity has been shown: an
         // activity of its own process starts on the main thread it waits for.
@@ -515,6 +602,7 @@ class Helper : Instrumentation() {
             }
         }
         val waited = System.nanoTime()
+        if (prefetchJpeg) startPrefetchJpeg()
         val tree = tree()
         return "{\"ok\":true,\"signal\":\"" + signal + "\",\"waitMs\":" + (waited - start) / 1e6 + ",\"polls\":" + polls +
             ",\"buildMs\":" + (System.nanoTime() - waited) / 1e6 + ",\"state\":" + tree + "}"
@@ -562,6 +650,7 @@ class Helper : Instrumentation() {
     private fun handle(request: JSONObject): String {
         val command = request.getString("cmd")
         if (command !in ACTIONS) return handleCommand(command, request)
+        clearPrefetchedJpeg()
         arm()
         lastActionGlobal = command == "global"
         try {
@@ -613,12 +702,12 @@ class Helper : Instrumentation() {
             }
             "await" -> return await(
                 request.optString("fromTop").ifEmpty { null }, request.getLong("gapMs"), request.getLong("windowTimeoutMs"),
-                request.optLong("sinceActionMs"),
+                request.optLong("sinceActionMs"), request.optBoolean("prefetchJpeg"),
             )
             "next" -> return next(
                 request.getLong("frameTimeoutMs"), request.getLong("windowTimeoutMs"),
                 request.getLong("gapMs"), request.getLong("foreignGapMs"), request.getLong("drainMaxMs"),
-                request.getString("appPackage"),
+                request.getString("appPackage"), request.optBoolean("prefetchJpeg"),
             )
             "click" -> return done(response, act(request, AccessibilityNodeInfo.ACTION_CLICK, false))
             "longClick" -> return done(response, act(request, AccessibilityNodeInfo.ACTION_LONG_CLICK, true))

@@ -112,28 +112,32 @@ fun runDriver(
     fun state(result: StateResult, initial: Boolean = false) {
         require(!initial || result.notApplied == null) { "initial state cannot have not_applied" }
         lastTimestampUs = maxOf(lastTimestampUs, result.timestampUs)
+        // Serialize the state JSON before awaiting the screenshot so host work overlaps capture.
+        val stateJson = result.state.toString()
         val screenshot = driver.screenshot() ?: driver.screenshotPng()?.let { ScreenshotBlob("image/png", it) }
-        send(buildJsonObject {
-            put("type", "state")
-            put("state", result.state)
-            put("settled", result.settled)
-            result.notApplied?.let { put("not_applied", it) }
-            put("timestamp_us", lastTimestampUs)
-            screenshot?.let {
-                put(
-                    "blobs",
-                    buildJsonArray {
-                        add(
-                            buildJsonObject {
-                                put("name", "screenshot")
-                                put("media_type", it.mediaType)
-                                put("bytes", it.bytes.size)
-                            },
-                        )
-                    },
-                )
+        val line = buildString(stateJson.length + 160) {
+            append("{\"type\":\"state\",\"state\":")
+            append(stateJson)
+            append(",\"settled\":")
+            append(result.settled)
+            result.notApplied?.let {
+                append(",\"not_applied\":")
+                append(JsonPrimitive(it).toString())
             }
-        }, screenshot?.bytes)
+            append(",\"timestamp_us\":")
+            append(lastTimestampUs)
+            screenshot?.let {
+                append(",\"blobs\":[{\"name\":\"screenshot\",\"media_type\":")
+                append(JsonPrimitive(it.mediaType).toString())
+                append(",\"bytes\":")
+                append(it.bytes.size)
+                append("}]")
+            }
+            append("}\n")
+        }
+        output.write(line.toByteArray(Charsets.UTF_8))
+        screenshot?.let { output.write(it.bytes) }
+        output.flush()
     }
 
     send(buildJsonObject {

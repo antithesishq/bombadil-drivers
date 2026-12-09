@@ -121,6 +121,34 @@ class HelperScreenshotTest {
     }
 
     @Test
+    fun beginScreenshotJpegOverlapsRequestAndConsumesSingleReply() = withHelper { helper, server ->
+        val sampleJpeg = byteArrayOf(0xff.toByte(), 0xd8.toByte(), 0xff.toByte(), 0xe0.toByte(), 0x00, 0x10, 0xff.toByte(), 0xd9.toByte())
+        val requestReceived = CountDownLatch(1)
+        val peer = CompletableFuture.runAsync {
+            server.accept().use { socket ->
+                val input = socket.getInputStream()
+                val output = socket.getOutputStream()
+                // Prefetched request byte (3) arrives as soon as beginScreenshotJpeg is called.
+                assertEquals(3, input.read())
+                requestReceived.countDown()
+                val frame = ByteBuffer.allocate(5 + sampleJpeg.size).order(ByteOrder.LITTLE_ENDIAN)
+                    .put(3.toByte()).putInt(sampleJpeg.size).put(sampleJpeg).array()
+                output.write(frame)
+                output.flush()
+                // Next non-prefetched request sends byte 2.
+                assertEquals(2, input.read())
+                output.write(frame)
+                output.flush()
+            }
+        }
+        helper.beginScreenshotJpeg(usePrefetch = true)
+        assertTrue(requestReceived.await(3, TimeUnit.SECONDS))
+        assertContentEquals(sampleJpeg, helper.screenshotJpeg(usePrefetch = true))
+        assertContentEquals(sampleJpeg, helper.screenshotJpeg(usePrefetch = false))
+        peer.get(3, TimeUnit.SECONDS)
+    }
+
+    @Test
     fun truncatedAndUnavailableCaptureRequestNativeFallback() = withHelper { helper, server ->
         val peer = CompletableFuture.runAsync {
             server.accept().use { socket ->

@@ -51,19 +51,39 @@ class AndroidHelper(adb: Adb) : DeviceSocket(adb, SOCKET) {
     private var captureOut: OutputStream? = null
     private var lastPng: ByteArray? = null
     private var pngEncoder: PngEncoder? = null
+    private var inFlightJpegRequest: Int = 0
     @Volatile private var captureCancelled = false
 
+    /** Starts an asynchronous JPEG capture request so on-device capture overlaps host state serialization. */
+    fun beginScreenshotJpeg(usePrefetch: Boolean = false) {
+        if (captureCancelled || !connected || inFlightJpegRequest != 0) return
+        val req = if (usePrefetch) 3 else 2
+        try {
+            val (_, output) = ensureScreenshotSocket()
+            output.write(req)
+            output.flush()
+            inFlightJpegRequest = req
+        } catch (_: Exception) {
+            closeScreenshotSocket()
+        }
+    }
+
     /** Captures a JPEG on-device through the helper's persistent screenshot socket; null requests fallback. */
-    fun screenshotJpeg(): ByteArray? {
+    fun screenshotJpeg(usePrefetch: Boolean = false): ByteArray? {
         check(!captureCancelled) { "cancelled" }
         if (!connected) return null
         val lenBuf = ByteArray(4)
+        val defaultReq = if (usePrefetch) 3 else 2
         for (attempt in 0..1) {
+            val pendingReq = inFlightJpegRequest
+            inFlightJpegRequest = 0
             val reused = capture != null
             try {
                 val (input, output) = ensureScreenshotSocket()
-                output.write(2)
-                output.flush()
+                if (pendingReq == 0) {
+                    output.write(defaultReq)
+                    output.flush()
+                }
                 val status = input.read()
                 check(!captureCancelled) { "cancelled" }
                 when (status) {
@@ -115,6 +135,7 @@ class AndroidHelper(adb: Adb) : DeviceSocket(adb, SOCKET) {
     fun screenshotPng(): ByteArray? {
         check(!captureCancelled) { "cancelled" }
         if (!connected) return null
+        if (inFlightJpegRequest != 0) closeScreenshotSocket()
         for (attempt in 0..1) {
             val reused = capture != null
             try {
@@ -201,6 +222,7 @@ class AndroidHelper(adb: Adb) : DeviceSocket(adb, SOCKET) {
         runCatching { socket?.close() }
         captureIn = null
         captureOut = null
+        inFlightJpegRequest = 0
         lastPng = null
     }
 
