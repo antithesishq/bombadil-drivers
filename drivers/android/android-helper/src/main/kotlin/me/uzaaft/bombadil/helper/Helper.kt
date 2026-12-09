@@ -104,25 +104,68 @@ class Helper : Instrumentation() {
         }
     }
 
-    /** One synchronous full-display capture, in screencap's raw wire format. */
+    /** Persistent full-display capture connection using framed replies (0=unsupported, 1=unchanged, 2=raw). */
     private fun screenshot(socket: LocalSocket) {
-        // Wait for an explicit request: adb forward may probe a listening socket.
-        if (socket.inputStream.read() != 1) return
-        val bitmap = ui.takeScreenshot()
-        if (bitmap == null) return
-        try {
-            // Leave color/alpha conversion and unsupported formats to native screencap.
-            if (bitmap.config != Bitmap.Config.ARGB_8888 ||
-                bitmap.colorSpace != ColorSpace.get(ColorSpace.Named.SRGB) || bitmap.hasAlpha() ||
-                bitmap.width <= 0 || bitmap.height <= 0 || bitmap.rowBytes != bitmap.width * 4) return
-            val pixels = ByteBuffer.allocate(bitmap.byteCount)
-            bitmap.copyPixelsToBuffer(pixels)
-            val header = ByteBuffer.allocate(16).order(ByteOrder.LITTLE_ENDIAN)
-                .putInt(bitmap.width).putInt(bitmap.height).putInt(1).putInt(1).array()
-            socket.outputStream.write(header)
-            socket.outputStream.write(pixels.array())
-        } finally {
-            bitmap.recycle()
+        val input = socket.inputStream
+        val output = socket.outputStream
+        var current = ByteArray(0)
+        var previous = ByteArray(0)
+        var hasPrevious = false
+        var previousWidth = 0
+        var previousHeight = 0
+        val header = ByteBuffer.allocate(17).order(ByteOrder.LITTLE_ENDIAN)
+        while (true) {
+            // Wait for an explicit request: adb forward may probe a listening socket.
+            val req = input.read()
+            if (req != 1) return
+            val bitmap = ui.takeScreenshot()
+            if (bitmap == null) {
+                hasPrevious = false
+                output.write(0)
+                output.flush()
+                continue
+            }
+            try {
+                // Leave color/alpha conversion and unsupported formats to native screencap.
+                if (bitmap.config != Bitmap.Config.ARGB_8888 ||
+                    bitmap.colorSpace != ColorSpace.get(ColorSpace.Named.SRGB) || bitmap.hasAlpha() ||
+                    bitmap.width <= 0 || bitmap.height <= 0 || bitmap.rowBytes != bitmap.width * 4) {
+                    hasPrevious = false
+                    output.write(0)
+                    output.flush()
+                    continue
+                }
+                val byteCount = bitmap.byteCount
+                if (current.size != byteCount) {
+                    current = ByteArray(byteCount)
+                    previous = ByteArray(byteCount)
+                    hasPrevious = false
+                }
+                bitmap.copyPixelsToBuffer(ByteBuffer.wrap(current))
+                if (hasPrevious && bitmap.width == previousWidth && bitmap.height == previousHeight &&
+                    java.util.Arrays.equals(current, previous)) {
+                    output.write(1)
+                    output.flush()
+                    continue
+                }
+                header.clear()
+                header.put(2.toByte())
+                header.putInt(bitmap.width)
+                header.putInt(bitmap.height)
+                header.putInt(1)
+                header.putInt(1)
+                output.write(header.array())
+                output.write(current)
+                output.flush()
+                val tmp = previous
+                previous = current
+                current = tmp
+                previousWidth = bitmap.width
+                previousHeight = bitmap.height
+                hasPrevious = true
+            } finally {
+                bitmap.recycle()
+            }
         }
     }
 

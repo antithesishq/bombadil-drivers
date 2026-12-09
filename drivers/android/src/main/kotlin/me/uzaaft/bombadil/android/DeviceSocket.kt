@@ -72,7 +72,7 @@ open class DeviceSocket(protected val adb: Adb, private val socketName: String) 
         close()
     }
 
-    fun close() {
+    open fun close() {
         runCatching { socket?.close() }
         socket = null
         reader = null

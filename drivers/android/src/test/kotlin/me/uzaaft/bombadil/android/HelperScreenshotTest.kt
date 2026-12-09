@@ -9,6 +9,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import javax.imageio.ImageIO
 import kotlin.test.Test
+import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertNull
@@ -16,21 +17,59 @@ import kotlin.test.assertTrue
 
 class HelperScreenshotTest {
     @Test
-    fun binaryCaptureAndUnsupportedFallbackKeepControlConnectionUsable() = withHelper { helper, server ->
+    fun persistentConnectionReusesUnchangedPngAndHandlesUnsupportedFallback() = withHelper { helper, server ->
         val peer = CompletableFuture.runAsync {
-            for (format in listOf(1, 2)) server.accept().use { socket ->
-                assertEquals(1, socket.getInputStream().read())
-                val raw = ByteBuffer.allocate(20).order(ByteOrder.LITTLE_ENDIAN)
-                    .putInt(1).putInt(1).putInt(format).putInt(1)
-                    .put(byteArrayOf(0x12, 0x34, 0x56, -1)).array()
-                // Deliberately fragment the header and pixels.
-                raw.forEach { socket.getOutputStream().write(it.toInt()) }
+            server.accept().use { socket ->
+                val input = socket.getInputStream()
+                val output = socket.getOutputStream()
+                // 1. Raw frame (status 2), deliberately fragmented byte-by-byte.
+                assertEquals(1, input.read())
+                val first = framedRaw(1, 1, 1, byteArrayOf(0x12, 0x34, 0x56, -1))
+                first.forEach { output.write(it.toInt()) }
+                output.flush()
+                // 2. Unchanged frame (status 1) reuses cached PNG on the same socket.
+                assertEquals(1, input.read())
+                output.write(1)
+                output.flush()
+                // 3. Unsupported format (status 0) requests native fallback without dropping socket.
+                assertEquals(1, input.read())
+                output.write(0)
+                output.flush()
+                // 4. Subsequent raw frame on the same socket succeeds.
+                assertEquals(1, input.read())
+                output.write(framedRaw(1, 1, 1, byteArrayOf(0x65, 0x43, 0x21, -1)))
+                output.flush()
             }
         }
-        val png = helper.screenshotPng()!!
-        assertEquals(0xff123456.toInt(), ImageIO.read(png.inputStream()).getRGB(0, 0))
+        val first = helper.screenshotPng()!!
+        assertEquals(0xff123456.toInt(), ImageIO.read(first.inputStream()).getRGB(0, 0))
+        val unchanged = helper.screenshotPng()!!
+        assertContentEquals(first, unchanged)
         assertNull(helper.screenshotPng())
+        val next = helper.screenshotPng()!!
+        assertEquals(0xff654321.toInt(), ImageIO.read(next.inputStream()).getRGB(0, 0))
         assertEquals(true, helper.request("ping")["ok"].toString().toBoolean())
+        peer.get(3, TimeUnit.SECONDS)
+    }
+
+    @Test
+    fun stalePersistentSocketReconnectsOnceAutomatically() = withHelper { helper, server ->
+        val peer = CompletableFuture.runAsync {
+            server.accept().use { socket ->
+                assertEquals(1, socket.getInputStream().read())
+                socket.getOutputStream().write(framedRaw(1, 1, 1, byteArrayOf(0x11, 0x22, 0x33, -1)))
+                socket.getOutputStream().flush()
+                // Close after serving one frame to simulate a dropped connection.
+                assertEquals(1, socket.getInputStream().read())
+            }
+            server.accept().use { socket ->
+                assertEquals(1, socket.getInputStream().read())
+                socket.getOutputStream().write(framedRaw(1, 1, 1, byteArrayOf(0x44, 0x55, 0x66, -1)))
+                socket.getOutputStream().flush()
+            }
+        }
+        assertEquals(0xff112233.toInt(), ImageIO.read(helper.screenshotPng()!!.inputStream()).getRGB(0, 0))
+        assertEquals(0xff445566.toInt(), ImageIO.read(helper.screenshotPng()!!.inputStream()).getRGB(0, 0))
         peer.get(3, TimeUnit.SECONDS)
     }
 
@@ -57,7 +96,7 @@ class HelperScreenshotTest {
         val peer = CompletableFuture.runAsync {
             server.accept().use { socket ->
                 assertEquals(1, socket.getInputStream().read())
-                socket.getOutputStream().write(byteArrayOf(1, 2, 3))
+                socket.getOutputStream().write(byteArrayOf(2, 1, 2, 3))
             }
         }
         assertNull(helper.screenshotPng())
@@ -65,6 +104,12 @@ class HelperScreenshotTest {
         server.close()
         assertNull(helper.screenshotPng())
     }
+
+    private fun framedRaw(width: Int, height: Int, format: Int, pixels: ByteArray): ByteArray =
+        ByteBuffer.allocate(17 + pixels.size).order(ByteOrder.LITTLE_ENDIAN)
+            .put(2.toByte())
+            .putInt(width).putInt(height).putInt(format).putInt(1)
+            .put(pixels).array()
 
     private fun withHelper(block: (AndroidHelper, ServerSocket) -> Unit) {
         val directory = Files.createTempDirectory("helper-screenshot").toFile()

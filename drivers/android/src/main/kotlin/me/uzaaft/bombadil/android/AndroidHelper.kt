@@ -1,8 +1,10 @@
 package me.uzaaft.bombadil.android
 
 import kotlinx.serialization.json.jsonPrimitive
+import java.io.BufferedInputStream
 import java.io.File
 import java.io.IOException
+import java.io.OutputStream
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.security.MessageDigest
@@ -43,12 +45,73 @@ import java.security.MessageDigest
 class AndroidHelper(adb: Adb) : DeviceSocket(adb, SOCKET) {
     private var screenshotPort: Int? = null
     private var capture: Socket? = null
+    private var captureIn: BufferedInputStream? = null
+    private var captureOut: OutputStream? = null
+    private var lastPng: ByteArray? = null
+    private var pngEncoder: PngEncoder? = null
     @Volatile private var captureCancelled = false
 
-    /** Captures through the existing instrumentation; null requests native fallback. */
+    /** Captures through the existing instrumentation on a persistent socket; null requests native fallback. */
     fun screenshotPng(): ByteArray? {
         check(!captureCancelled) { "cancelled" }
         if (!connected) return null
+        for (attempt in 0..1) {
+            val reused = capture != null
+            try {
+                val (input, output) = ensureScreenshotSocket()
+                output.write(1)
+                output.flush()
+                val status = input.read()
+                check(!captureCancelled) { "cancelled" }
+                when (status) {
+                    -1 -> {
+                        closeScreenshotSocket()
+                        if (reused && attempt == 0) continue
+                        return null
+                    }
+                    0 -> {
+                        lastPng = null
+                        return null
+                    }
+                    1 -> {
+                        val cached = lastPng
+                        if (cached != null) return cached
+                        closeScreenshotSocket()
+                        if (attempt == 0) continue
+                        return null
+                    }
+                    2 -> {
+                        val encoder = pngEncoder ?: PngEncoder().also { pngEncoder = it }
+                        val png = encoder.encode(input, expectEof = false)
+                        check(!captureCancelled) { "cancelled" }
+                        if (png == null) {
+                            // Stream may have stopped mid-frame on an unsupported pixel/header.
+                            closeScreenshotSocket()
+                            return null
+                        }
+                        lastPng = png
+                        return png
+                    }
+                    else -> {
+                        closeScreenshotSocket()
+                        return null
+                    }
+                }
+            } catch (e: IOException) {
+                check(!captureCancelled) { "cancelled" }
+                closeScreenshotSocket()
+                if (reused && attempt == 0) continue
+                System.err.println("[bombadil-helper] screenshot unavailable, using screencap: ${e.message}")
+                return null
+            }
+        }
+        return null
+    }
+
+    private fun ensureScreenshotSocket(): Pair<BufferedInputStream, OutputStream> {
+        val existingIn = captureIn
+        val existingOut = captureOut
+        if (capture != null && existingIn != null && existingOut != null) return existingIn to existingOut
         val port = screenshotPort ?: forward("$SOCKET-screenshot").also { screenshotPort = it }
         val socket = synchronized(this) {
             check(!captureCancelled) { "cancelled" }
@@ -58,24 +121,40 @@ class AndroidHelper(adb: Adb) : DeviceSocket(adb, SOCKET) {
             socket.connect(InetSocketAddress("127.0.0.1", port), 10_000)
             socket.soTimeout = 10_000
             socket.tcpNoDelay = true
-            socket.getOutputStream().write(1)
-            val png = socket.getInputStream().buffered().use(::screencapPng)
-            check(!captureCancelled) { "cancelled" }
-            return png
+            val input = BufferedInputStream(socket.getInputStream(), 65536)
+            val output = socket.getOutputStream()
+            captureIn = input
+            captureOut = output
+            return input to output
         } catch (e: IOException) {
-            check(!captureCancelled) { "cancelled" }
-            System.err.println("[bombadil-helper] screenshot unavailable, using screencap: ${e.message}")
-            return null
-        } finally {
-            socket.close()
-            synchronized(this) { if (capture === socket) capture = null }
+            closeScreenshotSocket()
+            throw e
         }
+    }
+
+    private fun closeScreenshotSocket() {
+        val socket = synchronized(this) {
+            val s = capture
+            capture = null
+            s
+        }
+        runCatching { socket?.close() }
+        captureIn = null
+        captureOut = null
+        lastPng = null
+    }
+
+    override fun close() {
+        closeScreenshotSocket()
+        pngEncoder?.close()
+        pngEncoder = null
+        super.close()
     }
 
     override fun cancel() {
         synchronized(this) {
             captureCancelled = true
-            capture?.close()
+            runCatching { capture?.close() }
         }
         super.cancel()
     }

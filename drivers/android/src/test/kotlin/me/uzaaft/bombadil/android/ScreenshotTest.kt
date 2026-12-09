@@ -16,6 +16,7 @@ import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class ScreenshotTest {
@@ -51,10 +52,10 @@ class ScreenshotTest {
                 }
             }
             val driver = AdbAppDriver(Adb("test", server = InetSocketAddress("127.0.0.1", server.localPort)), "app")
-            val decoded = ImageIO.read(driver.screenshotPng().inputStream())
+            val decoded = ImageIO.read(driver.screenshotPng()!!.inputStream())
             assertContentEquals(pixels, decoded.getRGB(0, 0, 257, 257, null, 0, 257))
             repeat(5) {
-                val actual = driver.screenshotPng()
+                val actual = driver.screenshotPng()!!
                 assertContentEquals(native, actual)
                 assertEquals(0x80102030.toInt(), ImageIO.read(actual.inputStream()).getRGB(0, 0))
             }
@@ -69,7 +70,7 @@ class ScreenshotTest {
             0xffef1003.toInt(), 0xff00ff80.toInt(), 0xff998877.toInt(),
         )
         withScreenshotDriver(rawScreenshot(3, 2, pixels)) { driver, commands, _ ->
-            val png = driver.screenshotPng()
+            val png = driver.screenshotPng()!!
             val image = ImageIO.read(png.inputStream())
             assertEquals(3, image.width)
             assertEquals(2, image.height)
@@ -99,7 +100,7 @@ class ScreenshotTest {
             0xff000000.toInt() or (((i * 37) and 255) shl 16) or (((i * 11) and 255) shl 8) or (i / width)
         }
         withScreenshotDriver(rawScreenshot(width, height, pixels)) { driver, _, _ ->
-            val image = ImageIO.read(driver.screenshotPng().inputStream())
+            val image = ImageIO.read(driver.screenshotPng()!!.inputStream())
             assertEquals(width, image.width)
             assertEquals(height, image.height)
             assertContentEquals(pixels, image.getRGB(0, 0, width, height, null, 0, width))
@@ -132,7 +133,7 @@ class ScreenshotTest {
             rawScreenshot(257, 257, IntArray(257 * 257) { if (it == 257 * 257 - 1) 0x80102030.toInt() else -1 }),
         )) {
             withScreenshotDriver(raw) { driver, commands, native ->
-                val png = driver.screenshotPng()
+                val png = driver.screenshotPng()!!
                 assertContentEquals(native, png)
                 assertEquals(0x80102030.toInt(), ImageIO.read(png.inputStream()).getRGB(0, 0))
                 assertEquals(listOf("-s test exec-out screencap", "-s test exec-out screencap -p"), commands.readLines())
@@ -159,6 +160,39 @@ class ScreenshotTest {
                 assertEquals(2, commands.readLines().size)
             }
         }
+    }
+
+    @Test
+    fun pngEncoderReusesBuffersAcrossChangingDimensions() {
+        val firstPixels = IntArray(7 * 5) { i -> 0xff000000.toInt() or ((i * 53) and 0xffffff) }
+        val secondPixels = IntArray(13 * 9) { i -> 0xff000000.toInt() or ((i * 197 + 17) and 0xffffff) }
+        val thirdPixels = IntArray(7 * 5) { i -> 0xff000000.toInt() or ((i * 97 + 3) and 0xffffff) }
+        val stream = (
+            rawScreenshot(7, 5, firstPixels) +
+                rawScreenshot(13, 9, secondPixels) +
+                rawScreenshot(7, 5, thirdPixels)
+            ).inputStream()
+        PngEncoder().use { encoder ->
+            for ((dims, expected) in listOf(
+                (7 to 5) to firstPixels,
+                (13 to 9) to secondPixels,
+                (7 to 5) to thirdPixels,
+            )) {
+                val (w, h) = dims
+                val png = encoder.encode(stream, expectEof = false)!!
+                val image = ImageIO.read(png.inputStream())
+                assertEquals(w, image.width)
+                assertEquals(h, image.height)
+                assertContentEquals(expected, image.getRGB(0, 0, w, h, null, 0, w))
+            }
+            assertEquals(-1, stream.read())
+        }
+    }
+
+    @Test
+    fun disabledScreenshotsSkipCaptureWithoutInvokingAdb() {
+        val driver = AdbAppDriver(Adb("test", adb = "/nonexistent/adb"), "app", screenshots = false)
+        assertNull(driver.screenshotPng())
     }
 }
 

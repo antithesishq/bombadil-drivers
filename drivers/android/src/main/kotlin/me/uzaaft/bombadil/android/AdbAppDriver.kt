@@ -119,6 +119,8 @@ class AdbAppDriver(
      * the app animates in virtual time. Needs [agentApk].
      */
     virtualFrameClock: Boolean = false,
+    /** Capture and send a PNG screenshot with every state. */
+    private val screenshots: Boolean = true,
     /** A file to append each step's timings to, as JSON lines. */
     private val timingLog: File? = null,
     override val stallTimeoutMs: Long? = 120_000,
@@ -222,7 +224,8 @@ class AdbAppDriver(
         return fresh.copy(notApplied = notApplied)
     }
 
-    override fun screenshotPng(): ByteArray {
+    override fun screenshotPng(): ByteArray? {
+        if (!screenshots) return null
         return helper.screenshotPng()
             ?: adb.screencap(consume = ::screencapPng)
             ?: adb.screencap(png = true) { it.readBytes() }
@@ -483,7 +486,7 @@ class AdbAppDriver(
  *
  * ```
  * bombadil-android --package <package> [--apk <file>] [--agent <apk>] [--grant <permission>]...
- *                  [--allow-external-activities] [--virtual-frame-clock]
+ *                  [--allow-external-activities] [--virtual-frame-clock] [--no-screenshots]
  * ```
  *
  * The device is the first serial in `BOMBADIL_ANDROID_SERIALS`
@@ -499,6 +502,7 @@ fun main(args: Array<String>) {
     val permissions = mutableListOf<String>()
     var allowExternal = false
     var virtualClock = false
+    var screenshots = true
     val rest = args.iterator()
     while (rest.hasNext()) {
         when (val arg = rest.next()) {
@@ -508,6 +512,7 @@ fun main(args: Array<String>) {
             "--agent" -> agentApk = File(rest.next())
             "--allow-external-activities" -> allowExternal = true
             "--virtual-frame-clock" -> virtualClock = true
+            "--no-screenshots" -> screenshots = false
             else -> error("unknown argument `$arg`")
         }
     }
@@ -523,6 +528,7 @@ fun main(args: Array<String>) {
             agentApk = agentApk,
             allowExternalActivities = allowExternal,
             virtualFrameClock = virtualClock,
+            screenshots = screenshots,
         ),
     )
 }
