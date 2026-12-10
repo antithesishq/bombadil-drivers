@@ -35,10 +35,13 @@ class AdbAppDriverTest {
             var stable = false
             var signal = "frame"
             var done: Boolean? = true
+            var reason = "refused by device"
+            var treeState = fixture.appState
             fixture.helper.reply = { command -> when (command) {
                 "settle" -> """{"ok":true,"stable":$stable,"state":${fixture.appState}}"""
                 "next" -> """{"ok":true,"signal":"$signal","state":${fixture.appState}}"""
-                else -> """{"ok":true,"done":$done,"reason":"refused by device"}"""
+                "tree" -> """{"ok":true,"buildMs":1,"state":$treeState}"""
+                else -> """{"ok":true,"done":$done,"reason":"$reason"}"""
             } }
             val driver = fixture.driver()
             try {
@@ -62,19 +65,35 @@ class AdbAppDriverTest {
                 done = null
                 assertNull(driver.apply(JsonPrimitive("Back")).notApplied)
                 done = false
-                var nextCallsAfterRefusal = 0
+                var nextCalls = 0
+                var treeCalls = 0
                 val originalReply = fixture.helper.reply
                 fixture.helper.reply = { command ->
-                    if (command == "next") nextCallsAfterRefusal++
+                    if (command == "next") nextCalls++
+                    if (command == "tree") treeCalls++
                     originalReply(command)
                 }
-                val refused = driver.apply(JsonPrimitive("Back"))
-                assertEquals("refused by device", refused.notApplied)
-                assertEquals(0, nextCallsAfterRefusal)
+                // Scroll at the end reuses the settled cached state without calling next or tree.
+                reason = "at the end"
+                val atEnd = driver.apply(JsonPrimitive("Back"))
+                assertEquals("at the end", atEnd.notApplied)
+                assertTrue(atEnd.settled)
+                assertEquals(0, nextCalls)
+                assertEquals(0, treeCalls)
+                // Missing host selector also reuses the settled cached state without calling next or tree.
                 val skipped = driver.apply(Json.parseToJsonElement("""{"Tap":{"text":"missing"}}"""))
                 assertTrue(skipped.notApplied != null)
                 assertTrue(skipped.settled)
-                assertEquals(0, nextCallsAfterRefusal)
+                assertEquals(0, nextCalls)
+                assertEquals(0, treeCalls)
+                // Device-side refusal / disappeared node resyncs via tree (never 500ms next).
+                reason = "no such node"
+                treeState = Json.parseToJsonElement("""{"package":"updated","windows":[]}""").jsonObject
+                val refused = driver.apply(JsonPrimitive("Back"))
+                assertEquals("no such node", refused.notApplied)
+                assertEquals(JsonPrimitive("updated"), refused.state.jsonObject["package"])
+                assertEquals(0, nextCalls)
+                assertEquals(1, treeCalls)
                 fixture.helper.reply = originalReply
                 stable = true
                 assertTrue(driver.start().settled)

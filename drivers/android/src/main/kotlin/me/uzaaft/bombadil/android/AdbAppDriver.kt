@@ -229,13 +229,32 @@ class AdbAppDriver(
         }
         val currentState = state
         if (notApplied != null && currentState != null && (agent == null || (result == null && agent.connected))) {
-            reuseLastScreenshot = lastScreenshot != null
-            return finish(
-                action,
-                started,
-                initial = false,
-                captured = StateResult(currentState, settled = lastSettled, notApplied = notApplied),
-            )
+            if (lastSettled && (notApplied == "at the end" || result == null)) {
+                reuseLastScreenshot = lastScreenshot != null
+                return finish(
+                    action,
+                    started,
+                    initial = false,
+                    captured = StateResult(currentState, settled = true, notApplied = notApplied),
+                )
+            }
+            if (agent == null) {
+                val acted = System.nanoTime()
+                val response = helper.request("tree")
+                record("tree", response, helper, acted)
+                inAgent = false
+                return finish(
+                    action,
+                    started,
+                    initial = false,
+                    captured = StateResult(
+                        response.getValue("state"),
+                        settled = lastSettled,
+                        notApplied = notApplied,
+                        timestampUs = helper.lastResponseTimestampUs,
+                    ),
+                )
+            }
         }
         val fresh = if (agent == null || tag == "Home") {
             settle(action, started, fromTop = if (agent != null) lastTop else null)
