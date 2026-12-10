@@ -231,5 +231,38 @@ final class DriverTests: XCTestCase {
     func testDecodesIntegersAsIntegers() throws {
         let action = try JSONDecoder().decode(JSONValue.self, from: Data(#"{"by":2,"x":0.5}"#.utf8))
         XCTAssertEqual(action, ["by": .int(2), "x": .double(0.5)])
+        let fast = try JSONValue.decode(from: Data(#"{"by":2,"x":0.5,"ok":true,"n":null,"s":"hi","a":[1,false]}"#.utf8))
+        XCTAssertEqual(fast, ["by": .int(2), "x": .double(0.5), "ok": .bool(true), "n": .null, "s": .string("hi"), "a": [.int(1), .bool(false)]])
+    }
+
+    func testAcceptsJPEGScreenshotsAndRejectsInvalidJPEG() throws {
+        let jpeg = Data([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46])
+        let encoded = try JSONEncoder().encode(DriverMessage.state(nil, screenshot: .jpeg(jpeg)))
+        XCTAssertEqual(try JSONValue.decode(from: encoded), [
+            "type": "state", "state": nil, "settled": true,
+            "blobs": [["name": "screenshot", "media_type": "image/jpeg", "bytes": .int(jpeg.count)]],
+        ])
+        XCTAssertThrowsError(try JSONEncoder().encode(DriverMessage.state(nil, screenshot: .jpeg(Data("not jpeg".utf8)))))
+    }
+
+    func testDirectUTF8EncoderRoundTripsEscapesNumbersAndRejectsNonFinite() throws {
+        let sample: JSONValue = [
+            "path": "windows/0/1",
+            "escaped": "a\"b\\c\n\t\r\u{08}\u{0c}\u{01}é🎉",
+            "neg": .int(-42),
+            "zero": .int(0),
+            "big": .int(Int.max),
+            "minInt": .int(Int.min),
+            "flt": .double(0.25),
+            "flag": .bool(false),
+            "empty": .null,
+            "arr": [.bool(true), .int(7), []],
+        ]
+        let encoded = try sample.encodeUTF8()
+        // Must not escape forward slashes.
+        XCTAssertTrue(String(decoding: encoded, as: UTF8.self).contains(#""windows/0/1""#))
+        XCTAssertEqual(try JSONValue.decode(from: encoded), sample)
+        XCTAssertThrowsError(try JSONValue.double(.nan).encodeUTF8())
+        XCTAssertThrowsError(try JSONValue.double(.infinity).encodeUTF8())
     }
 }
