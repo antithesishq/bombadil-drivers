@@ -14,12 +14,16 @@ Screenshots also need macOS 14+ and Screen Recording permission.
 Build with `/usr/bin/swift build -c release`, then run
 `.build/release/bombadil-macos -- <app executable> [arguments...]`.
 Use `--profile` to log tree-read, settling, action, and screenshot timings
-to stderr. Protocol JSON lines and their raw PNG payloads go to stdout.
-The shared Swift SDK declares the screenshot in `blobs` (`image/png`) and sends
-the raw PNG immediately after the state line, without a separator before the
-next message.
+to stderr. Protocol JSON lines and their raw image payloads go to stdout.
+The shared Swift SDK declares the screenshot in `blobs` (`image/jpeg` by
+default via cached-filter ScreenCaptureKit capture, or `image/png`) and sends
+the raw image bytes immediately after the state line, without a separator
+before the next message. Pass `--no-screenshots` to disable capture.
 
 See the [action model](Sources/BombadilMacOS/MacAppAction.swift) and
-[GUI session launcher](scripts/run-in-gui-session.sh). The default settling
-policy requires two equal responsive trees, 150 ms apart; that is observed
-UI stability, not proof that background application work has finished.
+[GUI session launcher](scripts/run-in-gui-session.sh). By default, settling uses
+`AXObserver` mutation notifications for single-read post-action settling (or two
+equal responsive trees 16 ms apart with `--no-ax-observer`; `--settle-timeout-ms 0`
+takes one snapshot). Window screenshots stream via a persistent `SCStream`
+(falling back to cached-filter `SCScreenshotManager`). Pass `--cgevent-clicks`
+to dispatch `Press` via real `CGEvent` mouse clicks.

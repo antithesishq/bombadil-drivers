@@ -17,10 +17,13 @@ let usage = """
       --env NAME=VALUE        set an environment variable for the app (repeatable)
       --app-log PATH          write the app's stdout and stderr to PATH
       --launch-timeout-ms N   wait N ms for a window or menu bar extra (30000)
-      --settle-timeout-ms N   wait at most N ms for the state to settle (3000)
-      --settle-interval-ms N  interval between tree reads (150)
+      --settle-timeout-ms N   wait at most N ms for the state to settle (3000; 0 = one snapshot)
+      --settle-interval-ms N  interval between tree reads (16)
       --stall-timeout-ms N    stall timeout announced to Bombadil (90000)
       --include-main-menu     report the app's main menu bar as `menuBar`
+      --no-ax-observer        disable AXObserver event-driven settling
+      --cgevent-clicks        dispatch Press via real CGEvent mouse clicks when frame is known
+      --no-screenshots        omit window screenshots
       --profile               log capture and action timings to stderr
       --check-access          check (and prompt for) the Accessibility permission
     """
@@ -39,8 +42,10 @@ func value(_ option: String) -> String {
     guard let value = arguments.popFirst() else { fail("\(option) needs a value\n\(usage)") }
     return value
 }
-func milliseconds(_ option: String) -> Int {
-    guard let value = Int(value(option)), value > 0 else { fail("\(option) needs a positive integer") }
+func milliseconds(_ option: String, allowZero: Bool = false) -> Int {
+    guard let value = Int(value(option)), value >= (allowZero ? 0 : 1) else {
+        fail("\(option) needs a \(allowZero ? "nonnegative" : "positive") integer")
+    }
     return value
 }
 parsing: while let argument = arguments.popFirst() {
@@ -53,10 +58,13 @@ parsing: while let argument = arguments.popFirst() {
         configuration.environment[String(pair[..<equals])] = String(pair[pair.index(after: equals)...])
     case "--app-log": configuration.appLogPath = value(argument)
     case "--launch-timeout-ms": configuration.launchTimeout = Double(milliseconds(argument)) / 1000
-    case "--settle-timeout-ms": configuration.settleTimeout = Double(milliseconds(argument)) / 1000
+    case "--settle-timeout-ms": configuration.settleTimeout = Double(milliseconds(argument, allowZero: true)) / 1000
     case "--settle-interval-ms": configuration.settleInterval = Double(milliseconds(argument)) / 1000
     case "--stall-timeout-ms": configuration.stallTimeoutMs = milliseconds(argument)
     case "--include-main-menu": configuration.includeMainMenu = true
+    case "--no-ax-observer": configuration.useAXObserver = false
+    case "--cgevent-clicks": configuration.useCGEventClicks = true
+    case "--no-screenshots": configuration.screenshots = false
     case "--profile": configuration.profile = true
     case "--check-access": checkAccess = true
     case "-h", "--help":

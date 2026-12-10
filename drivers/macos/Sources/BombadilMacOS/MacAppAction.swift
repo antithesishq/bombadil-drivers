@@ -48,6 +48,7 @@ public struct ElementQuery: Equatable {
 /// A query is an object with the fields of `ElementQuery`.
 public enum MacAppAction: Equatable {
     case press(ElementQuery)
+    case click(x: Double, y: Double)
     case showMenu(ElementQuery)
     case openStatusItem(index: Int)
     case typeText(String, into: ElementQuery?)
@@ -93,6 +94,14 @@ public enum MacAppAction: Equatable {
             case let value?: throw Invalid(action: action, reason: "`\(key)` must be an integer, not \(value)")
             }
         }
+        func double(_ key: String) throws -> Double? {
+            switch fields[key] {
+            case nil, .null?: return nil
+            case .int(let value)?: return Double(value)
+            case .double(let value)? where value.isFinite: return value
+            case let value?: throw Invalid(action: action, reason: "`\(key)` must be a finite number, not \(value)")
+            }
+        }
         func query() throws -> ElementQuery {
             let query = ElementQuery(
                 path: try string("path"), role: try string("role"),
@@ -105,6 +114,11 @@ public enum MacAppAction: Equatable {
 
         switch tag {
         case "Press": self = .press(try query())
+        case "Click":
+            guard let x = try double("x"), let y = try double("y") else {
+                throw Invalid(action: action, reason: "`Click` needs numeric `x` and `y`")
+            }
+            self = .click(x: x, y: y)
         case "ShowMenu": self = .showMenu(try query())
         case "OpenStatusItem": self = .openStatusItem(index: try int("index") ?? 0)
         case "TypeText":

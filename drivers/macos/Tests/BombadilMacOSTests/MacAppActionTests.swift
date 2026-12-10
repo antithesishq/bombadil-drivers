@@ -8,6 +8,9 @@ final class MacAppActionTests: XCTestCase {
         XCTAssertEqual(
             try MacAppAction(json: ["Press": ["path": "statusItems/0/0/3", "title": "Settings…"]]),
             .press(ElementQuery(path: "statusItems/0/0/3", title: "Settings…")))
+        XCTAssertEqual(
+            try MacAppAction(json: ["Click": ["x": 120, "y": 240.5]]),
+            .click(x: 120, y: 240.5))
         XCTAssertEqual(try MacAppAction(json: "OpenStatusItem"), .openStatusItem(index: 0))
         XCTAssertEqual(try MacAppAction(json: ["OpenStatusItem": ["index": 1]]), .openStatusItem(index: 1))
         XCTAssertEqual(try MacAppAction(json: "Escape"), .escape)
@@ -28,6 +31,7 @@ final class MacAppActionTests: XCTestCase {
     func testRejectsMalformedActions() {
         for action: JSONValue in [
             "Explode", ["Press": [:]], ["Press": "windows/0"], ["Press": ["path": 3]],
+            ["Click": ["x": 10]], ["Click": ["x": "bad", "y": 20]],
             ["TypeText": ["path": "windows/0"]], ["Key": ["key": "a", "modifiers": "command"]],
             ["Press": ["path": "windows/0"], "Escape": [:]],
         ] {
