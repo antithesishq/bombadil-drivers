@@ -31,16 +31,36 @@ Future<bool> settle(
   final elapsed = Stopwatch()..start();
   final yield_ = yieldToEventLoop ?? () => Future<void>(() {});
   await yield_();
-  while (true) {
-    final busy = app.busy;
-    if (busy == null) return true;
-    onWait?.call(busy);
-    final left = cap - elapsed.elapsed;
-    if (left <= Duration.zero) return false;
-    final timeout = Completer<void>();
-    final timer = Timer(left, timeout.complete);
-    await Future.any([app.changed, timeout.future]);
-    timer.cancel();
-    if (app.busy == null) await yield_();
+  Timer? timer;
+  Completer<void>? waiter;
+  try {
+    while (true) {
+      final busy = app.busy;
+      if (busy == null) return true;
+      onWait?.call(busy);
+      if (timer == null) {
+        final left = cap - elapsed.elapsed;
+        if (left <= Duration.zero) return false;
+        timer = Timer(left, () {
+          timer = null;
+          final pending = waiter;
+          waiter = null;
+          pending?.complete();
+        });
+      }
+      final step = Completer<void>();
+      waiter = step;
+      app.changed.then((_) {
+        if (identical(waiter, step)) {
+          waiter = null;
+          step.complete();
+        }
+      });
+      await step.future;
+      if (app.busy == null) await yield_();
+    }
+  } finally {
+    waiter = null;
+    timer?.cancel();
   }
 }

@@ -267,17 +267,18 @@ class BombadilBinding extends BindingBase
   @override
   void scheduleWarmUpFrame() => scheduleFrame();
 
-  void _pump() {
+  void _pump({bool notify = true}) {
     if (_framePending || !hasScheduledFrame) return;
     _framePending = true;
-    monitor.notify();
+    if (notify) monitor.notify();
     driverZone.run(() => Timer(clock.delay, _beginFrame));
   }
 
   void _beginFrame() {
     if (!hasScheduledFrame || schedulerPhase != SchedulerPhase.idle) {
       _framePending = false;
-      _pump();
+      _pump(notify: false);
+      if (!_framePending) monitor.notify();
       return;
     }
     appZone.run(() => handleBeginFrame(clock.next()));
@@ -288,8 +289,8 @@ class BombadilBinding extends BindingBase
   void _drawFrame() {
     appZone.run(handleDrawFrame);
     _framePending = false;
-    monitor.notify();
-    _pump();
+    _pump(notify: false);
+    if (!_framePending) monitor.notify();
   }
 
   /// Flushes pending semantics updates when frames are deferred (`!rasterize`),
