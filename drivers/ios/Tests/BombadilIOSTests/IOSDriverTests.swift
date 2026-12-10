@@ -138,6 +138,76 @@ final class IOSDriverTests: XCTestCase {
         XCTAssertTrue(requests.contains { $0.0 == "POST" && $0.1 == "/session/test/element/field/value" })
     }
 
+    func testMJPEGScreencastParsesChunkedAndMultipartFrames() {
+        let stream = MJPEGScreencast(url: URL(string: "http://127.0.0.1:9100")!)
+        let frame1 = Data([0xff, 0xd8, 0xff, 0xe0, 0x01, 0x02, 0xff, 0xd9])
+        let frame2 = Data([0xff, 0xd8, 0xff, 0xe1, 0x03, 0x04, 0x05, 0xff, 0xd9])
+
+        var payload = Data("preamble-without-length\r\n\r\n".utf8)
+        payload.append(Data("--BoundaryString\r\nContent-Type: image/jpeg\r\nContent-Length: \(frame1.count)\r\n\r\n".utf8))
+        payload.append(frame1)
+        payload.append(Data("\r\n--BoundaryString\r\nContent-Type: image/jpeg\r\nContent-Length: \(frame2.count)\r\n\r\n".utf8))
+        payload.append(frame2)
+
+        // Feed in small chunks to verify reassembly across TCP packets.
+        for start in stride(from: 0, to: payload.count, by: 7) {
+            let end = min(start + 7, payload.count)
+            stream.ingest(Data(payload[start..<end]))
+        }
+        XCTAssertEqual(stream.latestJPEG(since: 0), frame2)
+
+        // Also verify Darwin CFNetwork demuxed part mode (`image/jpeg` per part).
+        let partStream = MJPEGScreencast(url: URL(string: "http://127.0.0.1:9100")!)
+        partStream.beginPart(expectedLength: frame1.count)
+        partStream.ingestPart(Data(frame1.prefix(4)))
+        partStream.ingestPart(Data(frame1.dropFirst(4)))
+        XCTAssertEqual(partStream.latestJPEG(since: 0), frame1)
+        partStream.beginPart(expectedLength: nil)
+        partStream.ingestPart(frame2)
+        partStream.beginPart(expectedLength: nil)
+        XCTAssertEqual(partStream.latestJPEG(since: 0), frame2)
+    }
+
+    func testScreenshotBlobFallsBackToHTTPPNGWhenMJPEGUnavailable() throws {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [WebDriverProtocol.self]
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel(); WebDriverProtocol.respond = nil }
+        let fakePNG = Data([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x01, 0x02])
+        WebDriverProtocol.respond = { request in
+            switch (request.httpMethod, request.url!.path) {
+            case ("POST", "/session"): return (200, ["sessionId": "test"])
+            case ("POST", "/session/test/appium/settings"), ("DELETE", "/session/test"): return (200, .null)
+            case ("GET", "/session/test/source"): return (200, ["type": "Application"])
+            case ("GET", "/session/test/screenshot"): return (200, .string(fakePNG.base64EncodedString()))
+            default: throw URLError(.badURL)
+            }
+        }
+        var options = IOSConfiguration(serverURL: URL(string: "http://wda.test")!, bundleIdentifier: "example.app")
+        options.settleTimeout = 0
+        options.screenshots = true
+        // Point MJPEG at an unreachable closed local port so fallback triggers cleanly.
+        options.mjpegURL = URL(string: "http://127.0.0.1:1")
+        let driver = IOSDriver(options, session: session)
+        defer { driver.stop() }
+        _ = try driver.start()
+        guard let blob = driver.screenshotBlob() else {
+            return XCTFail("expected HTTP PNG fallback screenshot")
+        }
+        XCTAssertEqual(blob.mediaType, "image/png")
+        XCTAssertEqual(blob.data, fakePNG)
+
+        // Subsequent fallback calls must fail fast (0 ms MJPEG wait) rather than
+        // blocking 250 ms per step on the dead socket.
+        let t0 = ContinuousClock.now
+        for _ in 0..<5 {
+            let nextBlob = driver.screenshotBlob()
+            XCTAssertEqual(nextBlob?.data, fakePNG)
+        }
+        let elapsed = t0.duration(to: ContinuousClock.now)
+        XCTAssertLessThan(elapsed, .milliseconds(200), "dead MJPEG stream should fail fast without 250ms per-step waits")
+    }
+
     func testCustomActionsExcludedByDefaultAndOptInRestoresIt() throws {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [WebDriverProtocol.self]
@@ -244,6 +314,35 @@ final class IOSDriverTests: XCTestCase {
         XCTAssertEqual(wdaMissState, ["tree": ["type": "Application", "version": 2], "actionError": "element disappeared"])
         XCTAssertEqual(driver.stateMetadata.notApplied, "element disappeared")
         XCTAssertEqual(sourceReads, 3)
+    }
+
+    func testMJPEGScreencastVisualQuietDetectsDamageAndSettles() {
+        let stream = MJPEGScreencast(url: URL(string: "http://127.0.0.1:9100")!)
+        let frameA = Data([0xff, 0xd8, 0xff, 0xe0, 0x01, 0x02, 0xff, 0xd9])
+        let frameB = Data([0xff, 0xd8, 0xff, 0xe0, 0x03, 0x04, 0xff, 0xd9])
+
+        func feed(_ frame: Data) {
+            stream.beginPart(expectedLength: frame.count)
+            stream.ingestPart(frame)
+        }
+
+        feed(frameA)
+        XCTAssertTrue(stream.isHealthy)
+
+        let actionDone = DispatchTime.now().uptimeNanoseconds
+        let bg = DispatchQueue.global()
+        bg.asyncAfter(deadline: .now() + .milliseconds(10)) { feed(frameB) } // damage
+        bg.asyncAfter(deadline: .now() + .milliseconds(25)) { feed(frameB) } // same
+        bg.asyncAfter(deadline: .now() + .milliseconds(45)) { feed(frameB) } // quiet >= 25ms
+
+        let result = stream.waitForVisualQuiet(
+            since: actionDone,
+            quietDuration: 0.025,
+            deadline: ContinuousClock.now.advanced(by: .milliseconds(500))
+        )
+        XCTAssertTrue(result.mjpegHealthy)
+        XCTAssertTrue(result.settled)
+        XCTAssertEqual(result.damageCount, 1)
     }
 }
 

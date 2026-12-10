@@ -6,6 +6,7 @@ import FoundationNetworking
 
 public struct IOSConfiguration {
     public var serverURL: URL
+    public var mjpegURL: URL?
     public var bundleIdentifier: String
     public var arguments: [String] = []
     public var environment: [String: String] = [:]
@@ -49,6 +50,7 @@ public final class IOSDriver: BombadilDriver {
     private let effectiveExcludedAttributes: [String]
     private let sourceQuery: [URLQueryItem]
     private var sessionID: String?
+    private var screencast: MJPEGScreencast?
     private var lastTree: JSONValue?
     private var lastTreeChanged = true
     private var lastSettled = false
@@ -58,6 +60,7 @@ public final class IOSDriver: BombadilDriver {
     private var stepIndex = 0
     private var lastStepFinishedNs: UInt64 = 0
     private var lastApplyFinishedNs: UInt64 = 0
+    private var httpScreenshotFallbacks = 0
     private var lastBase64DecodeNs: UInt64 = 0
 
     private final class HTTPMetricsCollector: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
@@ -153,6 +156,7 @@ public final class IOSDriver: BombadilDriver {
         stepIndex = 0
         lastStepFinishedNs = 0
         lastApplyFinishedNs = 0
+        httpScreenshotFallbacks = 0
         let started = configuration.profile ? DispatchTime.now().uptimeNanoseconds : 0
         defer {
             if configuration.profile {
@@ -194,10 +198,19 @@ public final class IOSDriver: BombadilDriver {
             "defaultActiveApplication": .string(configuration.bundleIdentifier),
             "screenshotQuality": 0,
         ]
+        if configuration.screenshots {
+            settings["mjpegServerScreenshotQuality"] = 50
+            settings["mjpegServerFramerate"] = 60
+        }
         if let alertAction = configuration.autoDismissAlerts {
             settings["defaultAlertAction"] = .string(alertAction)
         }
         _ = try request("POST", route("appium/settings"), body: ["settings": .object(settings)])
+        if configuration.screenshots, let url = resolvedMJPEGURL() {
+            let stream = MJPEGScreencast(url: url)
+            stream.start()
+            screencast = stream
+        }
         return try observedState()
     }
 
@@ -259,7 +272,7 @@ public final class IOSDriver: BombadilDriver {
             }
         }
         let observeStart = configuration.profile ? DispatchTime.now().uptimeNanoseconds : 0
-        let state = try observedState()
+        let state = try observedState(actionFinishedNs: actionFinishedNs)
         if configuration.profile {
             observeMs = Double(DispatchTime.now().uptimeNanoseconds - observeStart) / 1_000_000
         }
@@ -267,6 +280,14 @@ public final class IOSDriver: BombadilDriver {
     }
 
     public func stop() {
+        if configuration.profile, let screencast {
+            let s = screencast.summary()
+            log(
+                "profile phase=mjpeg_summary step=\(stepIndex) frames_rx=\(s.framesReceived) duration_s=\(fmt(s.durationSec)) fps=\(fmt(s.fps)) mean_bytes=\(s.meanBytes) min_bytes=\(s.minBytes) max_bytes=\(s.maxBytes) hits=\(s.hits) cached_hits=\(s.cachedHits) waits=\(s.waits) wait_timeouts=\(s.waitTimeouts) http_fallbacks=\(httpScreenshotFallbacks)"
+            )
+        }
+        screencast?.stop()
+        screencast = nil
         lastTree = nil
         lastTreeChanged = true
         lastSettled = false
@@ -297,6 +318,20 @@ public final class IOSDriver: BombadilDriver {
                 lastStepFinishedNs = DispatchTime.now().uptimeNanoseconds
             }
         }
+        if let screencast, let result = screencast.latestJPEGWithStats(
+            since: lastTreeChanged ? lastObservationStarted : 0,
+            maxWaitMs: lastTreeChanged ? 20.0 : 0.0
+        ) {
+            if configuration.profile {
+                profile(
+                    "screenshot",
+                    since: started,
+                    details: "step=\(stepIndex) source=mjpeg bytes=\(result.data.count) cached=\(!lastTreeChanged) waited=\(result.waited) wait_ms=\(fmt(result.waitMs)) timed_out=\(result.timedOut) frame_age_ms=\(fmt(result.frameAgeMs)) frames_rx=\(result.framesReceived) mjpeg_fps=\(fmt(result.fps)) apply_to_shot_ms=\(fmt(applyToShotMs))"
+                )
+            }
+            return .jpeg(result.data)
+        }
+        httpScreenshotFallbacks += 1
         if let png = screenshotPNG() {
             if configuration.profile {
                 let b64Ms = Double(lastBase64DecodeNs) / 1_000_000
@@ -330,7 +365,18 @@ public final class IOSDriver: BombadilDriver {
         }
     }
 
-    private func observedState() throws -> JSONValue {
+    private func resolvedMJPEGURL() -> URL? {
+        if let explicit = configuration.mjpegURL { return explicit }
+        guard var components = URLComponents(url: configuration.serverURL, resolvingAgainstBaseURL: false),
+            components.host != nil
+        else { return nil }
+        components.port = 9100
+        components.path = ""
+        components.query = nil
+        return components.url
+    }
+
+    private func observedState(actionFinishedNs: UInt64 = 0) throws -> JSONValue {
         let started = DispatchTime.now().uptimeNanoseconds
         lastObservationStarted = started
         let deadline = ContinuousClock.now.advanced(by: .seconds(configuration.settleTimeout))
@@ -338,7 +384,9 @@ public final class IOSDriver: BombadilDriver {
         var readNs: UInt64 = 0
         var sleepNs: UInt64 = 0
         var cmpNs: UInt64 = 0
-        let settleMode = configuration.settleTimeout > 0 ? "source_diff" : "single_snapshot"
+        var mjpegWaitMs: Double = 0
+        var mjpegDamageFrames = 0
+        var settleMode = configuration.settleTimeout > 0 ? "source_diff" : "single_snapshot"
         var changed = true
         defer {
             if configuration.profile {
@@ -348,11 +396,42 @@ public final class IOSDriver: BombadilDriver {
                 profile(
                     "settle",
                     since: started,
-                    details: "step=\(stepIndex) mode=\(settleMode) reads=\(reads) read_ms=\(fmt(readMs)) sleep_ms=\(fmt(sleepMs)) cmp_ms=\(fmt(cmpMs)) changed=\(changed) settled=\(stateMetadata.settled)"
+                    details: "step=\(stepIndex) mode=\(settleMode) reads=\(reads) read_ms=\(fmt(readMs)) sleep_ms=\(fmt(sleepMs)) mjpeg_wait_ms=\(fmt(mjpegWaitMs)) mjpeg_damage=\(mjpegDamageFrames) cmp_ms=\(fmt(cmpMs)) changed=\(changed) settled=\(stateMetadata.settled)"
                 )
             }
         }
         stateMetadata.settled = false
+
+        // Single-read settling via MJPEG frame-damage quietness (parity with
+        // bombadil-browser's screencast quiescence): wait until pixels have
+        // been visually unchanged for `settleInterval`, then take 1 GET /source.
+        if configuration.settleTimeout > 0, stepIndex > 0, let screencast, screencast.isHealthy {
+            let quietSince = actionFinishedNs > 0 ? actionFinishedNs : started
+            let quietResult = screencast.waitForVisualQuiet(
+                since: quietSince,
+                quietDuration: configuration.settleInterval,
+                deadline: deadline
+            )
+            mjpegWaitMs = quietResult.waitMs
+            mjpegDamageFrames = quietResult.damageCount
+            if quietResult.mjpegHealthy {
+                settleMode = "mjpeg_single"
+                lastObservationStarted = DispatchTime.now().uptimeNanoseconds
+                let r0 = configuration.profile ? DispatchTime.now().uptimeNanoseconds : 0
+                let tree = try readTree()
+                if configuration.profile { readNs += DispatchTime.now().uptimeNanoseconds - r0 }
+                reads = 1
+                stateMetadata.settled = quietResult.settled && ContinuousClock.now < deadline
+                lastSettled = stateMetadata.settled
+                let cLast = configuration.profile ? DispatchTime.now().uptimeNanoseconds : 0
+                changed = (lastTree != tree)
+                if configuration.profile { cmpNs += DispatchTime.now().uptimeNanoseconds - cLast }
+                lastTreeChanged = changed
+                lastTree = tree
+                return ["tree": tree, "actionError": actionError.map(JSONValue.string) ?? .null]
+            }
+        }
+
         let r0 = configuration.profile ? DispatchTime.now().uptimeNanoseconds : 0
         var tree = try readTree()
         if configuration.profile { readNs += DispatchTime.now().uptimeNanoseconds - r0 }
@@ -608,5 +687,503 @@ public final class IOSDriver: BombadilDriver {
 
     private func log(_ message: String) {
         FileHandle.standardError.write(Data("[\(name)] \(message)\n".utf8))
+    }
+}
+
+/// Persistent background client for WebDriverAgent's MJPEG screencast stream
+/// (port 9100), modeled on Bombadil's browser screencast. Delivers the newest
+/// JPEG frame in sub-millisecond memory reads instead of blocking ~90ms on
+/// `GET /screenshot`.
+final class MJPEGScreencast: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private static let headerTerminator = Data("\r\n\r\n".utf8)
+    private static let jpegPrefix = Data([0xff, 0xd8, 0xff])
+
+    private let url: URL
+    private let lock = NSLock()
+    private let delegateQueue: OperationQueue = {
+        let queue = OperationQueue()
+        queue.name = "bombadil-ios.mjpeg"
+        queue.maxConcurrentOperationCount = 1
+        return queue
+    }()
+    private var session: URLSession?
+    private var task: URLSessionDataTask?
+    private var buffer = Data()
+    private var partMode = false
+    private var expectedPartLength: Int?
+    private var partBuffer = Data()
+    private var latestFrame: Data?
+    private var latestFrameTime: UInt64 = 0
+    private var lastDamageTime: UInt64 = 0
+    private var damageFramesTotal = 0
+    private var frameWaiter: DispatchSemaphore?
+    private var quietWaiter: DispatchSemaphore?
+    private var streamFailed = false
+    private var stopped = false
+    private var consecutiveFailures = 0
+    private var nextReconnectTime: UInt64 = 0
+    private var totalFramesReceived = 0
+    private var totalBytesReceived = 0
+    private var minFrameBytes = Int.max
+    private var maxFrameBytes = 0
+    private var firstFrameTime: UInt64 = 0
+    private var hitsCount = 0
+    private var cachedHitsCount = 0
+    private var waitsCount = 0
+    private var waitTimeoutsCount = 0
+
+    var isHealthy: Bool {
+        lock.lock()
+        let ok = !stopped && !streamFailed && totalFramesReceived > 0
+        lock.unlock()
+        return ok
+    }
+
+    struct VisualQuietResult {
+        let settled: Bool
+        let mjpegHealthy: Bool
+        let waitMs: Double
+        let damageCount: Int
+    }
+
+    struct FrameResult {
+        let data: Data
+        let waitMs: Double
+        let waited: Bool
+        let timedOut: Bool
+        let frameAgeMs: Double
+        let framesReceived: Int
+        let fps: Double
+    }
+
+    struct Summary {
+        let framesReceived: Int
+        let durationSec: Double
+        let fps: Double
+        let meanBytes: Int
+        let minBytes: Int
+        let maxBytes: Int
+        let hits: Int
+        let cachedHits: Int
+        let waits: Int
+        let waitTimeouts: Int
+    }
+
+    init(url: URL) {
+        self.url = url
+        super.init()
+    }
+
+    func summary() -> Summary {
+        lock.lock()
+        let frames = totalFramesReceived
+        let bytes = totalBytesReceived
+        let minB = frames > 0 ? minFrameBytes : 0
+        let maxB = maxFrameBytes
+        let firstT = firstFrameTime
+        let lastT = latestFrameTime
+        let hits = hitsCount
+        let cached = cachedHitsCount
+        let waits = waitsCount
+        let timeouts = waitTimeoutsCount
+        lock.unlock()
+        let durationSec = (frames > 1 && lastT > firstT) ? Double(lastT - firstT) / 1_000_000_000 : 0
+        let fps = durationSec > 0 ? Double(frames - 1) / durationSec : 0
+        let meanB = frames > 0 ? bytes / frames : 0
+        return Summary(
+            framesReceived: frames,
+            durationSec: durationSec,
+            fps: fps,
+            meanBytes: meanB,
+            minBytes: minB,
+            maxBytes: maxB,
+            hits: hits,
+            cachedHits: cached,
+            waits: waits,
+            waitTimeouts: timeouts
+        )
+    }
+
+    func start() {
+        lock.lock()
+        stopped = false
+        streamFailed = false
+        nextReconnectTime = 0
+        let taskToStart = makeTaskLocked()
+        lock.unlock()
+        taskToStart?.resume()
+    }
+
+    private func makeTaskLocked() -> URLSessionDataTask? {
+        guard !stopped else { return nil }
+        let oldTask = task
+        let oldSession = session
+        let config = URLSessionConfiguration.ephemeral
+        config.urlCache = nil
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.timeoutIntervalForRequest = 30
+        config.timeoutIntervalForResource = .infinity
+        let urlSession = URLSession(configuration: config, delegate: self, delegateQueue: delegateQueue)
+        let dataTask = urlSession.dataTask(with: URLRequest(url: url))
+        session = urlSession
+        task = dataTask
+        oldTask?.cancel()
+        oldSession?.invalidateAndCancel()
+        return dataTask
+    }
+
+    func stop() {
+        lock.lock()
+        stopped = true
+        let activeTask = task
+        let activeSession = session
+        task = nil
+        session = nil
+        latestFrame = nil
+        let fWaiter = frameWaiter
+        frameWaiter = nil
+        let qWaiter = quietWaiter
+        quietWaiter = nil
+        lock.unlock()
+        fWaiter?.signal()
+        qWaiter?.signal()
+        activeTask?.cancel()
+        activeSession?.invalidateAndCancel()
+    }
+
+    func latestJPEG(since observationStarted: UInt64, maxWaitMs: Double = 20.0) -> Data? {
+        latestJPEGWithStats(since: observationStarted, maxWaitMs: maxWaitMs)?.data
+    }
+
+    func latestJPEGWithStats(since observationStarted: UInt64, maxWaitMs: Double = 20.0) -> FrameResult? {
+        var waited = false
+        var timedOut = false
+        var waitMs: Double = 0
+        let nowStart = DispatchTime.now().uptimeNanoseconds
+        lock.lock()
+        let hasAnyFrame = latestFrame != nil
+        let failed = streamFailed
+        var reconnectTask: URLSessionDataTask? = nil
+        if failed && !hasAnyFrame && !stopped && nowStart >= nextReconnectTime {
+            streamFailed = false
+            reconnectTask = makeTaskLocked()
+        }
+        lock.unlock()
+        if let reconnectTask {
+            reconnectTask.resume()
+            return nil
+        }
+        if failed && !hasAnyFrame {
+            // Stream is known-failed and in backoff: fail fast in 0 ms instead of blocking 250 ms.
+            return nil
+        }
+        if !hasAnyFrame {
+            // Allow the initial MJPEG connection time to deliver its first frame
+            // (wakes immediately if the socket errors out).
+            let w0 = DispatchTime.now().uptimeNanoseconds
+            let (didWait, ok) = waitForFrameDetailed(newerThan: 0, timeout: 0.25)
+            waited = didWait
+            timedOut = didWait && !ok
+            if didWait { waitMs = Double(DispatchTime.now().uptimeNanoseconds - w0) / 1_000_000 }
+        } else if observationStarted > 0 && maxWaitMs > 0 {
+            let now = DispatchTime.now().uptimeNanoseconds
+            let elapsedMs = now > observationStarted ? Double(now - observationStarted) / 1_000_000 : 0
+            let remainingSec = max(0, (maxWaitMs - elapsedMs) / 1000.0)
+            if remainingSec > 0 {
+                let w0 = DispatchTime.now().uptimeNanoseconds
+                let (didWait, ok) = waitForFrameDetailed(newerThan: observationStarted, timeout: remainingSec)
+                waited = didWait
+                timedOut = didWait && !ok
+                if didWait { waitMs = Double(DispatchTime.now().uptimeNanoseconds - w0) / 1_000_000 }
+            }
+        }
+        let now = DispatchTime.now().uptimeNanoseconds
+        lock.lock()
+        let frame = latestFrame
+        let frameTime = latestFrameTime
+        let frames = totalFramesReceived
+        let firstT = firstFrameTime
+        if frame != nil {
+            hitsCount += 1
+            if observationStarted == 0 { cachedHitsCount += 1 }
+            if waited { waitsCount += 1 }
+            if timedOut { waitTimeoutsCount += 1 }
+        }
+        lock.unlock()
+        guard let frame else { return nil }
+        let frameAgeMs = (frameTime > 0 && now >= frameTime) ? Double(now - frameTime) / 1_000_000 : 0
+        let durationSec = (frames > 1 && frameTime > firstT) ? Double(frameTime - firstT) / 1_000_000_000 : 0
+        let fps = durationSec > 0 ? Double(frames - 1) / durationSec : 0
+        return FrameResult(
+            data: frame,
+            waitMs: waitMs,
+            waited: waited,
+            timedOut: timedOut,
+            frameAgeMs: frameAgeMs,
+            framesReceived: frames,
+            fps: fps
+        )
+    }
+
+    /// Wait for the MJPEG stream to observe at least `quietDuration` of visually
+    /// identical frames after `actionDoneNs`. Returns `mjpegHealthy: false` if
+    /// the stream fails or stops delivering frames so the caller can fall back
+    /// to two-read `GET /source` diffing.
+    func waitForVisualQuiet(
+        since actionDoneNs: UInt64,
+        quietDuration: TimeInterval,
+        deadline: ContinuousClock.Instant
+    ) -> VisualQuietResult {
+        let startNs = DispatchTime.now().uptimeNanoseconds
+        let quietNs = UInt64(max(0.005, quietDuration) * 1_000_000_000)
+        let stallTimeoutSec = max(0.12, quietDuration * 4.0)
+        lock.lock()
+        let initialDamageCount = damageFramesTotal
+        lock.unlock()
+
+        while true {
+            let nowClock = ContinuousClock.now
+            let remaining = nowClock.duration(to: deadline)
+            let remainingSec = Double(remaining.components.seconds)
+                + Double(remaining.components.attoseconds) / 1_000_000_000_000_000_000.0
+            if remainingSec <= 0 {
+                lock.lock()
+                let healthy = !stopped && !streamFailed && totalFramesReceived > 0
+                let dmg = damageFramesTotal - initialDamageCount
+                lock.unlock()
+                let waitMs = Double(DispatchTime.now().uptimeNanoseconds - startNs) / 1_000_000
+                return VisualQuietResult(settled: false, mjpegHealthy: healthy, waitMs: waitMs, damageCount: dmg)
+            }
+
+            let waiter = DispatchSemaphore(value: 0)
+            lock.lock()
+            if stopped || streamFailed || totalFramesReceived == 0 {
+                let dmg = damageFramesTotal - initialDamageCount
+                lock.unlock()
+                let waitMs = Double(DispatchTime.now().uptimeNanoseconds - startNs) / 1_000_000
+                return VisualQuietResult(settled: false, mjpegHealthy: false, waitMs: waitMs, damageCount: dmg)
+            }
+            let lastFrame = latestFrameTime
+            let lastDamage = lastDamageTime
+            let postActionReady = lastFrame >= actionDoneNs &+ quietNs
+            let damageQuiet = lastFrame >= lastDamage &+ quietNs
+            if postActionReady && damageQuiet {
+                let dmg = damageFramesTotal - initialDamageCount
+                lock.unlock()
+                let waitMs = Double(DispatchTime.now().uptimeNanoseconds - startNs) / 1_000_000
+                return VisualQuietResult(settled: true, mjpegHealthy: true, waitMs: waitMs, damageCount: dmg)
+            }
+            quietWaiter = waiter
+            lock.unlock()
+
+            let waitSec = min(remainingSec, stallTimeoutSec)
+            let signaled = waiter.wait(timeout: .now() + waitSec) == .success
+            lock.lock()
+            if quietWaiter === waiter { quietWaiter = nil }
+            let failedNow = stopped || streamFailed
+            let frameTimeAfter = latestFrameTime
+            let dmg = damageFramesTotal - initialDamageCount
+            lock.unlock()
+
+            if failedNow {
+                let waitMs = Double(DispatchTime.now().uptimeNanoseconds - startNs) / 1_000_000
+                return VisualQuietResult(settled: false, mjpegHealthy: false, waitMs: waitMs, damageCount: dmg)
+            }
+            if !signaled && frameTimeAfter == lastFrame && waitSec >= stallTimeoutSec {
+                // Stream stalled with no frames for an extended window: fall back to source diff.
+                let waitMs = Double(DispatchTime.now().uptimeNanoseconds - startNs) / 1_000_000
+                return VisualQuietResult(settled: false, mjpegHealthy: false, waitMs: waitMs, damageCount: dmg)
+            }
+        }
+    }
+
+    private func waitForFrameDetailed(newerThan threshold: UInt64, timeout: TimeInterval) -> (waited: Bool, signaled: Bool) {
+        let waiter = DispatchSemaphore(value: 0)
+        lock.lock()
+        if streamFailed || stopped {
+            lock.unlock()
+            return (false, false)
+        }
+        if latestFrame != nil && latestFrameTime >= threshold {
+            lock.unlock()
+            return (false, true)
+        }
+        frameWaiter = waiter
+        lock.unlock()
+        let ok = waiter.wait(timeout: .now() + timeout) == .success
+        lock.lock()
+        if frameWaiter === waiter { frameWaiter = nil }
+        let succeeded = ok && latestFrame != nil && latestFrameTime >= threshold
+        lock.unlock()
+        return (true, succeeded)
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        markStreamFailed(for: task)
+    }
+
+    func urlSession(_ session: URLSession, didBecomeInvalidWithError error: Error?) {
+        markStreamFailed(for: nil)
+    }
+
+    private func markStreamFailed(for completedTask: URLSessionTask?) {
+        let now = DispatchTime.now().uptimeNanoseconds
+        lock.lock()
+        if let completedTask, let currentTask = task, completedTask !== currentTask {
+            lock.unlock()
+            return
+        }
+        guard !stopped else {
+            lock.unlock()
+            return
+        }
+        streamFailed = true
+        consecutiveFailures += 1
+        let shift = min(3, max(0, consecutiveFailures - 1))
+        let backoffSec = UInt64(2 << shift) // 2s, 4s, 8s, 16s cap
+        nextReconnectTime = now &+ backoffSec * 1_000_000_000
+        let fWaiter = frameWaiter
+        frameWaiter = nil
+        let qWaiter = quietWaiter
+        quietWaiter = nil
+        lock.unlock()
+        fWaiter?.signal()
+        qWaiter?.signal()
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        dataTask: URLSessionDataTask,
+        didReceive response: URLResponse,
+        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+    ) {
+        // On Darwin, CFNetwork demuxes `multipart/x-mixed-replace` into a
+        // separate `didReceive response:` + raw JPEG payload per part.
+        if response.mimeType?.lowercased() == "image/jpeg" {
+            beginPart(expectedLength: response.expectedContentLength > 0 ? Int(response.expectedContentLength) : nil)
+        } else {
+            partMode = false
+            expectedPartLength = nil
+            partBuffer.removeAll(keepingCapacity: true)
+        }
+        completionHandler(.allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        if partMode {
+            ingestPart(data)
+        } else {
+            ingest(data)
+        }
+    }
+
+    func beginPart(expectedLength: Int?) {
+        if partMode && !partBuffer.isEmpty && partBuffer.starts(with: Self.jpegPrefix) {
+            publish(partBuffer)
+        }
+        partMode = true
+        expectedPartLength = expectedLength
+        partBuffer.removeAll(keepingCapacity: true)
+        if let expectedLength, expectedLength > 0 && expectedLength <= 8 * 1024 * 1024 {
+            partBuffer.reserveCapacity(expectedLength)
+        }
+    }
+
+    func ingestPart(_ data: Data) {
+        partBuffer.append(data)
+        if let expected = expectedPartLength, partBuffer.count >= expected {
+            let frame = Data(partBuffer.prefix(expected))
+            partBuffer.removeAll(keepingCapacity: true)
+            if frame.starts(with: Self.jpegPrefix) {
+                publish(frame)
+            }
+        } else if partBuffer.count > 8 * 1024 * 1024 {
+            partBuffer.removeAll(keepingCapacity: true)
+        }
+    }
+
+    func ingest(_ data: Data) {
+        buffer.append(data)
+        while true {
+            switch extractNextFrame() {
+            case .frame(let frame):
+                publish(frame)
+            case .skipped:
+                continue
+            case .needMoreData:
+                // Cap unbounded growth if stream is malformed.
+                if buffer.count > 8 * 1024 * 1024 {
+                    buffer.removeAll(keepingCapacity: true)
+                }
+                return
+            }
+        }
+    }
+
+    private func publish(_ frame: Data) {
+        let now = DispatchTime.now().uptimeNanoseconds
+        let byteCount = frame.count
+        lock.lock()
+        if totalFramesReceived == 0 {
+            firstFrameTime = now
+        }
+        streamFailed = false
+        consecutiveFailures = 0
+        let pixelChanged: Bool
+        if let prev = latestFrame {
+            pixelChanged = (prev.count != byteCount) || (prev != frame)
+        } else {
+            pixelChanged = true
+        }
+        if pixelChanged {
+            lastDamageTime = now
+            damageFramesTotal += 1
+        }
+        totalFramesReceived += 1
+        totalBytesReceived += byteCount
+        if byteCount < minFrameBytes { minFrameBytes = byteCount }
+        if byteCount > maxFrameBytes { maxFrameBytes = byteCount }
+        latestFrame = frame
+        latestFrameTime = now
+        let fWaiter = frameWaiter
+        frameWaiter = nil
+        let qWaiter = quietWaiter
+        quietWaiter = nil
+        lock.unlock()
+        fWaiter?.signal()
+        qWaiter?.signal()
+    }
+
+    private enum ExtractResult {
+        case frame(Data)
+        case skipped
+        case needMoreData
+    }
+
+    private func extractNextFrame() -> ExtractResult {
+        guard let headerEnd = buffer.range(of: Self.headerTerminator) else { return .needMoreData }
+        let headerData = buffer[buffer.startIndex..<headerEnd.lowerBound]
+        let headerString = String(decoding: headerData, as: UTF8.self)
+        var contentLength: Int?
+        for line in headerString.split(separator: "\r\n") {
+            let lower = line.lowercased()
+            if lower.hasPrefix("content-length:") {
+                let value = line.dropFirst("content-length:".count).trimmingCharacters(in: .whitespaces)
+                contentLength = Int(value)
+                break
+            }
+        }
+        guard let length = contentLength, length > 3 else {
+            // Discard unrecognized preamble up through this header terminator.
+            buffer.removeSubrange(buffer.startIndex..<headerEnd.upperBound)
+            return .skipped
+        }
+        let bodyStart = headerEnd.upperBound
+        let bodyEnd = bodyStart + length
+        guard bodyEnd <= buffer.endIndex else { return .needMoreData }
+        let frame = Data(buffer[bodyStart..<bodyEnd])
+        buffer.removeSubrange(buffer.startIndex..<bodyEnd)
+        guard frame.starts(with: Self.jpegPrefix) else { return .skipped }
+        return .frame(frame)
     }
 }

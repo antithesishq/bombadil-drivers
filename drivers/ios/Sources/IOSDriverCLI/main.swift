@@ -7,6 +7,7 @@ let usage = """
 
     Uses a dedicated WebDriverAgent runner; the target app is unmodified.
       --wda-url URL          WebDriverAgent endpoint (http://127.0.0.1:8100)
+      --mjpeg-url URL        WDA MJPEG screencast endpoint (default: WDA host port 9100)
       --bundle-id ID         installed target application
       --settle-timeout-ms N  observed-tree stability limit (3000; 0 = one snapshot)
       --settle-interval-ms N interval between tree reads (30)
@@ -40,6 +41,9 @@ while let argument = arguments.popFirst() {
     case "--wda-url":
         guard let url = URL(string: value(argument)), ["http", "https"].contains(url.scheme), url.host != nil else { fail("invalid WebDriverAgent URL") }
         configuration.serverURL = url
+    case "--mjpeg-url":
+        guard let url = URL(string: value(argument)), ["http", "https"].contains(url.scheme), url.host != nil else { fail("invalid MJPEG URL") }
+        configuration.mjpegURL = url
     case "--settle-timeout-ms": configuration.settleTimeout = Double(milliseconds(argument, allowZero: true)) / 1000
     case "--settle-interval-ms": configuration.settleInterval = Double(milliseconds(argument)) / 1000
     case "--request-timeout-ms": configuration.requestTimeout = Double(milliseconds(argument)) / 1000
