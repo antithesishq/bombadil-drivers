@@ -9,10 +9,12 @@ let usage = """
       --wda-url URL          WebDriverAgent endpoint (http://127.0.0.1:8100)
       --bundle-id ID         installed target application
       --settle-timeout-ms N  observed-tree stability limit (3000; 0 = one snapshot)
-      --settle-interval-ms N interval between tree reads (50)
+      --settle-interval-ms N interval between tree reads (30)
       --request-timeout-ms N HTTP request deadline (30000)
       --stall-timeout-ms N   Bombadil response timeout (90000)
-      --exclude-attributes LIST omit comma-separated visible,accessible,nativeAccessibilityElement
+      --exclude-attributes LIST omit comma-separated visible,accessible,nativeAccessibilityElement,customActions,hittable,focused,traits,nativeFrame (customActions excluded by default)
+      --include-custom-actions  include customActions in WDA page source snapshots
+      --auto-dismiss-alerts [accept|dismiss] configure WDA defaultAlertAction for system alerts
       --screenshots         include device screenshots (may show system UI)
       --profile             log HTTP and action timings to stderr
     """
@@ -43,11 +45,22 @@ while let argument = arguments.popFirst() {
     case "--request-timeout-ms": configuration.requestTimeout = Double(milliseconds(argument)) / 1000
     case "--stall-timeout-ms": configuration.stallTimeoutMs = milliseconds(argument)
     case "--exclude-attributes":
+        let allowed = [
+            "visible", "accessible", "nativeAccessibilityElement",
+            "customActions", "hittable", "focused", "traits", "nativeFrame",
+        ]
         let names = value(argument).split(separator: ",", omittingEmptySubsequences: false).map(String.init)
-        guard names.allSatisfy({ ["visible", "accessible", "nativeAccessibilityElement"].contains($0) }) else {
-            fail("--exclude-attributes accepts visible,accessible,nativeAccessibilityElement")
+        guard names.allSatisfy(allowed.contains) else {
+            fail("--exclude-attributes accepts \(allowed.joined(separator: ","))")
         }
         configuration.excludedAttributes = names
+    case "--include-custom-actions": configuration.includeCustomActions = true
+    case "--auto-dismiss-alerts":
+        if let next = arguments.first, ["accept", "dismiss"].contains(next) {
+            configuration.autoDismissAlerts = arguments.popFirst()
+        } else {
+            configuration.autoDismissAlerts = "accept"
+        }
     case "--screenshots": configuration.screenshots = true
     case "--profile": configuration.profile = true
     case "-h", "--help": print(usage); exit(0)
