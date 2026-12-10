@@ -118,13 +118,18 @@ class AndroidHelper(adb: Adb) : DeviceSocket(adb, SOCKET) {
 
     /** Connects to the helper, installing and starting it first if needed. */
     fun connect() {
-        if (open(forward()) && runCatching { ping() }.getOrNull() == apkSha256) return
+        if (open(forward()) && runCatching { ping() }.getOrNull() == apkSha256 && !needsForceQueryableUpgrade()) return
         close()
         install()
         // `am instrument -w` holds the UiAutomation connection, so it must
         // outlive this command. It does under `adb shell`, not `exec-out`.
         adb.run("shell", "nohup am instrument -w $PACKAGE/.Helper >/dev/null 2>&1 &")
         await(30_000, "the helper") { ping() == apkSha256 }
+    }
+
+    private fun needsForceQueryableUpgrade(): Boolean {
+        val dump = runCatching { adb.shell("dumpsys package $PACKAGE", timeoutSeconds = 5) }.getOrNull() ?: return false
+        return "forceQueryable=false" in dump || ("Package [$PACKAGE]" in dump && "forceQueryable=true" !in dump)
     }
 
     private fun ping() = request("ping")["apkSha256"]?.jsonPrimitive?.content
@@ -134,12 +139,14 @@ class AndroidHelper(adb: Adb) : DeviceSocket(adb, SOCKET) {
         try {
             file.writeBytes(apk)
             try {
-                adb.run("install", "-r", file.path, timeoutSeconds = 120)
+                // `--force-queryable` is required on Android 11+ so target apps'
+                // GraphicsEnvironment can resolve `gpu_debug_layer_app=me.uzaaft.bombadil.helper`.
+                adb.run("install", "-r", "--force-queryable", file.path, timeoutSeconds = 120)
             } catch (e: IllegalStateException) {
                 // Signed with another build's key: start over.
                 if ("INSTALL_FAILED_UPDATE_INCOMPATIBLE" !in e.message.orEmpty()) throw e
                 adb.run("uninstall", PACKAGE)
-                adb.run("install", file.path, timeoutSeconds = 120)
+                adb.run("install", "--force-queryable", file.path, timeoutSeconds = 120)
             }
         } finally {
             file.delete()

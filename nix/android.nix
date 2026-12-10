@@ -23,6 +23,8 @@ let
     includeSystemImages = true;
     systemImageTypes = [ "default" ];
     abiVersions = [ abi ];
+    includeNDK = true;
+    ndkVersions = [ "27.3.13750724" ];
   };
   sdk = "${android.androidsdk}/libexec/android-sdk";
 in
@@ -41,6 +43,7 @@ pkgs.mkShell {
     ++ pkgs.lib.optional pkgs.stdenv.isLinux pkgs.util-linux;
   ANDROID_HOME = sdk;
   ANDROID_SDK_ROOT = sdk;
+  ANDROID_NDK_HOME = "${sdk}/ndk/27.3.13750724";
   # Gradle's aapt2 from Maven is dynamically linked and doesn't run
   # on NixOS; use the SDK's.
   GRADLE_OPTS = "-Dorg.gradle.project.android.aapt2FromMavenOverride=${sdk}/build-tools/37.0.0/aapt2";

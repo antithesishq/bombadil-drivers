@@ -51,17 +51,43 @@ tasks.named<org.jetbrains.kotlin.gradle.tasks.KotlinCompile>("compileHelperKotli
     }
 }
 
+// Tier 1 GPU debug layers (GLES + Vulkan) compiled with the Android NDK into
+// standalone .so libraries packaged under lib/{x86_64,arm64-v8a}/ inside the
+// helper APK so Android 35 `gpu_debug_layer_app=me.uzaaft.bombadil.helper`
+// can dlopen them without root.
+val gpuLayers by tasks.registering(Exec::class) {
+    val out = layout.buildDirectory.dir("gpu-layer/lib")
+    inputs.files(
+        "android-gpu-layer/bombadil_gpu_ipc.h",
+        "android-gpu-layer/gles_layer.cpp",
+        "android-gpu-layer/vk_layer.cpp",
+        "android-gpu-layer/build.sh",
+    )
+    outputs.dir(out)
+    argumentProviders.add {
+        listOf("android-gpu-layer/build.sh", out.get().asFile.path)
+    }
+    executable = "bash"
+}
+
 val helperApk by tasks.registering(Exec::class) {
+    dependsOn(gpuLayers)
     val classes = helper.output.classesDirs
     val libraries = configurations["helperRuntimeClasspath"]
+    val nativeLibs = gpuLayers.map { it.outputs.files.singleFile }
     val work = layout.buildDirectory.dir("helper/work")
     val apk = layout.buildDirectory.file("helper/apk/me/uzaaft/bombadil/android/bombadil-helper.apk")
     inputs.files(classes, libraries)
+    inputs.dir(nativeLibs)
     inputs.files("android-helper/AndroidManifest.xml", "android-helper/build.sh", "android-helper/rules.pro")
     outputs.dir(layout.buildDirectory.dir("helper/apk"))
     argumentProviders.add {
-        listOf("android-helper/build.sh", work.get().asFile.path, apk.get().asFile.path) +
-            (classes.files + libraries.files).map { it.path }
+        listOf(
+            "android-helper/build.sh",
+            "--native-lib-dir", nativeLibs.get().path,
+            work.get().asFile.path,
+            apk.get().asFile.path,
+        ) + (classes.files + libraries.files).map { it.path }
     }
     executable = "bash"
 }
@@ -97,6 +123,53 @@ val controllerDex by tasks.registering(Exec::class) {
     outputs.dir(layout.buildDirectory.dir("controller/dex"))
     argumentProviders.add {
         listOf("android-controller/build.sh", work.get().asFile.path, dex.get().asFile.path) +
+            (classes.files + libraries.files).map { it.path }
+    }
+    executable = "bash"
+}
+
+// Tier 1 minimal framework-independent JVMTI agent (`android-jvmti/`):
+//   - Native C++ `libbombadil_jvmti.so` (x86_64 + arm64-v8a) attached via
+//     `am start --attach-agent` from the app's `code_cache/`.
+//   - Public-SDK Kotlin `bombadil-jvmti-helper.dex` shrunk with R8 and loaded
+//     inside the target app via `DexClassLoader` (`chmod 0444`).
+val jvmti: SourceSet = sourceSets.create("jvmti") {
+    kotlin.srcDirs("android-jvmti/src/main/kotlin", "android-helper/src/common/kotlin")
+}
+
+dependencies {
+    "jvmtiCompileOnly"(files(androidHome.map { "$it/platforms/android-35/android.jar" }))
+}
+
+tasks.named<JavaCompile>("compileJvmtiJava") { options.release = 11 }
+
+tasks.named<org.jetbrains.kotlin.gradle.tasks.KotlinCompile>("compileJvmtiKotlin") {
+    compilerOptions {
+        jvmTarget = org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_11
+        noJdk = true
+    }
+}
+
+val jvmtiAgent by tasks.registering(Exec::class) {
+    val out = layout.buildDirectory.dir("jvmti/agent")
+    inputs.files("android-jvmti/jvmti_agent.cpp", "android-jvmti/build-native.sh")
+    outputs.dir(out)
+    argumentProviders.add {
+        listOf("android-jvmti/build-native.sh", out.get().asFile.path)
+    }
+    executable = "bash"
+}
+
+val jvmtiHelperDex by tasks.registering(Exec::class) {
+    val classes = jvmti.output.classesDirs
+    val libraries = configurations["jvmtiRuntimeClasspath"]
+    val work = layout.buildDirectory.dir("jvmti/work")
+    val dex = layout.buildDirectory.file("jvmti/dex/me/uzaaft/bombadil/android/bombadil-jvmti-helper.dex")
+    inputs.files(classes, libraries)
+    inputs.files("android-jvmti/build-dex.sh", "android-jvmti/rules.pro")
+    outputs.dir(layout.buildDirectory.dir("jvmti/dex"))
+    argumentProviders.add {
+        listOf("android-jvmti/build-dex.sh", work.get().asFile.path, dex.get().asFile.path) +
             (classes.files + libraries.files).map { it.path }
     }
     executable = "bash"
@@ -177,6 +250,8 @@ sourceSets {
         kotlin.srcDir("examples")
         resources.srcDir(helperApk.map { it.outputs.files.singleFile })
         resources.srcDir(controllerDex.map { it.outputs.files.singleFile })
+        resources.srcDir(jvmtiAgent.map { it.outputs.files.singleFile })
+        resources.srcDir(jvmtiHelperDex.map { it.outputs.files.singleFile })
     }
     test {
         // The helper's Android-free tree code, tested on the JVM.

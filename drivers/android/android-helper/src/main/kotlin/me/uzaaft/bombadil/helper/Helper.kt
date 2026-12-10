@@ -485,7 +485,7 @@ class Helper : Instrumentation() {
             known = try {
                 context.packageManager.getActivityInfo(ComponentName(pkg, cls), 0)
                 true
-            } catch (e: PackageManager.NameNotFoundException) {
+            } catch (_: PackageManager.NameNotFoundException) {
                 false
             }
             synchronized(isActivity) { isActivity[key] = known }
@@ -517,8 +517,11 @@ class Helper : Instrumentation() {
         val command = request.getString("cmd")
         if (command !in ACTIONS) return handleCommand(command, request)
         screenshots.clearPrefetch()
-        arm()
-        lastActionGlobal = command == "global"
+        if (request.optBoolean("arm", true)) {
+            arm()
+        }
+        lastActionGlobal = command == "global" ||
+            (command == "key" && request.optInt("code") == KeyEvent.KEYCODE_BACK)
         try {
             return handleCommand(command, request)
         } finally {

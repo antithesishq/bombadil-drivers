@@ -228,4 +228,43 @@ class DriverTest {
         assertTrue(timestamp >= before)
         assertTrue(timestamp < screenshotTimestamp)
     }
+
+    @Test
+    fun emitsCoverageOnStateMessageAndOmitsWhenEmptyOrNull() {
+        var step = 0
+        val driver = object : BombadilDriver by FakeDriver() {
+            override fun start() = StateResult(
+                JsonPrimitive(0),
+                timestampUs = 100,
+                coverage = CoverageDelta(edges = listOf(123L, 456L), blocks = listOf(789L)),
+            )
+
+            override fun apply(action: JsonElement): StateResult {
+                step++
+                return when (step) {
+                    1 -> StateResult(JsonPrimitive(1), timestampUs = 101, coverage = CoverageDelta())
+                    else -> StateResult(JsonPrimitive(2), timestampUs = 102, coverage = null)
+                }
+            }
+        }
+        val output = mutableListOf<String>()
+        session(
+            driver,
+            listOf(
+                """{"type":"apply_action","action":"A"}""",
+                """{"type":"apply_action","action":"B"}""",
+            ),
+            output,
+        )
+        val states = output.drop(1).map { Json.parseToJsonElement(it).jsonObject }
+        assertEquals(
+            Json.parseToJsonElement("""{"edges":[123,456],"blocks":[789]}"""),
+            states[0]["coverage"],
+        )
+        assertTrue("coverage" !in states[1], "empty CoverageDelta should be omitted")
+        assertTrue("coverage" !in states[2], "null coverage should be omitted")
+
+        assertFailsWith<IllegalArgumentException> { CoverageDelta(edges = listOf(-1L)) }
+        assertFailsWith<IllegalArgumentException> { CoverageDelta(blocks = listOf(CoverageDelta.MAX_U32 + 1L)) }
+    }
 }

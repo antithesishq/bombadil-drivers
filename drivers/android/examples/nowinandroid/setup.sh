@@ -70,10 +70,16 @@ emu=$(dirname "$(readlink -f "$(command -v emulator)")")
 
 # boot <port> <gpu>: starts an emulator in the background, in its own
 # session so that it outlives whatever ran setup.sh (a signal to that
-# process group would take it down too). Every instance is read-only, so
-# several can share the AVD.
+# process group would take it down too). By default every instance is
+# read-only (-read-only -no-snapshot), so several can share the AVD.
+# Set NIA_SNAPSHOTS=1 to enable writable VM snapshots (`adb emu avd snapshot
+# save/load`) while still booting cold (-no-snapshot-load -no-snapshot-save).
 boot() {
-  local args=(-avd "$AVD_NAME" -port "$1" -read-only -no-snapshot -no-window -no-audio -no-boot-anim -memory 4096 -cores 4)
+  local snap_args=(-read-only -no-snapshot)
+  if [[ ${NIA_SNAPSHOTS:-0} == 1 ]]; then
+    snap_args=(-no-snapshot-load -no-snapshot-save)
+  fi
+  local args=(-avd "$AVD_NAME" -port "$1" "${snap_args[@]}" -no-window -no-audio -no-boot-anim -memory 4096 -cores 4)
   local log=$ANDROID_AVD_HOME/emulator-$1.log
   if [[ $2 == host ]]; then
     ANDROID_EMULATOR_LAUNCHER_DIR=$emu ANDROID_EGL_ON_EGL=1 \

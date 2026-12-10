@@ -12,46 +12,38 @@ import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
-import kotlinx.serialization.json.long
 import me.uzaaft.bombadil.BombadilDriver
+import me.uzaaft.bombadil.CoverageDelta
 import me.uzaaft.bombadil.ScreenshotBlob
 import me.uzaaft.bombadil.StateResult
-import me.uzaaft.bombadil.runDriver
 import java.io.File
 
 /**
  * Drives an installed Android app over adb, through the on-device helper
- * ([AndroidHelper]): the state is the focused window and the
- * accessibility tree of every interactive window, and actions are
- * accessibility actions on nodes (falling back to injected touches), text
- * input, swipes and global actions.
+ * ([AndroidHelper]): the state is the focused window and the accessibility
+ * tree of every interactive window, and actions are accessibility actions on
+ * nodes (falling back to injected touches), text input, swipes and global
+ * actions.
  *
- * Each session clears the app's data and launches it fresh. The first state
- * is reported once two trees in a row agree; after each action, the state
- * is reported best effort, once the app has responded (see the helper's
- * `next`), even if it is still animating.
+ * Each session clears the app's data and launches it fresh (or restores a
+ * warm emulator VM snapshot). The first state is reported once two trees in a
+ * row agree; after each action, the state is reported best effort once the app
+ * has responded, even if it is still animating.
  *
- * With an agent ([AppAgent]), the agent reads and drives the app from
- * inside its process while the app's windows are in front, and reports
- * each state once the app's main thread and background workers are idle;
- * the helper takes over when the app starts or finishes an activity, or
- * something else is in front.
+ * With an agent ([AppAgent]), the agent reads and drives the app from inside
+ * its process while the app's windows are in front; the helper takes over when
+ * the app starts or finishes an activity, or something else is in front.
  *
  * Actions, externally tagged:
- * - `{"Tap": selector}` clicks the node [selector] picks; see [select].
- * - `{"Tap": {"x": x, "y": y}}` taps a point.
- * - `{"LongPress": selector}` long-clicks a node.
- * - `{"TypeText": {"text": "...", "into": selector}}` appends to the
- *   focused text field, or the `into` node if given.
- * - `{"Scroll": {"direction": "up"|"down"|"left"|"right", ...selector}}`
- *   scrolls the node one step (the largest scrollable node of the app's
- *   windows if there's no selector); with `"percent": 1..100` it drags
- *   that share of the node instead.
- * - `{"Swipe": {"from": [x, y], "to": [x, y]}}`.
- * - `"Back"`, `"Home"`, `"Enter"`.
+ * - `{"Tap": selector}` / `{"Tap": {"x": x, "y": y}}`
+ * - `{"LongPress": selector}`
+ * - `{"TypeText": {"text": "...", "into": selector}}`
+ * - `{"Scroll": {"direction": "up"|"down"|"left"|"right", ...selector, "percent": 1..100}}`
+ * - `{"Swipe": {"from": [x, y], "to": [x, y]}}`
+ * - `"Back"`, `"Home"`, `"Enter"`
  *
- * An action on a node that isn't there leaves the app alone, since
- * replayed or shrunk traces may refer to nodes that are gone.
+ * An action on a node that isn't there leaves the app alone, since replayed or
+ * shrunk traces may refer to nodes that are gone.
  */
 class AdbAppDriver(
     private val adb: Adb,
@@ -60,85 +52,69 @@ class AdbAppDriver(
     private val apk: String? = null,
     /** Permissions granted before launching, so their prompts don't block the app. */
     private val permissions: List<String> = emptyList(),
-    /**
-     * For the first state of a session: how long the app must go without an
-     * accessibility event before the driver fetches the tree, which it does
-     * until two trees in a row agree, and for how long at most.
-     */
+    /** Initial session settle quiet window and timeout (ms). */
     private val quietMs: Long = 200,
     private val settleTimeoutMs: Long = 10_000,
-    /**
-     * After an action: the app has finished responding once its windows
-     * have presented no frame for this long (two refresh periods at 60Hz),
-     * or, after an activity or window change, sent no accessibility event
-     * for this long. One refresh period left 16% of states mid-transition,
-     * against 10% with two or three.
-     */
+    /** Post-action quiet gap (ms; two refresh periods at 60Hz) for frames/events. */
     private val gapMs: Long = 33,
-    /**
-     * Fallback: after Back or Home in another app (say, the browser the app
-     * opened), which gives no signal that it has finished handling them,
-     * the gap is this long instead.
-     */
+    /** Post-action quiet gap (ms) after Back/Home in a foreign app. */
     private val foreignGapMs: Long = 250,
-    /**
-     * Fallback: no frame or window change within this long means the action
-     * changed nothing visible. An accessibility click that starts another
-     * app's activity draws nothing in the app, and the new window can take
-     * a few hundred milliseconds to appear.
-     */
+    /** Fallback timeout (ms) when no frame or window change follows an action. */
     private val frameTimeoutMs: Long = 500,
-    /** Fallback: a window change that never goes quiet is reported after this long. */
+    /** Fallback cap (ms) for a window change that never goes quiet. */
     private val windowTimeoutMs: Long = 1_000,
-    /**
-     * Fallback: after the app starts or finishes an activity, the new top
-     * activity's window is awaited this long. Another app's cold start (the
-     * browser, for a link) took over a second on a busy emulator.
-     */
+    /** Fallback timeout (ms) awaiting a new top activity's window. */
     private val activityTimeoutMs: Long = 3_000,
-    /** Fallback: an app that never stops presenting frames is reported mid-animation after this long. */
+    /** Fallback cap (ms) for continuous animations that never stop presenting frames. */
     private val drainMaxMs: Long = 2_000,
-    /**
-     * The in-process agent's APK for this app (see `android-agent/package.sh`).
-     * Without it, the helper reads and drives the app from outside.
-     */
+    /** Optional in-process agent APK (`android-agent/package.sh`). */
     agentApk: File? = null,
-    /**
-     * Fallback: how long the agent waits for an app that never goes idle
-     * (an endless animation) before reporting it as it is.
-     */
+    /** Cap (ms) the in-process agent waits before reporting an endlessly animating app. */
     private val agentCapMs: Long = 2_000,
-    /**
-     * Let the app start other apps' activities (the browser for a link).
-     * By default the agent blocks them, so that tests stay in the app, and
-     * each state lists the blocked ones in `blockedIntents`.
-     */
+    /** Allow launching other apps' activities instead of blocking and recording them in `blockedIntents`. */
     allowExternalActivities: Boolean = false,
-    /**
-     * Run Compose frames on the agent's virtual clock while it settles,
-     * instead of at vsync (see the agent's VirtualFrameClock): faster, but
-     * the app animates in virtual time. Needs [agentApk].
-     */
+    /** Run Compose frames on the agent's virtual clock while settling (requires [agentApk]). */
     virtualFrameClock: Boolean = false,
     /** Capture and send a screenshot with every state. */
     private val screenshots: Boolean = true,
-    /** Screenshot encoding format: [ScreenshotFormat.JPEG] (on-device q50, default) or [ScreenshotFormat.PNG]. */
+    /** Screenshot encoding format: [ScreenshotFormat.JPEG] (default) or [ScreenshotFormat.PNG]. */
     private val screenshotFormat: ScreenshotFormat = ScreenshotFormat.JPEG,
-    /** A file to append each step's timings to, as JSON lines. */
+    /** Optional file to append per-step timings to, as JSON lines. */
     private val timingLog: File? = null,
     override val stallTimeoutMs: Long? = 120_000,
-    /**
-     * Run the Tier 0 UID 2000 `IActivityController` daemon for framework-independent
-     * intent containment and synchronous crash/ANR reporting. Enabled by default unless
-     * [allowExternalActivities] is true or `BOMBADIL_ANDROID_NO_CONTROLLER=1` is set.
-     */
+    /** Run the UID 2000 `IActivityController` daemon for intent containment and synchronous crash/ANR reporting. */
     useActivityController: Boolean = !allowExternalActivities && !ActivityController.isDisabledByEnv(),
     /** Packages allowed to start activities when [useActivityController] is enabled. */
     private val activityControllerAllowlist: List<String> = ActivityController.DEFAULT_ALLOWLIST,
-    /** Collect Tier 0 OS oracles (`logcat` stream + on-demand `exit-info` / `dropbox`). */
+    /** Collect OS oracles (`logcat` stream + on-demand `exit-info` / `dropbox`). */
     useOsOracle: Boolean = true,
     /** Provider for `bombadil-controller.dex` bytes (overridable in tests). */
     controllerDexProvider: () -> ByteArray? = ActivityController::loadBundledDex,
+    /** Enable Dual GPU Debug Layers (`libGLES_bombadil.so` + `libVkLayer_bombadil.so`) for debuggable APKs. */
+    useGpuLayer: Boolean = !GpuFrameMonitor.isDisabledByEnv(),
+    /** Maximum consecutive frames before capping settling (`SETTLE_FRAMES_MAX`, default 3). */
+    private val gpuMaxFrames: Int = GpuFrameMonitor.maxFramesFromEnv(),
+    /** Enable minimal framework-independent JVMTI agent for debuggable APKs in black-box mode. */
+    useJvmti: Boolean = !JvmtiMonitor.isDisabledByEnv(),
+    /** Providers for bundled JVMTI `.so` and `.dex` bytes (overridable in tests). */
+    jvmtiSoProvider: (abi: String) -> ByteArray? = JvmtiMonitor::loadBundledSo,
+    jvmtiDexProvider: () -> ByteArray? = JvmtiMonitor::loadBundledDex,
+    /** Optional Android Emulator VM snapshot name (`--snapshot` / `BOMBADIL_ANDROID_SNAPSHOT`). */
+    private val snapshotName: String? = EmulatorSnapshots.snapshotFromEnv(),
+    /** Force saving (overwriting) [snapshotName] after a clean cold launch (`--save-snapshot`). */
+    private val saveSnapshot: Boolean = EmulatorSnapshots.isSaveSnapshotEnv(),
+    /** Enable opt-in HTTP/HTTPS proxy oracle (`--http-proxy` / `BOMBADIL_ANDROID_HTTP_PROXY=1`). */
+    useHttpProxy: Boolean = AndroidDriverConfig.isTruthyEnv(System.getenv(AndroidDriverConfig.HTTP_PROXY_ENV)),
+    /** Enable opt-in root transparent HTTPS MITM via Conscrypt APEX CA + `iptables` (`--mitm-root`). */
+    mitmRoot: Boolean = AndroidDriverConfig.isTruthyEnv(System.getenv(AndroidDriverConfig.MITM_ROOT_ENV)),
+    /** Hostnames allowed through the HTTP proxy (`--allowed-hosts`). */
+    allowedHosts: Set<String> = HttpProxyOracle.parseHosts(System.getenv(AndroidDriverConfig.ALLOWED_HOSTS_ENV)),
+    /** Hostnames blocked by the HTTP proxy (`--blocked-hosts`). */
+    blockedHosts: Set<String> = HttpProxyOracle.parseHosts(System.getenv(AndroidDriverConfig.BLOCKED_HOSTS_ENV)),
+    /** Upstream HTTP/HTTPS timeout in milliseconds for the proxy oracle (default 30s). */
+    httpUpstreamTimeoutMs: Long = HttpProxyOracle.parseUpstreamTimeoutMs(System.getenv(HttpProxyOracle.UPSTREAM_TIMEOUT_ENV)),
+    /** Opt-in JVMTI one-shot method-entry breakpoint coverage (`--jvmti-coverage`, default `false`). */
+    private val jvmtiCoverage: Boolean = JvmtiMonitor.isCoverageEnabledByEnv(),
 ) : BombadilDriver {
     override val name = "android-adb ($packageName on ${adb.serial})"
 
@@ -150,12 +126,48 @@ class AdbAppDriver(
     @Volatile private var awaitingHelperNext = false
     private var agentDisconnectedThisStep = false
 
+    private val snapshots = EmulatorSnapshots(adb, log = ::log)
+
+    private val httpProxy = if (useHttpProxy || mitmRoot || allowedHosts.isNotEmpty() || blockedHosts.isNotEmpty()) {
+        HttpProxyOracle(
+            adb = adb,
+            packageName = packageName,
+            enabled = true,
+            mitmRoot = mitmRoot,
+            allowedHosts = allowedHosts,
+            blockedHosts = blockedHosts,
+            upstreamTimeoutMs = httpUpstreamTimeoutMs,
+            log = ::log,
+        )
+    } else {
+        null
+    }
+
+    private val jvmtiMonitor = if (useJvmti && agentApk == null) {
+        JvmtiMonitor(
+            adb = adb,
+            packageName = packageName,
+            coverageEnabled = jvmtiCoverage,
+            soProvider = jvmtiSoProvider,
+            dexProvider = jvmtiDexProvider,
+        )
+    } else {
+        null
+    }
+
+    private val gpuMonitor = if (useGpuLayer && agentApk == null) {
+        GpuFrameMonitor(adb, packageName)
+    } else {
+        null
+    }
+
     private val controller = if (useActivityController) {
         ActivityController(
             adb = adb,
             packageName = packageName,
             allowlist = activityControllerAllowlist,
             onBlockedIntent = {
+                gpuMonitor?.interrupt()
                 if (awaitingHelperNext) helper.wake()
             },
             dexProvider = controllerDexProvider,
@@ -166,27 +178,37 @@ class AdbAppDriver(
 
     private val oracle = if (useOsOracle) OsOracle(adb, packageName) else null
 
-    /** Whether the last state came from the agent, so that its node ids are the agent's. */
+    /** Whether the last state came from the agent, so its node ids belong to the agent. */
     private var inAgent = false
-
-    /** The app's resumed activity in the last state from the agent. */
     private var lastTop: String? = null
-
-    /** The current step's timings. */
     private val step = LinkedHashMap<String, JsonElement>()
-
-    /** Hand-offs the agent blocked during the current step. */
     private val blockedIntents = ArrayList<JsonElement>()
+    private val pendingExceptions = ArrayList<JsonElement>()
+    private var pendingJvmtiCoverage: CoverageDelta? = null
     private var state: JsonObject? = null
     private var lastSettled = true
     private var lastScreenshot: ScreenshotBlob? = null
     private var reuseLastScreenshot = false
+    private var lastHasExternalSurface = false
+    private var lastStepUsedHelperPrefetch = false
+    private var lastTreeWasInProcess = false
     private var lastTimestampUs = Long.MIN_VALUE
 
     override fun start(): StateResult {
         lastTimestampUs = Long.MIN_VALUE
         lastScreenshot = null
         reuseLastScreenshot = false
+        lastHasExternalSurface = false
+        lastStepUsedHelperPrefetch = false
+        lastTreeWasInProcess = false
+        step.clear()
+        pendingJvmtiCoverage = null
+
+        val snap = snapshotName?.takeIf { it.isNotBlank() }
+        if (snap != null && !saveSnapshot && snapshots.supported && snapshots.hasSnapshot(snap)) {
+            restoreFromSnapshot(snap)?.let { return it }
+        }
+
         adb.run("wait-for-device", timeoutSeconds = 60)
         waitUntil(60_000, "boot") { adb.shell("getprop sys.boot_completed").trim() == "1" }
         val sdk = adb.shell("getprop ro.build.version.sdk").trim().toInt()
@@ -198,23 +220,123 @@ class AdbAppDriver(
         adb.shell("am force-stop $packageName")
         adb.shell("pm clear $packageName").let { check("Success" in it) { "pm clear failed: $it" } }
         for (permission in permissions) adb.shell("pm grant $packageName $permission")
+        // Best-effort OS background-throttling disable.
+        runCatching {
+            adb.shell(
+                "dumpsys deviceidle whitelist +$packageName >/dev/null 2>&1 || true; " +
+                    "am set-standby-bucket $packageName active >/dev/null 2>&1 || true; " +
+                    "cmd power set-fixed-performance-mode-enabled true >/dev/null 2>&1 || true",
+                timeoutSeconds = 5,
+            )
+        }
         val activity = adb.shell("cmd package resolve-activity --brief -c android.intent.category.LAUNCHER $packageName")
             .lines().map { it.trim() }.lastOrNull { it.startsWith("$packageName/") }
             ?: error("$packageName has no launcher activity; is it installed?")
+        // Start HTTP/HTTPS proxy before helper.connect() so any `adb root` restart of
+        // `adbd` (for --mitm-root) happens before helper's `adb forward` socket opens.
+        httpProxy?.start()
         helper.connect()
-        // Start Tier 0 OS oracle and IActivityController after force-stop/pm-clear
-        // and before launching the app, so pre-session exits are excluded and
-        // launch-time crashes or foreign intents are captured immediately.
+        // Stage JVMTI (debuggable APKs only) after helper installation and before app launch;
+        // only prepare GPU debug layers when JVMTI is disabled/unavailable to avoid dual native hooks.
+        val attachAgentArg = jvmtiMonitor?.prepare()
+        if (attachAgentArg == null) {
+            gpuMonitor?.prepare()
+        }
+        // Start OS oracle and IActivityController after force-stop/pm-clear and before launch.
         oracle?.start()
         controller?.start()
         agent?.let {
             it.install()
-            // Starts the app's process, with the agent in it.
             it.start()
         }
         val started = System.nanoTime()
-        adb.shell("am start -W -n $activity")
-        return settle(JsonNull, started, initial = true)
+        val launchCmd = if (attachAgentArg != null) "am start -W $attachAgentArg -n $activity" else "am start -W -n $activity"
+        adb.shell(launchCmd)
+        val initial = settle(JsonNull, started, initial = true)
+        val jvmtiConnected = jvmtiMonitor?.connect() == true
+        if (attachAgentArg == null) {
+            gpuMonitor?.connect()
+        }
+        var initialResult = initial
+        if (jvmtiConnected) {
+            // Prime JvmtiHelper's in-process nodeCache so the first action can execute via single-RTT `act`.
+            val primed = jvmtiMonitor?.tree()
+            if (primed != null) {
+                lastHasExternalSurface = primed.hasExternalSurface
+                if (primed.inProcess && primed.state != null) {
+                    state = primed.state
+                    lastTreeWasInProcess = true
+                    initialResult = initialResult.copy(
+                        state = StateAugmenter.preserveOracleFields(primed.state, initialResult.state.jsonObject),
+                    )
+                }
+            }
+        }
+        if (jvmtiCoverage && jvmtiConnected) {
+            val initCov = jvmtiMonitor?.drainCoverage()
+            if (initCov != null && !initCov.isEmpty) {
+                initialResult = initialResult.copy(coverage = initCov)
+            }
+        }
+        if (snap != null && snapshots.supported) {
+            snapshots.save(snap)?.let { saveMs -> log("saved emulator snapshot '$snap' in ${saveMs}ms") }
+        }
+        return initialResult
+    }
+
+    private fun restoreFromSnapshot(snap: String): StateResult? {
+        controller?.close()
+        oracle?.close()
+        helper.close()
+        agent?.close()
+        jvmtiMonitor?.close()
+        gpuMonitor?.close()
+        httpProxy?.close()
+
+        val loadMs = snapshots.load(snap) ?: return null
+        log("restored emulator snapshot '$snap' in ${loadMs}ms")
+        if (timingLog != null) {
+            step["snapshot.loadMs"] = JsonPrimitive(loadMs)
+            step["snapshot.restored"] = JsonPrimitive(true)
+        }
+        val started = System.nanoTime()
+        // Start proxy before helper.connect() so `adb root` cannot sever helper's socket.
+        httpProxy?.start()
+        helper.connect()
+        oracle?.start()
+        controller?.start()
+        // Reconnect directly to already-listening sockets inside the restored process without
+        // running prepare() (which would rewrite mapped code_cache/ files on disk).
+        val jvmtiConnected = jvmtiMonitor?.connect(timeoutMs = 300, requirePrepared = false) == true
+        if (!jvmtiConnected) {
+            gpuMonitor?.connect(timeoutMs = 300, requirePrepared = false)
+        }
+        if (jvmtiCoverage && jvmtiConnected) {
+            pendingJvmtiCoverage = jvmtiMonitor?.drainCoverage()
+        }
+        val acted = System.nanoTime()
+        val primed = if (jvmtiConnected) jvmtiMonitor?.tree() else null
+        val captured = if (primed != null && primed.inProcess && primed.state != null) {
+            lastHasExternalSurface = primed.hasExternalSurface
+            lastTreeWasInProcess = true
+            recordJvmtiTimings(via = "tree", inProcess = true, buildMs = primed.buildMs, appendJvmtiPath = true)
+            inAgent = false
+            StateResult(
+                state = primed.state,
+                settled = true,
+                timestampUs = jvmtiMonitor!!.lastResponseTimestampUs,
+            )
+        } else {
+            val response = helper.request("tree")
+            record("tree", response, helper, acted)
+            inAgent = false
+            StateResult(
+                state = response.getValue("state"),
+                settled = true,
+                timestampUs = helper.lastResponseTimestampUs,
+            )
+        }
+        return finish(JsonNull, started, initial = true, captured = captured, usePrefetchJpeg = false)
     }
 
     override fun apply(action: JsonElement): StateResult {
@@ -223,37 +345,60 @@ class AdbAppDriver(
         reuseLastScreenshot = false
         agentDisconnectedThisStep = false
         controller?.ensureAlive()
+        jvmtiMonitor?.ensureConnected()
+        gpuMonitor?.ensureConnected()
         val (tag, args) = when (action) {
             is JsonPrimitive -> action.content to JsonObject(emptyMap())
             is JsonObject -> action.entries.single().let { it.key to it.value.jsonObject }
             else -> error("not an action: $action")
         }
-        // The app's own windows are in front and the state came from the
-        // agent: act through it, inside the app. Otherwise through the helper.
+        // Act through the in-process agent when the app's own windows are in front; otherwise through the helper.
         val agent = agent?.takeIf { inAgent && it.connected }
         val target: DeviceSocket = agent ?: helper
         val via = if (agent != null) "agent" else "helper"
+        val inAppBefore = state?.get("package")?.jsonPrimitive?.contentOrNull == packageName
+        var useJvmtiSettle = agent == null && tag != "Home" && inAppBefore && jvmtiMonitor?.isConnected == true
+        val gpuSeqBefore = if (agent == null && tag != "Home" && inAppBefore && gpuMonitor?.isConnected == true) {
+            gpuMonitor.currentSeq()
+        } else {
+            null
+        }
+
+        // Single-RTT in-process `act + settle + tree` via JVMTI when the last state came from InProcessTree.
+        var fallbackTapPoint: Pair<Int, Int>? = null
+        var fallbackScrollSwipe = false
+        if (useJvmtiSettle && lastTreeWasInProcess) {
+            when (val outcome = trySingleRttJvmtiAct(action, tag, args, started)) {
+                is SingleRttOutcome.Handled -> return outcome.result
+                is SingleRttOutcome.Fallback -> {
+                    fallbackTapPoint = outcome.tapPoint
+                    fallbackScrollSwipe = outcome.scrollSwipe
+                    useJvmtiSettle = outcome.useJvmtiSettle
+                }
+            }
+        }
+
+        val armArg = "arm" to if (useJvmtiSettle) false else null
         val capMs = "capMs" to agentCapMs
         val result: JsonObject? = attempt(via) {
             when (tag) {
-                "Tap" -> point(args)?.let { (x, y) -> target.request("tap", "x" to x, "y" to y, capMs) }
-                    ?: target(args)?.let { target.request("click", "node" to it, capMs) }
-                "LongPress" -> target(args)?.let { target.request("longClick", "node" to it, capMs) }
+                "Tap" -> (fallbackTapPoint ?: point(args))?.let { (x, y) -> target.request("tap", "x" to x, "y" to y, capMs, armArg) }
+                    ?: target(args)?.let { target.request("click", "node" to it, capMs, armArg) }
+                "LongPress" -> target(args)?.let { target.request("longClick", "node" to it, capMs, armArg) }
                 "TypeText" -> {
                     val into = args["into"]?.jsonObject?.let { target(it) ?: return@attempt null }
-                    target.request("setText", "node" to into, "text" to args.string("text"), capMs)
+                    target.request("setText", "node" to into, "text" to args.string("text"), capMs, armArg)
                 }
-                "Scroll" -> scroll(args, target)
+                "Scroll" -> scroll(args, target, armArg, forceSwipe = fallbackScrollSwipe)
                 "Swipe" -> {
                     val (x1, y1) = args.getValue("from").jsonArray.map { it.jsonPrimitive.int }
                     val (x2, y2) = args.getValue("to").jsonArray.map { it.jsonPrimitive.int }
-                    target.request("swipe", "x1" to x1, "y1" to y1, "x2" to x2, "y2" to y2, "durationMs" to 300, capMs)
+                    target.request("swipe", "x1" to x1, "y1" to y1, "x2" to x2, "y2" to y2, "durationMs" to 300, capMs, armArg)
                 }
-                // Inside the app, Back is a key event the app handles before
-                // the agent replies; Home always leaves it, so the helper does it.
-                "Back" -> if (agent != null) agent.request("key", "code" to 4, capMs) else helper.request("global", "action" to "back")
+                // Synchronous KEYCODE_BACK via InputDispatcher avoids the ~50ms async GLOBAL_ACTION_BACK delay.
+                "Back" -> target.request("key", "code" to 4, capMs, armArg)
                 "Home" -> helper.request("global", "action" to "home")
-                "Enter" -> target.request("key", "code" to 66, capMs)
+                "Enter" -> target.request("key", "code" to 66, capMs, armArg)
                 else -> error("unknown action `$tag`")
             }
         }
@@ -277,29 +422,152 @@ class AdbAppDriver(
                 )
             }
             if (agent == null) {
-                val acted = System.nanoTime()
-                val response = helper.request("tree")
-                record("tree", response, helper, acted)
-                inAgent = false
-                return finish(
-                    action,
-                    started,
-                    initial = false,
-                    captured = StateResult(
-                        response.getValue("state"),
-                        settled = lastSettled,
-                        notApplied = notApplied,
-                        timestampUs = helper.lastResponseTimestampUs,
-                    ),
-                )
+                return finishNotAppliedTree(action, started, notApplied, usePrefetchJpeg = true)
             }
         }
-        val fresh = if (agent == null || tag == "Home") {
-            settle(action, started, fromTop = if (agent != null) lastTop else null)
-        } else {
-            settleAfterAgent(action, started, result)
+        val fresh = when {
+            agent == null && useJvmtiSettle -> settleWithJvmti(action, started, gpuSeqBefore)
+            agent == null && gpuSeqBefore != null -> settleWithGpu(action, started, gpuSeqBefore)
+            agent == null || tag == "Home" -> settle(action, started, fromTop = if (agent != null) lastTop else null)
+            else -> settleAfterAgent(action, started, result)
         }
         return fresh.copy(notApplied = notApplied)
+    }
+
+    private sealed interface SingleRttOutcome {
+        data class Handled(val result: StateResult) : SingleRttOutcome
+        data class Fallback(
+            val tapPoint: Pair<Int, Int>?,
+            val scrollSwipe: Boolean,
+            val useJvmtiSettle: Boolean,
+        ) : SingleRttOutcome
+    }
+
+    private fun trySingleRttJvmtiAct(
+        action: JsonElement,
+        tag: String,
+        args: JsonObject,
+        started: Long,
+    ): SingleRttOutcome {
+        val actSpec = resolveJvmtiActSpec(tag, args)
+            ?: return SingleRttOutcome.Fallback(null, false, useJvmtiSettle = true)
+        var earlyTriggered = false
+        val actResult = jvmtiMonitor!!.act(
+            action = actSpec.action,
+            node = actSpec.node,
+            text = actSpec.text,
+            direction = actSpec.direction,
+            timeoutMs = frameTimeoutMs,
+            renderFence = screenshots,
+            maxFrames = gpuMaxFrames,
+            onRendered = { frames ->
+                if (frames > 0 && screenshots && screenshotFormat == ScreenshotFormat.JPEG) {
+                    earlyTriggered = true
+                    helper.beginScreenshotJpeg(usePrefetch = false)
+                }
+            },
+        )
+        return when {
+            actResult == null -> {
+                agentDisconnectedThisStep = true
+                SingleRttOutcome.Fallback(
+                    tapPoint = if (lastTreeWasInProcess && actSpec.action == "click") nodeCenter(actSpec.node) else null,
+                    scrollSwipe = lastTreeWasInProcess && actSpec.action == "scroll",
+                    useJvmtiSettle = false,
+                )
+            }
+            actResult.fallback || actResult.fallbackTap -> SingleRttOutcome.Fallback(
+                tapPoint = if ((actResult.fallbackTap || lastTreeWasInProcess) && actSpec.action == "click") {
+                    nodeCenter(actSpec.node)
+                } else {
+                    null
+                },
+                scrollSwipe = lastTreeWasInProcess && actSpec.action == "scroll",
+                useJvmtiSettle = jvmtiMonitor.isConnected,
+            )
+            !actResult.done -> {
+                val notApplied = actResult.reason ?: "action refused"
+                recordJvmtiTimings(via = "act", inProcess = actResult.inProcess, buildMs = actResult.buildMs, earlyTriggered = earlyTriggered)
+                val currentState = state
+                val result = if (lastSettled && notApplied == "at the end" && currentState != null) {
+                    reuseLastScreenshot = !earlyTriggered && lastScreenshot != null
+                    finish(
+                        action,
+                        started,
+                        initial = false,
+                        captured = StateResult(currentState, settled = true, notApplied = notApplied),
+                        usePrefetchJpeg = false,
+                    )
+                } else {
+                    finishNotAppliedTree(action, started, notApplied, usePrefetchJpeg = false)
+                }
+                SingleRttOutcome.Handled(result)
+            }
+            else -> {
+                pendingExceptions.addAll(actResult.exceptions)
+                pendingJvmtiCoverage = actResult.coverage
+                lastHasExternalSurface = actResult.hasExternalSurface
+                val hadBlocked = controller?.hasPendingBlockedIntents() == true
+                val settled = if (hadBlocked) true else actResult.settled
+                val canReuseScreenshot = StateAugmenter.isJvmtiScreenshotReusable(
+                    earlyTriggered = earlyTriggered,
+                    hasLastScreenshot = lastScreenshot != null,
+                    frames = actResult.frames,
+                    signal = actResult.signal,
+                    hadBlockedIntent = hadBlocked,
+                    resumed = actResult.resumed,
+                    hasExternalSurface = actResult.hasExternalSurface,
+                )
+                recordJvmtiTimings(
+                    via = if (actResult.inProcess && actResult.state != null) "act" else "helper",
+                    inProcess = actResult.inProcess,
+                    buildMs = actResult.buildMs,
+                    signal = if (hadBlocked) "blocked_intent" else actResult.signal,
+                    waitMs = actResult.waitMs,
+                    frames = actResult.frames,
+                    renderFenceMs = actResult.renderFenceMs,
+                    earlyTriggered = earlyTriggered,
+                    appendJvmtiPath = true,
+                )
+                val result = if (actResult.inProcess && actResult.state != null) {
+                    finishInProcessJvmtiState(
+                        lastAction = action,
+                        started = started,
+                        settled = settled,
+                        fresh = actResult.state,
+                        timestampUs = jvmtiMonitor.lastResponseTimestampUs,
+                        canReuseScreenshot = canReuseScreenshot,
+                    )
+                } else {
+                    captureTreeAndFinish(action, started, settled, canReuseScreenshot = canReuseScreenshot)
+                }
+                SingleRttOutcome.Handled(result)
+            }
+        }
+    }
+
+    private fun finishNotAppliedTree(
+        action: JsonElement,
+        started: Long,
+        notApplied: String,
+        usePrefetchJpeg: Boolean,
+    ): StateResult {
+        val acted = System.nanoTime()
+        val response = helper.request("tree")
+        record("tree", response, helper, acted)
+        inAgent = false
+        return finish(
+            action,
+            started,
+            initial = false,
+            captured = StateResult(
+                response.getValue("state"),
+                settled = lastSettled,
+                notApplied = notApplied,
+                timestampUs = helper.lastResponseTimestampUs,
+            ),
+            usePrefetchJpeg = usePrefetchJpeg,
+        )
     }
 
     override fun screenshot(): ScreenshotBlob? {
@@ -309,7 +577,7 @@ class AdbAppDriver(
             lastScreenshot?.let { return it }
         }
         val blob = if (screenshotFormat == ScreenshotFormat.JPEG) {
-            helper.screenshotJpeg(usePrefetch = !inAgent)?.let { ScreenshotBlob(ScreenshotFormat.JPEG.mediaType, it) }
+            helper.screenshotJpeg(usePrefetch = lastStepUsedHelperPrefetch)?.let { ScreenshotBlob(ScreenshotFormat.JPEG.mediaType, it) }
                 ?: screenshotPng()?.let { ScreenshotBlob(ScreenshotFormat.PNG.mediaType, it) }
         } else {
             screenshotPng()?.let { ScreenshotBlob(ScreenshotFormat.PNG.mediaType, it) }
@@ -330,6 +598,8 @@ class AdbAppDriver(
         agent?.cancel()
         controller?.cancel()
         oracle?.cancel()
+        jvmtiMonitor?.cancel()
+        gpuMonitor?.cancel()
         adb.cancel()
     }
 
@@ -339,10 +609,18 @@ class AdbAppDriver(
         helper.close()
         agent?.close()
         adb.resume()
+        jvmtiMonitor?.close()
+        gpuMonitor?.close()
+        httpProxy?.close()
         runCatching { adb.shell("am force-stop $packageName", timeoutSeconds = 3) }
     }
 
-    private fun scroll(args: JsonObject, target: DeviceSocket): JsonObject? {
+    private fun scroll(
+        args: JsonObject,
+        target: DeviceSocket,
+        armArg: Pair<String, Any?>,
+        forceSwipe: Boolean = false,
+    ): JsonObject? {
         val direction = args.string("direction") ?: "down"
         val id = args["node"]?.jsonPrimitive?.content
         val node = when {
@@ -351,7 +629,9 @@ class AdbAppDriver(
             else -> largestScrollable()
         }
         val percent = args["percent"]?.jsonPrimitive?.intOrNull
-        if (node != null && percent == null) return target.request("scroll", "node" to node.id, "direction" to direction, "capMs" to agentCapMs)
+        if (node != null && percent == null && !forceSwipe) {
+            return target.request("scroll", "node" to node.id, "direction" to direction, "capMs" to agentCapMs, armArg)
+        }
         val area = node?.bounds ?: screenBounds()
         val share = (percent ?: 50).coerceIn(1, 100) / 100.0
         // Keep clear of the area's edges, where system gestures and bars live.
@@ -372,7 +652,7 @@ class AdbAppDriver(
         }
         return target.request(
             "swipe", "x1" to from.first, "y1" to from.second, "x2" to to.first, "y2" to to.second, "durationMs" to 400,
-            "capMs" to agentCapMs,
+            "capMs" to agentCapMs, armArg,
         )
     }
 
@@ -421,8 +701,7 @@ class AdbAppDriver(
     /**
      * The node in the last state whose `resourceId`, `text`, `desc`,
      * `label` and `class` equal those given (all optional), taking the
-     * `index`th match (default 0) in depth-first order. Prefer the `node`
-     * ids that states report: they don't depend on what else is shown.
+     * `index`th match (default 0) in depth-first order.
      */
     fun select(selector: JsonObject): Node? {
         val wanted = selector.filterKeys { it in selectorKeys }.mapValues { it.value.jsonPrimitive.content }
@@ -432,15 +711,205 @@ class AdbAppDriver(
         return node
     }
 
+    private data class JvmtiActSpec(
+        val action: String,
+        val node: String,
+        val text: String? = null,
+        val direction: String? = null,
+    )
+
+    private fun resolveJvmtiActSpec(tag: String, args: JsonObject): JvmtiActSpec? {
+        return when (tag) {
+            "Tap" -> if (point(args) != null) null else target(args)?.let { JvmtiActSpec("click", it) }
+            "LongPress" -> target(args)?.let { JvmtiActSpec("longClick", it) }
+            "TypeText" -> {
+                val intoObj = args["into"] as? JsonObject ?: return null
+                val nodeId = target(intoObj) ?: return null
+                JvmtiActSpec("setText", nodeId, text = args.string("text"))
+            }
+            "Scroll" -> {
+                if (args["percent"]?.jsonPrimitive?.intOrNull != null) return null
+                val direction = args.string("direction") ?: "down"
+                val id = args["node"]?.jsonPrimitive?.content
+                val node = when {
+                    id != null -> nodes().firstOrNull { it.id == id }
+                    args.keys.any { it in selectorKeys } -> select(args)
+                    else -> largestScrollable()
+                } ?: return null
+                JvmtiActSpec("scroll", node.id, direction = direction)
+            }
+            else -> null
+        }
+    }
+
+    private fun nodeCenter(nodeId: String): Pair<Int, Int>? {
+        val node = nodes().firstOrNull { it.id == nodeId } ?: return null
+        val bounds = (node.fields["bounds"] as? JsonArray)?.mapNotNull { it.jsonPrimitive.intOrNull } ?: return null
+        if (bounds.size < 4) return null
+        val (l, t, r, b) = bounds
+        if (r <= l || b <= t) return null
+        return ((l + r) / 2) to ((t + b) / 2)
+    }
+
+    private fun finishInProcessJvmtiState(
+        lastAction: JsonElement,
+        started: Long,
+        settled: Boolean,
+        fresh: JsonObject,
+        timestampUs: Long,
+        canReuseScreenshot: Boolean,
+    ): StateResult {
+        inAgent = false
+        lastTreeWasInProcess = true
+        if (StateAugmenter.canReuseScreenshot(canReuseScreenshot, state, fresh)) {
+            reuseLastScreenshot = true
+        }
+        val captured = StateResult(state = fresh, settled = settled, timestampUs = timestampUs)
+        return finish(lastAction, started, initial = false, captured = captured, usePrefetchJpeg = false)
+    }
+
     /**
-     * Returns the state after an action the helper performed ([initial]:
-     * after launching the app; [fromTop]: after the agent saw the app leave
-     * that activity, or Home), recording how long each part took. The
-     * helper waits for the response from outside the app (see its `next`
-     * and `await`); the first state waits until two trees agree instead,
-     * so that sessions start from the same state. If the app's own windows
-     * are then in front, the agent's view of them replaces the helper's.
+     * Waits for main-thread `Looper` idle + `Choreographer` frame cap + API 34 `RenderFence`
+     * via the JVMTI agent, requesting an in-process tree (`includeTree = true`) and triggering
+     * early JPEG capture on Line 1 `rendered`.
      */
+    private fun settleWithJvmti(lastAction: JsonElement, started: Long, gpuSeqBefore: Long?): StateResult {
+        val monitor = jvmtiMonitor!!
+        val settled: Boolean
+        val canReuseScreenshot: Boolean
+        if (controller?.hasPendingBlockedIntents() == true) {
+            settled = true
+            canReuseScreenshot = lastScreenshot != null && !lastHasExternalSurface
+            recordJvmtiTimings(
+                via = "helper",
+                inProcess = false,
+                buildMs = 0L,
+                signal = "blocked_intent",
+                waitMs = 0.0,
+                frames = 0,
+                renderFenceMs = 0.0,
+                earlyTriggered = false,
+                appendJvmtiPath = true,
+            )
+        } else {
+            var earlyTriggered = false
+            val jvmtiResult = monitor.awaitIdle(
+                timeoutMs = frameTimeoutMs,
+                renderFence = screenshots,
+                maxFrames = gpuMaxFrames,
+                minIdleWaitMs = 0L,
+                includeTree = true,
+                onRendered = { frames ->
+                    if (frames > 0 && screenshots && screenshotFormat == ScreenshotFormat.JPEG) {
+                        earlyTriggered = true
+                        helper.beginScreenshotJpeg(usePrefetch = false)
+                    }
+                },
+            )
+            if (jvmtiResult == null) {
+                agentDisconnectedThisStep = true
+                return if (gpuSeqBefore != null && gpuMonitor?.isConnected == true) {
+                    settleWithGpu(lastAction, started, gpuSeqBefore)
+                } else {
+                    settle(lastAction, started)
+                }
+            }
+            pendingExceptions.addAll(jvmtiResult.exceptions)
+            pendingJvmtiCoverage = jvmtiResult.coverage
+            lastHasExternalSurface = jvmtiResult.hasExternalSurface
+            settled = jvmtiResult.settled
+            canReuseScreenshot = StateAugmenter.isJvmtiScreenshotReusable(
+                earlyTriggered = earlyTriggered,
+                hasLastScreenshot = lastScreenshot != null,
+                frames = jvmtiResult.frames,
+                signal = jvmtiResult.signal,
+                hadBlockedIntent = false,
+                resumed = jvmtiResult.resumed,
+                hasExternalSurface = jvmtiResult.hasExternalSurface,
+            )
+            val useInProcess = jvmtiResult.inProcess && jvmtiResult.state != null
+            recordJvmtiTimings(
+                via = if (useInProcess) "idle+tree" else "helper",
+                inProcess = jvmtiResult.inProcess,
+                buildMs = jvmtiResult.buildMs,
+                signal = jvmtiResult.signal,
+                waitMs = jvmtiResult.waitMs,
+                frames = jvmtiResult.frames,
+                renderFenceMs = jvmtiResult.renderFenceMs,
+                earlyTriggered = earlyTriggered,
+                appendJvmtiPath = true,
+            )
+            if (useInProcess) {
+                return finishInProcessJvmtiState(
+                    lastAction = lastAction,
+                    started = started,
+                    settled = settled,
+                    fresh = jvmtiResult.state!!,
+                    timestampUs = monitor.lastResponseTimestampUs,
+                    canReuseScreenshot = canReuseScreenshot,
+                )
+            }
+        }
+        return captureTreeAndFinish(lastAction, started, settled, canReuseScreenshot)
+    }
+
+    /**
+     * Waits for GPU swap/present quiescence via [GpuFrameMonitor] (with [gpuMaxFrames] cap and
+     * immediate `blocked_intent` interrupt), falling back to [settle] if the GPU socket drops.
+     */
+    private fun settleWithGpu(lastAction: JsonElement, started: Long, seqBefore: Long): StateResult {
+        val monitor = gpuMonitor!!
+        val gpuResult = monitor.awaitQuiescence(
+            afterSeq = seqBefore,
+            firstFrameTimeoutMs = frameTimeoutMs,
+            quietGapMs = gapMs,
+            maxFrames = gpuMaxFrames,
+            isInterrupted = { controller?.hasPendingBlockedIntents() == true },
+        )
+        if (timingLog != null) {
+            step["gpu.renderer"] = JsonPrimitive(gpuResult.renderer)
+            step["gpu.frames"] = JsonPrimitive(gpuResult.frames)
+            step["gpu.waitMs"] = JsonPrimitive(gpuResult.waitMs)
+            step["gpu.signal"] = JsonPrimitive(gpuResult.signal)
+            appendPath("gpu")
+        }
+        if (gpuResult.signal == "disconnected") {
+            return settle(lastAction, started)
+        }
+        return captureTreeAndFinish(lastAction, started, gpuResult.settled)
+    }
+
+    private fun captureTreeAndFinish(
+        lastAction: JsonElement,
+        started: Long,
+        settled: Boolean,
+        canReuseScreenshot: Boolean = false,
+    ): StateResult {
+        if (screenshots && screenshotFormat == ScreenshotFormat.JPEG && !canReuseScreenshot) {
+            helper.beginScreenshotJpeg(usePrefetch = false)
+        }
+        val acted = System.nanoTime()
+        var response = helper.request("tree")
+        var fresh = response.getValue("state").jsonObject
+        if (fresh["package"] == null || fresh["package"] is JsonNull) {
+            val deadline = System.nanoTime() + windowTimeoutMs * 1_000_000
+            while ((fresh["package"] == null || fresh["package"] is JsonNull) && System.nanoTime() < deadline) {
+                Thread.sleep(16)
+                response = helper.request("tree")
+                fresh = response.getValue("state").jsonObject
+            }
+        }
+        record("tree", response, helper, acted)
+        inAgent = false
+        lastTreeWasInProcess = false
+        if (StateAugmenter.canReuseScreenshot(canReuseScreenshot, state, fresh)) {
+            reuseLastScreenshot = true
+        }
+        val captured = StateResult(state = fresh, settled = settled, timestampUs = helper.lastResponseTimestampUs)
+        return finish(lastAction, started, initial = false, captured = captured, usePrefetchJpeg = false)
+    }
+
+    /** Returns the state after an action the helper performed ([initial] launch or [fromTop] activity change). */
     private fun settle(lastAction: JsonElement, started: Long, initial: Boolean = false, fromTop: String? = null): StateResult {
         val acted = System.nanoTime()
         val prefetchJpeg = screenshots && screenshotFormat == ScreenshotFormat.JPEG && agent == null
@@ -454,8 +923,6 @@ class AdbAppDriver(
                 val hadBlocked = controller?.hasPendingBlockedIntents() == true
                 awaitingHelperNext = controller != null && !hadBlocked
                 try {
-                    // Re-check after arming awaitingHelperNext to close the race window
-                    // if a blocked_intent arrived between checking and arming.
                     val blockedNow = hadBlocked || controller?.hasPendingBlockedIntents() == true
                     helper.request(
                         "next", "gapMs" to gapMs, "foreignGapMs" to foreignGapMs, "appPackage" to packageName,
@@ -470,27 +937,20 @@ class AdbAppDriver(
         }
         record(if (initial) "settle" else if (fromTop != null) "await" else "next", response, helper, acted)
         inAgent = false
+        lastTreeWasInProcess = false
         val fresh = response.getValue("state").jsonObject
         val captured = helperResult(response)
         val inApp = fresh["package"]?.jsonPrimitive?.contentOrNull == packageName
         return finish(lastAction, started, initial, (if (inApp) agentState() else null) ?: captured)
     }
 
-    /**
-     * Returns the state after an action the agent performed: its own view
-     * of the app once the app's main thread is idle, or, if the app is
-     * leaving its activity (another one starting, or this one finishing),
-     * the helper's view once the system has switched activities.
-     */
+    /** Returns the state after an action the in-process agent performed. */
     private fun settleAfterAgent(lastAction: JsonElement, started: Long, result: JsonObject?): StateResult {
         if (result != null) record("agent", result, agent!!, started)
-        val leaving = result?.get("leaving")?.jsonPrimitive?.boolean == true
-        if (leaving) return settle(lastAction, started, fromTop = result!!["from"]?.jsonPrimitive?.contentOrNull ?: lastTop)
-        val state = result?.let { agentResult(it) }
-        if (state != null) return finish(lastAction, started, false, state)
-        // The agent is gone (the app crashed), its tree couldn't be read, or
-        // something outside the app is in front: back to the helper, waiting
-        // for quiet as at the start of a session.
+        if (result?.get("leaving")?.jsonPrimitive?.boolean == true) {
+            return settle(lastAction, started, fromTop = result["from"]?.jsonPrimitive?.contentOrNull ?: lastTop)
+        }
+        result?.let(::agentResult)?.let { return finish(lastAction, started, false, it) }
         val acted = System.nanoTime()
         val response = helper.request("settle", "quietMs" to quietMs, "timeoutMs" to settleTimeoutMs)
         record("settle", response, helper, acted)
@@ -500,14 +960,11 @@ class AdbAppDriver(
 
     private fun helperResult(response: JsonObject) = StateResult(
         response.getValue("state"),
-        // Only positive stability/quiet signals establish settling. A cap,
-        // timeout (no observed response), or unknown signal does not.
         settled = response["stable"] == JsonPrimitive(true) ||
             response["signal"]?.jsonPrimitive?.content in setOf("frame", "activity", "window", "blocked_intent"),
         timestampUs = helper.lastResponseTimestampUs,
     )
 
-    /** The agent's state of the app, if it has one: its windows are in front and its main thread answers. */
     private fun agentState(): StateResult? {
         val agent = agent?.takeIf { it.connected } ?: return null
         val acted = System.nanoTime()
@@ -527,7 +984,6 @@ class AdbAppDriver(
         return StateResult(state, settled = response["settled"] == JsonPrimitive(true), timestampUs = agent!!.lastResponseTimestampUs)
     }
 
-    /** Runs a request to the agent, or, if it fails (the app died), forgets the agent for this session. */
     private fun <T> attempt(via: String, block: () -> T): T? {
         if (via != "agent") return block()
         return try {
@@ -541,7 +997,33 @@ class AdbAppDriver(
         }
     }
 
-    /** Adds a response's timings to the step's, as `<what>.<key>`. */
+    private fun appendPath(segment: String) {
+        step["path"] = JsonPrimitive(listOfNotNull(step["path"]?.jsonPrimitive?.content, segment).joinToString("+"))
+    }
+
+    private fun recordJvmtiTimings(
+        via: String,
+        inProcess: Boolean,
+        buildMs: Long,
+        signal: String? = null,
+        waitMs: Double? = null,
+        frames: Int? = null,
+        renderFenceMs: Double? = null,
+        earlyTriggered: Boolean? = null,
+        appendJvmtiPath: Boolean = false,
+    ) {
+        if (timingLog == null) return
+        step["jvmti.via"] = JsonPrimitive(via)
+        step["jvmti.inProcess"] = JsonPrimitive(inProcess)
+        step["jvmti.buildMs"] = JsonPrimitive(buildMs)
+        signal?.let { step["jvmti.signal"] = JsonPrimitive(it) }
+        waitMs?.let { step["jvmti.waitMs"] = JsonPrimitive(it) }
+        frames?.let { step["jvmti.frames"] = JsonPrimitive(it) }
+        renderFenceMs?.let { step["jvmti.renderFenceMs"] = JsonPrimitive(it) }
+        earlyTriggered?.let { step["ss.earlyTrigger"] = JsonPrimitive(it) }
+        if (appendJvmtiPath) appendPath("jvmti")
+    }
+
     private fun record(what: String, response: JsonObject, socket: DeviceSocket, sent: Long) {
         (response["blocked"] as? JsonArray)?.let { blockedIntents.addAll(it) }
         if (timingLog == null) return
@@ -552,95 +1034,72 @@ class AdbAppDriver(
         step["$what.requestMs"] = JsonPrimitive((System.nanoTime() - sent) / 1_000_000.0)
         step["$what.bytes"] = JsonPrimitive(socket.lastResponseBytes)
         step["$what.parseMs"] = JsonPrimitive(socket.lastParseMs)
-        step["path"] = JsonPrimitive(listOfNotNull(step["path"]?.jsonPrimitive?.content, what).joinToString("+"))
+        appendPath(what)
     }
 
-    private fun finish(lastAction: JsonElement, started: Long, initial: Boolean, captured: StateResult): StateResult {
+    private fun finish(
+        lastAction: JsonElement,
+        started: Long,
+        initial: Boolean,
+        captured: StateResult,
+        usePrefetchJpeg: Boolean = !inAgent,
+    ): StateResult {
+        lastStepUsedHelperPrefetch = usePrefetchJpeg
         if (screenshots && screenshotFormat == ScreenshotFormat.JPEG && !reuseLastScreenshot) {
-            helper.beginScreenshotJpeg(usePrefetch = !inAgent)
+            helper.beginScreenshotJpeg(usePrefetch = usePrefetchJpeg)
         }
         val fresh = captured.state.jsonObject
         val previousPackage = state?.get("package")?.jsonPrimitive?.contentOrNull
-        val freshPackage = fresh["package"]?.jsonPrimitive?.contentOrNull
         state = fresh
         lastSettled = captured.settled
 
-        val controllerBlocked = controller?.drainBlockedIntents().orEmpty()
-        val controllerCrashes = controller?.drainCrashes().orEmpty()
-        val controllerAnrs = controller?.drainAnrs().orEmpty()
-        val logcatErrors = oracle?.drainLogcatErrors().orEmpty()
-        val fatalLogcat = oracle?.consumeFatalLogcatSignal() == true
-
-        val unexpectedExit = if (initial) {
-            freshPackage != null && freshPackage != packageName && freshPackage !in activityControllerAllowlist
-        } else {
-            previousPackage == packageName &&
-                freshPackage != packageName &&
-                lastAction != JsonPrimitive("Home") &&
-                freshPackage !in activityControllerAllowlist
-        }
-        val needPostMortem = oracle != null && (
-            controllerCrashes.isNotEmpty() ||
-                controllerAnrs.isNotEmpty() ||
-                fatalLogcat ||
-                agentDisconnectedThisStep ||
-                unexpectedExit
-            )
-        val postMortem = if (needPostMortem) {
-            oracle!!.collectPostMortem(
-                alreadyReportedCrashPids = controller?.reportedCrashPids().orEmpty(),
-                alreadyReportedAnrPids = controller?.reportedAnrPids().orEmpty(),
-            )
-        } else {
-            OsOracle.PostMortem()
-        }
-
-        timingLog?.appendText(
-            JsonObject(
-                step + mapOf(
-                    "initial" to JsonPrimitive(initial),
-                    "inAgent" to JsonPrimitive(inAgent),
-                    "totalMs" to JsonPrimitive((System.nanoTime() - started) / 1_000_000.0),
-                ),
-            ).toString() + "\n",
+        val augmentedState = StateAugmenter.drainAndAugment(
+            fresh = fresh,
+            lastAction = lastAction,
+            initial = initial,
+            previousPackage = previousPackage,
+            packageName = packageName,
+            allowlist = activityControllerAllowlist,
+            agentDisconnectedThisStep = agentDisconnectedThisStep,
+            agentBlockedIntents = blockedIntents,
+            exceptions = pendingExceptions.toList(),
+            controller = controller,
+            oracle = oracle,
+            httpProxy = httpProxy,
         )
-        step.clear()
-
-        val mergedBlocked = ArrayList<JsonElement>(blockedIntents.size + controllerBlocked.size)
-        val seenBlocked = HashSet<JsonElement>()
-        for (item in blockedIntents) {
-            if (seenBlocked.add(item)) mergedBlocked.add(item)
-        }
-        for (event in controllerBlocked) {
-            val json = event.toStateJson()
-            if (seenBlocked.add(json)) mergedBlocked.add(json)
-        }
         blockedIntents.clear()
+        pendingExceptions.clear()
 
-        val crashes = JsonArray(controllerCrashes.map { it.toStateJson() } + postMortem.crashes)
-        val anrs = JsonArray(
-            controllerAnrs.map { event ->
-                when (event) {
-                    is ActivityController.Event.Anr -> event.toStateJson()
-                    is ActivityController.Event.AnrEarly -> event.toStateJson()
-                    is ActivityController.Event.SystemNotResponding -> event.toStateJson()
-                    else -> error("unexpected ANR event: $event")
-                }
-            } + postMortem.anrs,
-        )
-        val logcat = JsonArray(logcatErrors.map(::JsonPrimitive))
+        val coverage: CoverageDelta? = if (jvmtiCoverage && jvmtiMonitor?.isConnected == true) {
+            pendingJvmtiCoverage.also { pendingJvmtiCoverage = null }
+        } else {
+            pendingJvmtiCoverage = null
+            null
+        }
+        if (timingLog != null) {
+            if (coverage != null && !coverage.isEmpty) {
+                step["cov.edges"] = JsonPrimitive(coverage.edges.size)
+                step["cov.blocks"] = JsonPrimitive(coverage.blocks.size)
+                step["cov.source"] = JsonPrimitive("jvmti")
+            }
+            step["ss.reused"] = JsonPrimitive(reuseLastScreenshot)
+            timingLog.appendText(
+                JsonObject(
+                    step + mapOf(
+                        "initial" to JsonPrimitive(initial),
+                        "inAgent" to JsonPrimitive(inAgent),
+                        "totalMs" to JsonPrimitive((System.nanoTime() - started) / 1_000_000.0),
+                    ),
+                ).toString() + "\n",
+            )
+        }
+        step.clear()
 
         lastTimestampUs = maxOf(lastTimestampUs, captured.timestampUs)
         return captured.copy(
-            state = JsonObject(
-                fresh +
-                    ("lastAction" to lastAction) +
-                    ("blockedIntents" to JsonArray(mergedBlocked)) +
-                    ("crashes" to crashes) +
-                    ("anrs" to anrs) +
-                    ("logcatErrors" to logcat),
-            ),
+            state = augmentedState,
             timestampUs = lastTimestampUs,
+            coverage = coverage?.takeIf { !it.isEmpty },
         )
     }
 
@@ -661,61 +1120,5 @@ class AdbAppDriver(
     }
 }
 
-/**
- * Runs an [AdbAppDriver] for one Bombadil session.
- *
- * ```
- * bombadil-android --package <package> [--apk <file>] [--agent <apk>] [--grant <permission>]...
- *                  [--allow-external-activities] [--virtual-frame-clock] [--no-screenshots]
- *                  [--screenshot-format jpeg|png]
- * ```
- *
- * The device is the first serial in `BOMBADIL_ANDROID_SERIALS`
- * (comma-separated) that no other driver on this host is using, so
- * parallel fuzzing workers each get their own emulator; it defaults to
- * `ANDROID_SERIAL`, then `emulator-5554`. `BOMBADIL_ANDROID_TIMINGS`
- * names a file to append each step's timings to.
- */
-fun main(args: Array<String>) {
-    var packageName: String? = null
-    var apk: String? = null
-    var agentApk: File? = null
-    val permissions = mutableListOf<String>()
-    var allowExternal = false
-    var virtualClock = false
-    var screenshots = true
-    var screenshotFormat = ScreenshotFormat.JPEG
-    var noController = ActivityController.isDisabledByEnv()
-    val rest = args.iterator()
-    while (rest.hasNext()) {
-        when (val arg = rest.next()) {
-            "--package" -> packageName = rest.next()
-            "--apk" -> apk = rest.next()
-            "--grant" -> permissions += rest.next()
-            "--agent" -> agentApk = File(rest.next())
-            "--allow-external-activities" -> allowExternal = true
-            "--virtual-frame-clock" -> virtualClock = true
-            "--no-screenshots" -> screenshots = false
-            "--screenshot-format" -> screenshotFormat = ScreenshotFormat.parse(rest.next())
-            "--no-controller" -> noController = true
-            else -> error("unknown argument `$arg`")
-        }
-    }
-    val serials = (System.getenv("BOMBADIL_ANDROID_SERIALS") ?: System.getenv("ANDROID_SERIAL") ?: "emulator-5554")
-        .split(',').map { it.trim() }.filter { it.isNotEmpty() }
-    runDriver(
-        AdbAppDriver(
-            Adb.claim(serials),
-            packageName ?: error("--package is required"),
-            apk,
-            permissions,
-            timingLog = System.getenv("BOMBADIL_ANDROID_TIMINGS")?.let(::File),
-            agentApk = agentApk,
-            allowExternalActivities = allowExternal,
-            virtualFrameClock = virtualClock,
-            screenshots = screenshots,
-            screenshotFormat = screenshotFormat,
-            useActivityController = !allowExternal && !noController,
-        ),
-    )
-}
+/** Entrypoint for `bin/bombadil-android`; delegates to [runAndroidDriverMain]. */
+fun main(args: Array<String>) = runAndroidDriverMain(args)

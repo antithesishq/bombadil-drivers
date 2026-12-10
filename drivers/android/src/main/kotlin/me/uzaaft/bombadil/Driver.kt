@@ -4,7 +4,6 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -20,6 +19,23 @@ import kotlin.concurrent.thread
 /** Version of Bombadil's external driver protocol this library speaks. */
 const val PROTOCOL_VERSION = 0
 
+/** Optional gray-box code coverage delta emitted on a protocol `state` message (`u32` IDs). */
+data class CoverageDelta(
+    val edges: List<Long> = emptyList(),
+    val blocks: List<Long> = emptyList(),
+) {
+    val isEmpty: Boolean get() = edges.isEmpty() && blocks.isEmpty()
+
+    init {
+        require(edges.all { it in 0L..MAX_U32 }) { "coverage edge IDs must be unsigned 32-bit integers" }
+        require(blocks.all { it in 0L..MAX_U32 }) { "coverage block IDs must be unsigned 32-bit integers" }
+    }
+
+    companion object {
+        const val MAX_U32 = 0xFFFF_FFFFL
+    }
+}
+
 /** An app state and the metadata for its top-level protocol message. */
 data class StateResult(
     val state: JsonElement,
@@ -28,6 +44,8 @@ data class StateResult(
     val notApplied: String? = null,
     /** Host epoch microseconds at state capture/receipt, before screenshot encoding. */
     val timestampUs: Long = Instant.now().let { it.epochSecond * 1_000_000 + it.nano / 1_000 },
+    /** Optional gray-box coverage delta (`edges` and `blocks`) for this step. */
+    val coverage: CoverageDelta? = null,
 )
 
 /** Encoded screenshot blob returned by a driver. */
@@ -126,6 +144,19 @@ fun runDriver(
             }
             append(",\"timestamp_us\":")
             append(lastTimestampUs)
+            result.coverage?.takeIf { !it.isEmpty }?.let { cov ->
+                append(",\"coverage\":{\"edges\":[")
+                cov.edges.forEachIndexed { index, edge ->
+                    if (index > 0) append(',')
+                    append(edge)
+                }
+                append("],\"blocks\":[")
+                cov.blocks.forEachIndexed { index, block ->
+                    if (index > 0) append(',')
+                    append(block)
+                }
+                append("]}")
+            }
             screenshot?.let {
                 append(",\"blobs\":[{\"name\":\"screenshot\",\"media_type\":")
                 append(JsonPrimitive(it.mediaType).toString())
