@@ -57,11 +57,14 @@ class FlutterAppDriver implements BombadilDriver, ActionTarget {
   }
 
   @override
-  SemanticsSnapshot refresh() => snapshot = SemanticsSnapshot.capture(
-    _root,
-    screen: screen,
-    devicePixelRatio: _view.devicePixelRatio,
-  );
+  SemanticsSnapshot refresh() {
+    binding.flushSemantics();
+    return snapshot = SemanticsSnapshot.capture(
+      _root,
+      screen: screen,
+      devicePixelRatio: _view.devicePixelRatio,
+    );
+  }
 
   /// Wall time spent waiting this step, by what the app was busy with.
   final _waits = <String, Duration>{};
@@ -126,6 +129,7 @@ class FlutterAppDriver implements BombadilDriver, ActionTarget {
     final elapsed = Stopwatch()..start();
     while (true) {
       final settled = await _settle(startupCap - elapsed.elapsed);
+      binding.flushSemantics();
       if (_root != null) {
         final state = _state(settled, null);
         return State(

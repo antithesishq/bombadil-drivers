@@ -147,6 +147,8 @@ class DriverBinding extends Fake implements BombadilBinding {
   get platformDispatcher => tester.binding.platformDispatcher;
   @override
   Future<void> back() async {}
+  @override
+  void flushSemantics() {}
 }
 
 void main() {

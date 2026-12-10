@@ -234,8 +234,8 @@ class BombadilBinding extends BindingBase
       ..devicePixelRatio = viewPixelRatio
       ..physicalSize = viewSize * viewPixelRatio;
     super.initInstances();
-    // Frames lay out and paint, and the driver flushes semantics itself
-    // ([_drawFrame]), but they never reach the engine, which would
+    // Frames lay out and paint, and the driver flushes semantics on demand
+    // ([flushSemantics]), so frames never reach the engine, which would
     // rasterize every one of them in software on this thread.
     if (!rasterize) deferFirstFrame();
   }
@@ -287,10 +287,15 @@ class BombadilBinding extends BindingBase
 
   void _drawFrame() {
     appZone.run(handleDrawFrame);
-    if (!rasterize) appZone.run(rootPipelineOwner.flushSemantics);
     _framePending = false;
     monitor.notify();
     _pump();
+  }
+
+  /// Flushes pending semantics updates when frames are deferred (`!rasterize`),
+  /// so intermediate animation frames don't pay for semantics tree rebuilds.
+  void flushSemantics() {
+    if (!rasterize) appZone.run(rootPipelineOwner.flushSemantics);
   }
 
   @override
