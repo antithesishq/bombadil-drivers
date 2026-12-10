@@ -133,6 +133,7 @@ class Agent : Instrumentation() {
         if (arguments?.getString("allowExternalActivities") != "true") addMonitor(handOffs)
         addMonitor(starts)
         virtualClock = arguments?.getString("virtualFrameClock") == "true"
+        renderFenceEnabled = arguments?.getString("renderFence") != "false"
         if (virtualClock) {
             // Also before the app creates any view, so that every window
             // Recomposer runs on it.
@@ -479,6 +480,20 @@ class Agent : Instrumentation() {
      * animation): the tree is then reported as it is, with `settled:
      * false`, and if the main thread is blocked (an ANR), without a tree.
      */
+    /**
+     * Persistent render fences per visible window (main thread only).
+     * A RenderThread frame commit only submits the buffer; a transaction
+     * committed by SurfaceFlinger, merged atomically with that buffer,
+     * orders a subsequent full-display screenshot after its latch. Keeping
+     * one fence per window avoids forcing an extra `invalidate()` on clean
+     * windows and lets draws during the action or settle satisfy the fence
+     * in the same frame.
+     */
+    private var renderFenceEnabled = true
+    private val renderFences = LinkedHashMap<View, RenderFence>()
+    private val renderExecutor by lazy { java.util.concurrent.Executor { main.post(it) } }
+    private var onRenderCommit: (() -> Unit)? = null
+
     private fun settle(capMs: Long): Settled {
         val start = SystemClock.uptimeMillis()
         val deadline = start + capMs
@@ -489,12 +504,6 @@ class Agent : Instrumentation() {
             var rounds = 0
             var waiting = false
             var finished = false
-
-            // A RenderThread frame commit only submits the buffer. A transaction
-            // committed by SurfaceFlinger, merged atomically with that buffer,
-            // also orders a subsequent full-display screenshot after its latch.
-            val renderFences = LinkedHashMap<View, RenderFence>()
-            val renderExecutor = java.util.concurrent.Executor { main.post(it) }
             var waitingForRender = false
             val timeout = Runnable { run() }
 
@@ -504,8 +513,7 @@ class Agent : Instrumentation() {
                 main.removeCallbacks(timeout)
                 Looper.myQueue().removeIdleHandler(this)
                 Choreographer.getInstance().removeFrameCallback(this)
-                renderFences.values.forEach { it.close() }
-                renderFences.clear()
+                onRenderCommit = null
             }
 
             // Frames since settling began, for [drawing].
@@ -556,36 +564,41 @@ class Agent : Instrumentation() {
                         null
                     }
                 val windows = roots().map { it.first }.filter(::visible)
-                // Watch while the app is still busy, so its final draw can
-                // satisfy the fence without requesting another draw after idle.
-                for (view in renderFences.keys.toList()) {
-                    if (view !in windows) renderFences.remove(view)!!.close()
-                }
-                for (view in windows) {
-                    renderFences.getOrPut(view) {
-                        RenderFence(view, renderExecutor) {
-                            if (!finished && waitingForRender) {
-                                waitingForRender = false
-                                main.post(this)
-                            }
+                if (renderFenceEnabled) {
+                    onRenderCommit = {
+                        if (!finished && waitingForRender) {
+                            waitingForRender = false
+                            main.post(this)
                         }
                     }
-                }
-                if (reason == null) {
-                    // The public on-draw transaction/commit APIs are the fence;
-                    // don't silently claim a weaker guarantee on unsupported roots.
-                    if (windows.any {
-                        !it.isHardwareAccelerated || it.rootSurfaceControl == null
-                    }) {
-                        reason = "renderUnsupported"
-                    } else {
-                        if (composeRoots.keys.any { visible(it.view) && it.view.isDirty }) {
-                            windows.forEach { it.invalidate() }
-                        }
-                        reason = when {
-                            renderFences.values.any { it.failed } -> "renderUnsupported"
-                            renderFences.values.any { !it.ready } -> "render"
-                            else -> null
+                    // Watch while the app is still busy, so its final draw can
+                    // satisfy the fence without requesting another draw after idle.
+                    for (view in renderFences.keys.toList()) {
+                        if (view !in windows) renderFences.remove(view)!!.close()
+                    }
+                    for (view in windows) {
+                        renderFences.getOrPut(view) {
+                            RenderFence(view, renderExecutor) { onRenderCommit?.invoke() }
+                        }.ensureAlive()
+                    }
+                    if (reason == null) {
+                        // The public on-draw transaction/commit APIs are the fence;
+                        // don't silently claim a weaker guarantee on unsupported roots.
+                        if (windows.any {
+                            !it.isHardwareAccelerated || it.rootSurfaceControl == null
+                        }) {
+                            reason = "renderUnsupported"
+                        } else {
+                            for (root in composeRoots.keys) {
+                                if (visible(root.view) && root.view.isDirty) {
+                                    root.view.rootView.invalidate()
+                                }
+                            }
+                            reason = when {
+                                renderFences.values.any { it.failed } -> "renderUnsupported"
+                                renderFences.values.any { !it.ready } -> "render"
+                                else -> null
+                            }
                         }
                     }
                 }
@@ -610,6 +623,14 @@ class Agent : Instrumentation() {
                     "render" -> {
                         waitingForRender = true
                         renderFences.values.forEach { it.requestDraw() }
+                    }
+                    "draw" -> {
+                        if (renderFenceEnabled) {
+                            for (root in composeRoots.keys) {
+                                if (visible(root.view) && root.view.isDirty) root.view.rootView.invalidate()
+                            }
+                        }
+                        Choreographer.getInstance().postFrameCallback(this)
                     }
                     // Nothing but frame requests left: run the frame now, and
                     // check again once the coroutines it resumed have run.
@@ -638,8 +659,10 @@ class Agent : Instrumentation() {
                 if (!waiting) return
                 // After this frame's other callbacks (Compose's recomposition)
                 // and traversal: post rather than check now. With the virtual
-                // clock, ahead of any traversal the frame scheduled.
-                if (virtualClock) async.post(this) else main.post(this)
+                // clock, ahead of any traversal the frame scheduled — except
+                // when waiting for "draw", where we want this frame's traversal
+                // (and its RenderFence onPreDraw) to finish before re-checking.
+                if (virtualClock && lastReason != "draw") async.post(this) else main.post(this)
                 waiting = false
             }
 
@@ -683,13 +706,13 @@ class Agent : Instrumentation() {
         return result!!
     }
 
-    /** Tracks every draw until settling ends, including work queued by a draw. Main thread only. */
+    /** Tracks every draw across steps for a window, including work queued by a draw. Main thread only. */
     private class RenderFence(
         private val view: View,
         private val executor: java.util.concurrent.Executor,
         private val onCommit: () -> Unit,
     ) : android.view.ViewTreeObserver.OnPreDrawListener {
-        private val observer = view.viewTreeObserver
+        private var observer = view.viewTreeObserver
         private var draws = 0L
         private var committed = 0L
         private var closed = false
@@ -698,7 +721,15 @@ class Agent : Instrumentation() {
 
         init { observer.addOnPreDrawListener(this) }
 
-        val ready get() = draws > 0 && committed == draws && !view.isDirty && !view.isLayoutRequested
+        val ready get() = draws > 0L && committed == draws && !view.isDirty && !view.isLayoutRequested
+
+        fun ensureAlive() {
+            if (closed) return
+            if (!observer.isAlive) {
+                observer = view.viewTreeObserver
+                if (observer.isAlive) observer.addOnPreDrawListener(this)
+            }
+        }
 
         fun requestDraw() {
             if (draws == 0L || view.isDirty || view.isLayoutRequested) view.invalidate()

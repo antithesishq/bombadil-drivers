@@ -45,6 +45,8 @@ class AppAgent(
     private val allowExternalActivities: Boolean = false,
     /** Run Compose frames on the agent's virtual clock while it settles (see the agent). */
     private val virtualFrameClock: Boolean = false,
+    /** Wait for SurfaceFlinger frame commits before returning state (needed when taking screenshots). */
+    private val renderFence: Boolean = true,
 ) : DeviceSocket(adb, SOCKET) {
     private val agentPackage = "$appPackage.bombadil"
 
@@ -61,7 +63,11 @@ class AppAgent(
         close()
         // The virtual clock reads who owns Back (a hidden API) to see the keyboard coming or going.
         val hidden = if (virtualFrameClock) "--no-hidden-api-checks " else ""
-        adb.run("shell", "nohup am instrument -w $hidden-e allowExternalActivities $allowExternalActivities -e virtualFrameClock $virtualFrameClock $agentPackage/$CLASS >/dev/null 2>&1 &")
+        adb.run(
+            "shell",
+            "nohup am instrument -w $hidden-e allowExternalActivities $allowExternalActivities " +
+                "-e virtualFrameClock $virtualFrameClock -e renderFence $renderFence $agentPackage/$CLASS >/dev/null 2>&1 &",
+        )
         await(30_000, "the agent") { request("ping")["ok"] != null }
     }
 

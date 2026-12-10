@@ -131,7 +131,9 @@ class AdbAppDriver(
     override val name = "android-adb ($packageName on ${adb.serial})"
 
     private val helper = AndroidHelper(adb)
-    private val agent = agentApk?.let { AppAgent(adb, it, packageName, allowExternalActivities, virtualFrameClock) }
+    private val agent = agentApk?.let {
+        AppAgent(adb, it, packageName, allowExternalActivities, virtualFrameClock, renderFence = screenshots)
+    }
 
     /** Whether the last state came from the agent, so that its node ids are the agent's. */
     private var inAgent = false
