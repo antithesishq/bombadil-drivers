@@ -135,6 +135,15 @@ class Adb(
     /** Runs [command] in the device's shell, without a terminal, and returns its output. */
     fun shell(command: String, timeoutSeconds: Long = 60) = run("exec-out", command, timeoutSeconds = timeoutSeconds)
 
+    /** Starts a long-running `adb -s <serial> <args>` process; caller owns its lifecycle. */
+    fun startProcess(vararg args: String, mergeError: Boolean = false): Process {
+        check(!cancelled) { "cancelled" }
+        val command = listOf(adb, "-s", serial) + args
+        return ProcessBuilder(command)
+            .redirectErrorStream(mergeError)
+            .start()
+    }
+
     companion object {
         /**
          * Claims the first of [serials] that no other process on this host

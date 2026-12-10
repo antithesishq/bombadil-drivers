@@ -66,6 +66,42 @@ val helperApk by tasks.registering(Exec::class) {
     executable = "bash"
 }
 
+// The Tier 0 UID 2000 `app_process` IActivityController daemon (`android-controller/`).
+// Compiled against android.jar and shrunk with the Kotlin standard library into a
+// single self-contained DEX bundled into host resources alongside the helper APK.
+val controller: SourceSet = sourceSets.create("controller") {
+    kotlin.srcDirs("android-controller/src/main/kotlin")
+}
+
+dependencies {
+    "controllerCompileOnly"(files(androidHome.map { "$it/platforms/android-35/android.jar" }))
+}
+
+tasks.named<JavaCompile>("compileControllerJava") { options.release = 11 }
+
+tasks.named<org.jetbrains.kotlin.gradle.tasks.KotlinCompile>("compileControllerKotlin") {
+    compilerOptions {
+        jvmTarget = org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_11
+        // android.jar provides the Java library, as on the device.
+        noJdk = true
+    }
+}
+
+val controllerDex by tasks.registering(Exec::class) {
+    val classes = controller.output.classesDirs
+    val libraries = configurations["controllerRuntimeClasspath"]
+    val work = layout.buildDirectory.dir("controller/work")
+    val dex = layout.buildDirectory.file("controller/dex/me/uzaaft/bombadil/android/bombadil-controller.dex")
+    inputs.files(classes, libraries)
+    inputs.files("android-controller/build.sh", "android-controller/rules.pro")
+    outputs.dir(layout.buildDirectory.dir("controller/dex"))
+    argumentProviders.add {
+        listOf("android-controller/build.sh", work.get().asFile.path, dex.get().asFile.path) +
+            (classes.files + libraries.files).map { it.path }
+    }
+    executable = "bash"
+}
+
 // The in-process agent (`android-agent/`): Kotlin against android.jar and
 // the Compose version Now in Android ships, dexed without any library
 // (the app provides Compose and the Kotlin standard library at run time).
@@ -140,6 +176,7 @@ sourceSets {
     main {
         kotlin.srcDir("examples")
         resources.srcDir(helperApk.map { it.outputs.files.singleFile })
+        resources.srcDir(controllerDex.map { it.outputs.files.singleFile })
     }
     test {
         // The helper's Android-free tree code, tested on the JVM.

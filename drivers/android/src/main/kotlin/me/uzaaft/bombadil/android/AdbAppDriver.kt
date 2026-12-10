@@ -127,6 +127,18 @@ class AdbAppDriver(
     /** A file to append each step's timings to, as JSON lines. */
     private val timingLog: File? = null,
     override val stallTimeoutMs: Long? = 120_000,
+    /**
+     * Run the Tier 0 UID 2000 `IActivityController` daemon for framework-independent
+     * intent containment and synchronous crash/ANR reporting. Enabled by default unless
+     * [allowExternalActivities] is true or `BOMBADIL_ANDROID_NO_CONTROLLER=1` is set.
+     */
+    useActivityController: Boolean = !allowExternalActivities && !ActivityController.isDisabledByEnv(),
+    /** Packages allowed to start activities when [useActivityController] is enabled. */
+    private val activityControllerAllowlist: List<String> = ActivityController.DEFAULT_ALLOWLIST,
+    /** Collect Tier 0 OS oracles (`logcat` stream + on-demand `exit-info` / `dropbox`). */
+    useOsOracle: Boolean = true,
+    /** Provider for `bombadil-controller.dex` bytes (overridable in tests). */
+    controllerDexProvider: () -> ByteArray? = ActivityController::loadBundledDex,
 ) : BombadilDriver {
     override val name = "android-adb ($packageName on ${adb.serial})"
 
@@ -134,6 +146,25 @@ class AdbAppDriver(
     private val agent = agentApk?.let {
         AppAgent(adb, it, packageName, allowExternalActivities, virtualFrameClock, renderFence = screenshots)
     }
+
+    @Volatile private var awaitingHelperNext = false
+    private var agentDisconnectedThisStep = false
+
+    private val controller = if (useActivityController) {
+        ActivityController(
+            adb = adb,
+            packageName = packageName,
+            allowlist = activityControllerAllowlist,
+            onBlockedIntent = {
+                if (awaitingHelperNext) helper.wake()
+            },
+            dexProvider = controllerDexProvider,
+        )
+    } else {
+        null
+    }
+
+    private val oracle = if (useOsOracle) OsOracle(adb, packageName) else null
 
     /** Whether the last state came from the agent, so that its node ids are the agent's. */
     private var inAgent = false
@@ -171,6 +202,11 @@ class AdbAppDriver(
             .lines().map { it.trim() }.lastOrNull { it.startsWith("$packageName/") }
             ?: error("$packageName has no launcher activity; is it installed?")
         helper.connect()
+        // Start Tier 0 OS oracle and IActivityController after force-stop/pm-clear
+        // and before launching the app, so pre-session exits are excluded and
+        // launch-time crashes or foreign intents are captured immediately.
+        oracle?.start()
+        controller?.start()
         agent?.let {
             it.install()
             // Starts the app's process, with the agent in it.
@@ -185,6 +221,8 @@ class AdbAppDriver(
         val started = System.nanoTime()
         step.clear()
         reuseLastScreenshot = false
+        agentDisconnectedThisStep = false
+        controller?.ensureAlive()
         val (tag, args) = when (action) {
             is JsonPrimitive -> action.content to JsonObject(emptyMap())
             is JsonObject -> action.entries.single().let { it.key to it.value.jsonObject }
@@ -290,10 +328,14 @@ class AdbAppDriver(
     override fun cancel() {
         helper.cancel()
         agent?.cancel()
+        controller?.cancel()
+        oracle?.cancel()
         adb.cancel()
     }
 
     override fun stop() {
+        controller?.close()
+        oracle?.close()
         helper.close()
         agent?.close()
         adb.resume()
@@ -408,11 +450,23 @@ class AdbAppDriver(
                 "await", "fromTop" to fromTop, "gapMs" to gapMs, "windowTimeoutMs" to activityTimeoutMs,
                 "sinceActionMs" to (acted - started) / 1_000_000, "prefetchJpeg" to prefetchJpeg,
             )
-            else -> helper.request(
-                "next", "gapMs" to gapMs, "foreignGapMs" to foreignGapMs, "appPackage" to packageName,
-                "frameTimeoutMs" to frameTimeoutMs, "windowTimeoutMs" to windowTimeoutMs, "drainMaxMs" to drainMaxMs,
-                "prefetchJpeg" to prefetchJpeg,
-            )
+            else -> {
+                val hadBlocked = controller?.hasPendingBlockedIntents() == true
+                awaitingHelperNext = controller != null && !hadBlocked
+                try {
+                    // Re-check after arming awaitingHelperNext to close the race window
+                    // if a blocked_intent arrived between checking and arming.
+                    val blockedNow = hadBlocked || controller?.hasPendingBlockedIntents() == true
+                    helper.request(
+                        "next", "gapMs" to gapMs, "foreignGapMs" to foreignGapMs, "appPackage" to packageName,
+                        "frameTimeoutMs" to frameTimeoutMs, "windowTimeoutMs" to windowTimeoutMs, "drainMaxMs" to drainMaxMs,
+                        "prefetchJpeg" to prefetchJpeg,
+                        "blockedIntent" to if (blockedNow) true else null,
+                    )
+                } finally {
+                    awaitingHelperNext = false
+                }
+            }
         }
         record(if (initial) "settle" else if (fromTop != null) "await" else "next", response, helper, acted)
         inAgent = false
@@ -449,7 +503,7 @@ class AdbAppDriver(
         // Only positive stability/quiet signals establish settling. A cap,
         // timeout (no observed response), or unknown signal does not.
         settled = response["stable"] == JsonPrimitive(true) ||
-            response["signal"]?.jsonPrimitive?.content in setOf("frame", "activity", "window"),
+            response["signal"]?.jsonPrimitive?.content in setOf("frame", "activity", "window", "blocked_intent"),
         timestampUs = helper.lastResponseTimestampUs,
     )
 
@@ -480,6 +534,7 @@ class AdbAppDriver(
             block()
         } catch (e: IllegalStateException) {
             log("the agent failed, using the helper: ${e.message}")
+            agentDisconnectedThisStep = true
             agent?.close()
             inAgent = false
             null
@@ -505,8 +560,41 @@ class AdbAppDriver(
             helper.beginScreenshotJpeg(usePrefetch = !inAgent)
         }
         val fresh = captured.state.jsonObject
+        val previousPackage = state?.get("package")?.jsonPrimitive?.contentOrNull
+        val freshPackage = fresh["package"]?.jsonPrimitive?.contentOrNull
         state = fresh
         lastSettled = captured.settled
+
+        val controllerBlocked = controller?.drainBlockedIntents().orEmpty()
+        val controllerCrashes = controller?.drainCrashes().orEmpty()
+        val controllerAnrs = controller?.drainAnrs().orEmpty()
+        val logcatErrors = oracle?.drainLogcatErrors().orEmpty()
+        val fatalLogcat = oracle?.consumeFatalLogcatSignal() == true
+
+        val unexpectedExit = if (initial) {
+            freshPackage != null && freshPackage != packageName && freshPackage !in activityControllerAllowlist
+        } else {
+            previousPackage == packageName &&
+                freshPackage != packageName &&
+                lastAction != JsonPrimitive("Home") &&
+                freshPackage !in activityControllerAllowlist
+        }
+        val needPostMortem = oracle != null && (
+            controllerCrashes.isNotEmpty() ||
+                controllerAnrs.isNotEmpty() ||
+                fatalLogcat ||
+                agentDisconnectedThisStep ||
+                unexpectedExit
+            )
+        val postMortem = if (needPostMortem) {
+            oracle!!.collectPostMortem(
+                alreadyReportedCrashPids = controller?.reportedCrashPids().orEmpty(),
+                alreadyReportedAnrPids = controller?.reportedAnrPids().orEmpty(),
+            )
+        } else {
+            OsOracle.PostMortem()
+        }
+
         timingLog?.appendText(
             JsonObject(
                 step + mapOf(
@@ -517,11 +605,41 @@ class AdbAppDriver(
             ).toString() + "\n",
         )
         step.clear()
-        val blocked = JsonArray(blockedIntents.toList())
+
+        val mergedBlocked = ArrayList<JsonElement>(blockedIntents.size + controllerBlocked.size)
+        val seenBlocked = HashSet<JsonElement>()
+        for (item in blockedIntents) {
+            if (seenBlocked.add(item)) mergedBlocked.add(item)
+        }
+        for (event in controllerBlocked) {
+            val json = event.toStateJson()
+            if (seenBlocked.add(json)) mergedBlocked.add(json)
+        }
         blockedIntents.clear()
+
+        val crashes = JsonArray(controllerCrashes.map { it.toStateJson() } + postMortem.crashes)
+        val anrs = JsonArray(
+            controllerAnrs.map { event ->
+                when (event) {
+                    is ActivityController.Event.Anr -> event.toStateJson()
+                    is ActivityController.Event.AnrEarly -> event.toStateJson()
+                    is ActivityController.Event.SystemNotResponding -> event.toStateJson()
+                    else -> error("unexpected ANR event: $event")
+                }
+            } + postMortem.anrs,
+        )
+        val logcat = JsonArray(logcatErrors.map(::JsonPrimitive))
+
         lastTimestampUs = maxOf(lastTimestampUs, captured.timestampUs)
         return captured.copy(
-            state = JsonObject(fresh + ("lastAction" to lastAction) + ("blockedIntents" to blocked)),
+            state = JsonObject(
+                fresh +
+                    ("lastAction" to lastAction) +
+                    ("blockedIntents" to JsonArray(mergedBlocked)) +
+                    ("crashes" to crashes) +
+                    ("anrs" to anrs) +
+                    ("logcatErrors" to logcat),
+            ),
             timestampUs = lastTimestampUs,
         )
     }
@@ -567,6 +685,7 @@ fun main(args: Array<String>) {
     var virtualClock = false
     var screenshots = true
     var screenshotFormat = ScreenshotFormat.JPEG
+    var noController = ActivityController.isDisabledByEnv()
     val rest = args.iterator()
     while (rest.hasNext()) {
         when (val arg = rest.next()) {
@@ -578,6 +697,7 @@ fun main(args: Array<String>) {
             "--virtual-frame-clock" -> virtualClock = true
             "--no-screenshots" -> screenshots = false
             "--screenshot-format" -> screenshotFormat = ScreenshotFormat.parse(rest.next())
+            "--no-controller" -> noController = true
             else -> error("unknown argument `$arg`")
         }
     }
@@ -595,6 +715,7 @@ fun main(args: Array<String>) {
             virtualFrameClock = virtualClock,
             screenshots = screenshots,
             screenshotFormat = screenshotFormat,
+            useActivityController = !allowExternal && !noController,
         ),
     )
 }

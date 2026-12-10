@@ -70,6 +70,7 @@ class Helper : Instrumentation() {
             // For the task stack, see [topActivity].
             ui.adoptShellPermissionIdentity()
             screenshots = ScreenshotServer(ui, "$SOCKET-screenshot").also { it.start() }
+            startWakeServer()
             LocalServerSocket(SOCKET).use { server ->
                 Log.i(TAG, "listening on @$SOCKET")
                 while (true) {
@@ -108,11 +109,43 @@ class Helper : Instrumentation() {
         }
     }
 
-    /** Guards the event fields below; [event] is signalled on every accessibility event. */
+    /** Guards the event fields below; [event] is signalled on every accessibility event or wake. */
     private val idleLock = ReentrantLock()
     private val event = idleLock.newCondition()
     private var lastEventTime = 0L
     private var lastEventNanos = 0L
+    private var wakeSeq = 0L
+
+    /** Listens on `@bombadil-helper-wake` so the host can interrupt `next()` immediately (e.g. blocked intent). */
+    private fun startWakeServer() {
+        Thread({
+            try {
+                LocalServerSocket("$SOCKET-wake").use { server ->
+                    Log.i(TAG, "listening on @$SOCKET-wake")
+                    while (true) {
+                        try {
+                            server.accept().use { client ->
+                                val input = client.inputStream
+                                while (input.read() != -1) {
+                                    idleLock.withLock {
+                                        wakeSeq++
+                                        event.signalAll()
+                                    }
+                                }
+                            }
+                        } catch (e: Exception) {
+                            Log.w(TAG, "wake connection ended", e)
+                        }
+                    }
+                }
+            } catch (e: Throwable) {
+                Log.w(TAG, "wake server failed", e)
+            }
+        }, "bombadil-helper-wake").apply {
+            isDaemon = true
+            start()
+        }
+    }
 
     /** Window changes (windows added, removed or focused; activities and dialogs shown) seen so far. */
     @Volatile
@@ -140,6 +173,7 @@ class Helper : Instrumentation() {
     /** The windows whose frame stats were cleared before the last action. */
     private val armedWindows = HashSet<Int>()
     private var windowChangesAtArm = 0L
+    private var wakeSeqAtArm = 0L
     private var refreshNanos = 16_666_667L
 
     /** Whether the last action was a global one (Back, Home). */
@@ -198,6 +232,7 @@ class Helper : Instrumentation() {
             armedWindows.add(id)
         }
         windowChangesAtArm = windowChanges
+        wakeSeqAtArm = idleLock.withLock { wakeSeq }
         topAtArm = topActivity()
     }
 
@@ -239,7 +274,7 @@ class Helper : Instrumentation() {
      */
     private fun next(
         frameTimeoutMs: Long, windowTimeoutMs: Long, gapMs: Long, foreignGapMs: Long, drainMaxMs: Long, appPackage: String,
-        prefetchJpeg: Boolean,
+        prefetchJpeg: Boolean, blockedIntent: Boolean = false,
     ): String {
         val start = System.nanoTime()
         val since = if (actedAt == 0L) start else actedAt
@@ -296,10 +331,13 @@ class Helper : Instrumentation() {
                 if (top != null && top != topAtArm) newTop = top
             }
             var lastEvent: Long
+            var seenWake: Long
             idleLock.withLock {
                 lastEvent = lastEventNanos
+                seenWake = wakeSeq
                 if (windowChanges != windowChangesAtArm) windowChanged = true
             }
+            val woken = blockedIntent || seenWake != wakeSeqAtArm
             val now = System.nanoTime()
             var until: Long
             var waitDeadline: Long
@@ -329,6 +367,10 @@ class Helper : Instrumentation() {
                 if (speculative != null && signal == null && now - quietSince >= refreshNanos) {
                     speculative.maybeCapture(quietSince)
                 }
+            } else if (woken) {
+                signal = "blocked_intent"
+                until = now
+                waitDeadline = now
             } else {
                 signal = if (now >= deadline) "timeout" else null
                 until = deadline
@@ -355,7 +397,7 @@ class Helper : Instrumentation() {
                 waitDeadline = windowDeadline
             }
             idleLock.withLock {
-                if (lastEventNanos == lastEvent) {
+                if (lastEventNanos == lastEvent && wakeSeq == seenWake) {
                     event.await(pollWaitMs(now, until, waitDeadline, refreshNanos), TimeUnit.MILLISECONDS)
                 }
             }
@@ -532,6 +574,7 @@ class Helper : Instrumentation() {
                 request.getLong("frameTimeoutMs"), request.getLong("windowTimeoutMs"),
                 request.getLong("gapMs"), request.getLong("foreignGapMs"), request.getLong("drainMaxMs"),
                 request.getString("appPackage"), request.optBoolean("prefetchJpeg"),
+                request.optBoolean("blockedIntent"),
             )
             "click" -> return done(response, act(request, AccessibilityNodeInfo.ACTION_CLICK, false))
             "longClick" -> return done(response, act(request, AccessibilityNodeInfo.ACTION_LONG_CLICK, true))

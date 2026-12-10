@@ -4,11 +4,14 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import java.io.File
 import java.net.ServerSocket
 import java.nio.file.Files
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -49,13 +52,24 @@ class AdbAppDriverTest {
                 val initial = driver.start()
                 assertFalse(initial.settled)
                 assertNull(initial.notApplied)
-                assertEquals(JsonObject(fixture.appState + mapOf("lastAction" to JsonNull, "blockedIntents" to Json.parseToJsonElement("[]"))), initial.state)
+                assertEquals(
+                    JsonObject(
+                        fixture.appState + mapOf(
+                            "lastAction" to JsonNull,
+                            "blockedIntents" to Json.parseToJsonElement("[]"),
+                            "crashes" to Json.parseToJsonElement("[]"),
+                            "anrs" to Json.parseToJsonElement("[]"),
+                            "logcatErrors" to Json.parseToJsonElement("[]"),
+                        ),
+                    ),
+                    initial.state,
+                )
                 assertTrue(initial.timestampUs >= before)
                 var previous = initial.timestampUs
-                for (next in listOf("frame", "activity", "window", "timeout", "windowCap", "drainCap", "unknown")) {
+                for (next in listOf("frame", "activity", "window", "blocked_intent", "timeout", "windowCap", "drainCap", "unknown")) {
                     signal = next
                     val result = driver.apply(JsonPrimitive("Back"))
-                    assertEquals(next in setOf("frame", "activity", "window"), result.settled, next)
+                    assertEquals(next in setOf("frame", "activity", "window", "blocked_intent"), result.settled, next)
                     assertNull(result.notApplied)
                     assertTrue(result.timestampUs >= previous)
                     assertTrue(result.timestampUs <= System.currentTimeMillis() * 1_000 + 999)
@@ -178,6 +192,159 @@ class AdbAppDriverTest {
         }
     }
 
+    @Test
+    fun tier0BlockedIntentWakesHelperAndReportsOraclesInState() {
+        val dir = Files.createTempDirectory("bombadil-tier0-test").toFile()
+        val helper = Responder(helper = true)
+        val wakeServer = ServerSocket(0)
+        val wokenLatch = CountDownLatch(1)
+        val wakeThread = thread(isDaemon = true) {
+            runCatching {
+                wakeServer.accept().use { sock ->
+                    if (sock.getInputStream().read() != -1) wokenLatch.countDown()
+                }
+            }
+        }
+        try {
+            val eventFifo = File(dir, "controller-events").apply { writeText("") }
+            val commands = File(dir, "commands")
+            val exitPhase = File(dir, "exit-phase").apply { writeText("before") }
+            val adbStub = File(dir, "adb").apply {
+                writeText(
+                    """
+                    |#!/bin/sh
+                    |printf '%s\n' "${'$'}*" >> '${commands.path}'
+                    |case "${'$'}*" in
+                    |  *"forward --list"*)
+                    |    echo "test tcp:${helper.port} localabstract:bombadil-helper"
+                    |    echo "test tcp:${wakeServer.localPort} localabstract:bombadil-helper-wake"
+                    |    ;;
+                    |  *"getprop sys.boot_completed"*) echo 1 ;;
+                    |  *"getprop ro.build.version.sdk"*) echo 35 ;;
+                    |  *"pm clear app"*) echo Success ;;
+                    |  *"resolve-activity"*) echo app/Main ;;
+                    |  *"sha256sum"*) exit 1 ;;
+                    |  *"push "*) exit 0 ;;
+                    |  *"logcat -c"*) exit 0 ;;
+                    |  *"logcat -v brief"*)
+                    |    echo "W/System.err(99): non-fatal warning"
+                    |    sleep 10
+                    |    ;;
+                    |  *"dumpsys activity exit-info"*)
+                    |    if [ "${'$'}(cat '${exitPhase.path}')" = "native_crash" ]; then
+                    |      echo "ApplicationExitInfo #0:"
+                    |      echo "  timestamp=2026-12-10 18:00:00.000"
+                    |      echo "  pid=909"
+                    |      echo "  process=app"
+                    |      echo "  reason=5 (APP CRASH(NATIVE))"
+                    |      echo "  status=11"
+                    |      echo "  description=SIGSEGV"
+                    |    fi
+                    |    ;;
+                    |  *"app_process"*)
+                    |    echo '{"type":"ready","api":35}'
+                    |    SENT=0
+                    |    while true; do
+                    |      LINES=${'$'}(wc -l < '${eventFifo.path}')
+                    |      if [ "${'$'}LINES" -gt "${'$'}SENT" ]; then
+                    |        sed -n "${'$'}((SENT + 1)),${'$'}{LINES}p" '${eventFifo.path}'
+                    |        SENT=${'$'}LINES
+                    |      fi
+                    |      sleep 0.02
+                    |    done
+                    |    ;;
+                    |esac
+                    |exit 0
+                    """.trimMargin() + "\n",
+                )
+                setExecutable(true)
+            }
+            val appState = Json.parseToJsonElement("""{"package":"app","windows":[]}""").jsonObject
+            val launcherState = Json.parseToJsonElement("""{"package":"com.android.launcher3","windows":[]}""").jsonObject
+            var currentState = appState
+            var nextWaitsForWake = false
+            val inNextLatch = CountDownLatch(1)
+            helper.reply = { command ->
+                when (command) {
+                    "settle" -> """{"ok":true,"stable":true,"state":$currentState}"""
+                    "next" -> {
+                        if (nextWaitsForWake) {
+                            inNextLatch.countDown()
+                            assertTrue(wokenLatch.await(3, TimeUnit.SECONDS), "expected wake byte on @bombadil-helper-wake")
+                            """{"ok":true,"signal":"blocked_intent","state":$currentState}"""
+                        } else {
+                            """{"ok":true,"signal":"frame","state":$currentState}"""
+                        }
+                    }
+                    else -> """{"ok":true,"done":true,"via":"action"}"""
+                }
+            }
+            val driver = AdbAppDriver(
+                adb = Adb("test", adbStub.absolutePath),
+                packageName = "app",
+                useActivityController = true,
+                useOsOracle = true,
+                controllerDexProvider = { "dex".toByteArray() },
+            )
+            try {
+                val initial = driver.start()
+                assertTrue(initial.settled)
+
+                // Emit blocked_intent WHILE next() is blocked waiting on the device.
+                nextWaitsForWake = true
+                val emitter = thread(isDaemon = true) {
+                    assertTrue(inNextLatch.await(3, TimeUnit.SECONDS))
+                    eventFifo.appendText(
+                        """{"type":"blocked_intent","action":"android.intent.action.VIEW","data":"https://developer.android.com","package":"com.android.chrome","tsMs":1000}""" + "\n",
+                    )
+                }
+                val step1 = driver.apply(JsonPrimitive("Back"))
+                emitter.join(3_000)
+                assertTrue(step1.settled, "blocked_intent signal must be treated as settled")
+                val blocked = step1.state.jsonObject.getValue("blockedIntents").jsonArray
+                assertEquals(1, blocked.size)
+                assertEquals(
+                    Json.parseToJsonElement("""{"action":"android.intent.action.VIEW","data":"https://developer.android.com","package":"com.android.chrome"}"""),
+                    blocked[0],
+                )
+                // Normal step must NOT invoke slow dumpsys after start().
+                val dumpsysCountBefore = commands.readLines().count { "dumpsys activity exit-info" in it }
+                assertEquals(1, dumpsysCountBefore, "only initial baseline dumpsys should have run")
+
+                // Emit a crash + ANR from ActivityController, and verify state JSON reports both.
+                nextWaitsForWake = false
+                eventFifo.appendText(
+                    """{"type":"crash","process":"app","pid":707,"shortMsg":"java.lang.IllegalStateException","longMsg":"boom","timeMs":2000,"stackTrace":"at App.kt:1"}""" + "\n" +
+                        """{"type":"anr","process":"app","pid":708,"stats":"frozen","tsMs":2001}""" + "\n",
+                )
+                // Give reader thread a moment to ingest both JSONL lines before step finishes.
+                Thread.sleep(100)
+                val step2 = driver.apply(JsonPrimitive("Back"))
+                val crashes = step2.state.jsonObject.getValue("crashes").jsonArray
+                val anrs = step2.state.jsonObject.getValue("anrs").jsonArray
+                assertEquals(1, crashes.size)
+                assertEquals(JsonPrimitive("java.lang.IllegalStateException"), crashes[0].jsonObject["shortMsg"])
+                assertEquals(1, anrs.size)
+                assertEquals(JsonPrimitive("frozen"), anrs[0].jsonObject["stats"])
+
+                // Unexpected exit to launcher triggers on-demand exit-info and catches native crash!
+                exitPhase.writeText("native_crash")
+                currentState = launcherState
+                val step3 = driver.apply(JsonPrimitive("Back"))
+                val nativeCrashes = step3.state.jsonObject.getValue("crashes").jsonArray
+                assertEquals(1, nativeCrashes.size)
+                assertEquals(JsonPrimitive("REASON_CRASH_NATIVE"), nativeCrashes[0].jsonObject["reason"])
+            } finally {
+                driver.stop()
+            }
+        } finally {
+            wakeServer.close()
+            wakeThread.join(1_000)
+            helper.close()
+            dir.deleteRecursively()
+        }
+    }
+
     /** Exercises the public driver over real host sockets and an adb command stub. */
     private class Fixture(sdk: Int = 34) : AutoCloseable {
         val appState = Json.parseToJsonElement("""{"package":"app","windows":[]}""").jsonObject
@@ -206,6 +373,8 @@ class AdbAppDriverTest {
         fun driver(withAgent: Boolean = false) = AdbAppDriver(
             Adb("test", adb.absolutePath), "app",
             agentApk = if (withAgent) File(directory, "agent.apk").apply { writeText("test") } else null,
+            useActivityController = false,
+            useOsOracle = false,
         )
 
         override fun close() {

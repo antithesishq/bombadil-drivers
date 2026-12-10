@@ -2,6 +2,9 @@ package me.uzaaft.bombadil.android
 
 import kotlinx.serialization.json.jsonPrimitive
 import java.io.File
+import java.io.IOException
+import java.net.InetSocketAddress
+import java.net.Socket
 import java.security.MessageDigest
 
 /**
@@ -39,6 +42,50 @@ import java.security.MessageDigest
  */
 class AndroidHelper(adb: Adb) : DeviceSocket(adb, SOCKET) {
     private val screenshots = HelperScreenshotClient { forward("$SOCKET-screenshot") }
+    private val wakeLock = Any()
+    private var wakePort: Int? = null
+    private var wakeSocket: Socket? = null
+
+    /**
+     * Sends a 1-byte wake signal to `@bombadil-helper-wake` so an in-flight
+     * `next()` call breaks out of `frameTimeoutMs` immediately (e.g. when
+     * `ActivityController` blocks a foreign intent). Best-effort; never throws.
+     */
+    fun wake() {
+        if (!connected) return
+        synchronized(wakeLock) {
+            for (attempt in 0..1) {
+                val reused = wakeSocket != null
+                try {
+                    val sock = wakeSocket ?: run {
+                        val port = wakePort ?: forward("$SOCKET-wake").also { wakePort = it }
+                        Socket().apply {
+                            connect(InetSocketAddress("127.0.0.1", port), 1_000)
+                            soTimeout = 1_000
+                            tcpNoDelay = true
+                        }.also { wakeSocket = it }
+                    }
+                    sock.getOutputStream().apply {
+                        write(1)
+                        flush()
+                    }
+                    return
+                } catch (_: IOException) {
+                    closeWakeSocket()
+                    if (reused && attempt == 0) continue
+                    return
+                } catch (_: Exception) {
+                    closeWakeSocket()
+                    return
+                }
+            }
+        }
+    }
+
+    private fun closeWakeSocket() {
+        runCatching { wakeSocket?.close() }
+        wakeSocket = null
+    }
 
     /** Starts an asynchronous JPEG capture request so on-device capture overlaps host state serialization. */
     fun beginScreenshotJpeg(usePrefetch: Boolean = false) {
@@ -55,11 +102,16 @@ class AndroidHelper(adb: Adb) : DeviceSocket(adb, SOCKET) {
         screenshots.capturePng(connected)
 
     override fun close() {
+        synchronized(wakeLock) {
+            closeWakeSocket()
+            wakePort = null
+        }
         screenshots.close()
         super.close()
     }
 
     override fun cancel() {
+        runCatching { wakeSocket?.close() }
         screenshots.cancel()
         super.cancel()
     }
