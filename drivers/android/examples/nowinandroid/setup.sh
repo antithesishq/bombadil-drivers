@@ -8,6 +8,7 @@
 #   examples/nowinandroid/setup.sh          # one emulator
 #   EMULATORS=3 examples/nowinandroid/setup.sh
 #   NIA_GPU=swiftshader examples/nowinandroid/setup.sh
+#   NIA_SIZE=540x1200 NIA_DENSITY=210 examples/nowinandroid/setup.sh
 #   examples/nowinandroid/setup.sh stop     # kill the emulators
 #
 # The emulators render on the host's GPU when there is one (NIA_GPU=auto,
@@ -115,6 +116,17 @@ for ((i = 0; i < ${EMULATORS:-1}; i++)); do
     sleep 1
   done
   adb -s "$serial" install -r -g "$NIA_APK" >/dev/null
+  if [[ -n ${NIA_SIZE:-} ]]; then
+    adb -s "$serial" shell wm size "$NIA_SIZE" >/dev/null
+  else
+    adb -s "$serial" shell wm size reset >/dev/null
+  fi
+  if [[ -n ${NIA_DENSITY:-} ]]; then
+    adb -s "$serial" shell wm density "$NIA_DENSITY" >/dev/null
+  else
+    adb -s "$serial" shell wm density reset >/dev/null
+  fi
+  size=$(adb -s "$serial" shell wm size | tail -n 1 | awk '{print $NF}' | tr -d '\r')
   renderer=$(adb -s "$serial" shell dumpsys SurfaceFlinger | sed -n 's/^GLES: //p' | cut -d, -f2)
-  echo "$serial ready ($((SECONDS - start))s), rendering on$renderer" >&2
+  echo "$serial ready ($((SECONDS - start))s), $size, rendering on$renderer" >&2
 done
