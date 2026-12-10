@@ -173,23 +173,32 @@ void main() {
       for (var i = 0; i < precise.length; i += 4) {
         precise.setRange(i, i + 4, [0.12345, 0.56789, 0.87654, 0.625]);
       }
-      for (final (bytes, format) in [
-        (pixels, ui.PixelFormat.rgba8888),
-        (precise.buffer.asUint8List(), ui.PixelFormat.rgbaFloat32),
+      final opaque = Uint8List(64 * 64 * 4);
+      for (var i = 0; i < opaque.length; i += 4) {
+        final px = i >> 2;
+        opaque[i] = (px * 37) & 0xff;
+        opaque[i + 1] = (px * 73 + 19) & 0xff;
+        opaque[i + 2] = (px * 131 + 5) & 0xff;
+        opaque[i + 3] = 255;
+      }
+      for (final (bytes, width, height, format, knownRgba8) in [
+        (pixels, 7, 2, ui.PixelFormat.rgba8888, false),
+        (opaque, 64, 64, ui.PixelFormat.rgba8888, true),
+        (precise.buffer.asUint8List(), 7, 2, ui.PixelFormat.rgbaFloat32, false),
       ]) {
         final ready = Completer<ui.Image>();
-        ui.decodeImageFromPixels(bytes, 7, 2, format, ready.complete);
+        ui.decodeImageFromPixels(bytes, width, height, format, ready.complete);
         final image = await ready.future;
         try {
           final native = (await image.toByteData(
             format: ui.ImageByteFormat.png,
           ))!;
-          final png = await encodePng(image);
+          final png = await encodePng(image, knownRgba8: knownRgba8);
           Future<Uint8List> decode(Uint8List bytes) async {
             final codec = await ui.instantiateImageCodec(bytes);
             final decoded = (await codec.getNextFrame()).image;
             try {
-              expect([decoded.width, decoded.height], [7, 2]);
+              expect([decoded.width, decoded.height], [width, height]);
               expect(decoded.colorSpace, image.colorSpace);
               final data = (await decoded.toByteData(
                 format: ui.ImageByteFormat.rawExtendedRgba128,
@@ -264,13 +273,30 @@ void main() {
       expect(applied['settled'], isTrue);
       expect(applied.containsKey('not_applied'), isFalse);
       expect(applied['state']['lastAction']['ok'], isTrue);
-      final png = Uint8List.fromList((await driver.screenshotPng())!);
+      final rawPng = (await driver.screenshotPng())!;
+      final png = Uint8List.fromList(rawPng);
       final codec = await ui.instantiateImageCodec(png);
       final screenshot = (await codec.getNextFrame()).image;
       expect(screenshot.width, tester.view.physicalSize.width);
       expect(screenshot.height, tester.view.physicalSize.height);
       screenshot.dispose();
       codec.dispose();
+
+      // Zero frames rendered during a rejected action reuses the cached PNG.
+      await driver.apply({
+        'Tap': {'node': 'missing'},
+      });
+      expect(await driver.screenshotPng(), same(rawPng));
+
+      // Opting out of screenshots skips capture.
+      final headless = FlutterAppDriver(
+        binding,
+        name: 'no-ss',
+        settleCap: Duration.zero,
+        startupCap: Duration.zero,
+        screenshots: false,
+      );
+      expect(await headless.screenshotPng(), isNull);
     });
     handle.dispose();
   });

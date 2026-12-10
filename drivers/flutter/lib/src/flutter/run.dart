@@ -30,6 +30,7 @@ import 'binding.dart';
 /// per subdirectory. The view is [size] logical pixels (default:
 /// `BOMBADIL_FLUTTER_SIZE`, else `1024x768`) at [devicePixelRatio].
 /// `BOMBADIL_FLUTTER_TIMING=1` logs where each step's time goes.
+/// `BOMBADIL_FLUTTER_NO_SCREENSHOTS=1` disables PNG screenshot capture.
 Future<Never> runBombadil(
   FutureOr<void> Function() app, {
   String name = 'bombadil_flutter',
@@ -40,6 +41,7 @@ Future<Never> runBombadil(
   Size? size,
   double devicePixelRatio = 1,
   bool rasterize = false,
+  bool? screenshots,
 }) async {
   final env = Platform.environment;
   final viewSize =
@@ -90,6 +92,8 @@ Future<Never> runBombadil(
         settleCap: settleCap,
         startupCap: startupCap,
         timing: env['BOMBADIL_FLUTTER_TIMING'] == '1',
+        screenshots:
+            screenshots ?? env['BOMBADIL_FLUTTER_NO_SCREENSHOTS'] != '1',
       ),
       output: output,
       stallTimeout: stallTimeout,

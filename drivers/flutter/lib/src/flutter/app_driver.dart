@@ -22,6 +22,7 @@ class FlutterAppDriver implements BombadilDriver, ActionTarget {
     this.settleCap = const Duration(seconds: 5),
     this.startupCap = const Duration(seconds: 45),
     this.timing = false,
+    this.screenshots = true,
   });
 
   final BombadilBinding binding;
@@ -38,6 +39,13 @@ class FlutterAppDriver implements BombadilDriver, ActionTarget {
 
   /// Whether to log where each step's time goes to stderr.
   final bool timing;
+
+  /// Whether to capture a PNG screenshot for each state.
+  final bool screenshots;
+
+  bool? _sceneIsRgba8;
+  List<int>? _lastScreenshot;
+  bool _reuseScreenshot = false;
 
   @override
   SemanticsSnapshot snapshot = SemanticsSnapshot.empty();
@@ -103,6 +111,11 @@ class FlutterAppDriver implements BombadilDriver, ActionTarget {
 
   @override
   Future<List<int>?> screenshotPng() async {
+    if (!screenshots) return null;
+    if (_reuseScreenshot) {
+      _reuseScreenshot = false;
+      if (_lastScreenshot case final cached?) return cached;
+    }
     final view = binding.renderViews.firstWhere(
       (view) => view.flutterView.viewId == _view.viewId,
     );
@@ -114,7 +127,10 @@ class FlutterAppDriver implements BombadilDriver, ActionTarget {
         _view.physicalSize.height.ceil(),
       );
       try {
-        return await encodePng(image);
+        final knownRgba8 = _sceneIsRgba8 ??= await isSrgbRgba8(image);
+        final png = await encodePng(image, knownRgba8: knownRgba8);
+        _lastScreenshot = png;
+        return png;
       } finally {
         image.dispose();
       }
@@ -125,6 +141,8 @@ class FlutterAppDriver implements BombadilDriver, ActionTarget {
 
   @override
   Future<State> start() async {
+    _lastScreenshot = null;
+    _reuseScreenshot = false;
     binding.clock.startStep();
     final elapsed = Stopwatch()..start();
     while (true) {
@@ -172,6 +190,7 @@ class FlutterAppDriver implements BombadilDriver, ActionTarget {
     final settled = await _settle(settleCap);
     final settledAt = step.elapsed;
     final frames = binding.clock.frames;
+    _reuseScreenshot = frames == 0 && _lastScreenshot != null;
     final state = _state(settled, {
       'action': json,
       'ok': error == null,
