@@ -900,6 +900,8 @@ class Agent : Instrumentation() {
             local.groupValues[1].isNotBlank()
     }
 
+    private var threadBuffer = arrayOfNulls<Thread>(64)
+
     /**
      * Whether one of the app's background workers is running: coroutines'
      * IO and Default dispatchers, and Room's. Most of an app's responses
@@ -908,13 +910,19 @@ class Agent : Instrumentation() {
      * hasn't reached the main thread yet. Idle workers are parked.
      */
     private fun backgroundBusy(): Boolean {
-        val threads = arrayOfNulls<Thread>(threadGroup.activeCount() + 16)
+        val needed = threadGroup.activeCount() + 16
+        if (threadBuffer.size < needed) threadBuffer = arrayOfNulls(needed)
+        val threads = threadBuffer
         val n = threadGroup.enumerate(threads, true)
-        for (i in 0 until n) {
-            val thread = threads[i] ?: continue
-            if (thread.state == Thread.State.RUNNABLE && BACKGROUND_POOLS.any { thread.name.startsWith(it) }) return true
+        try {
+            for (i in 0 until n) {
+                val thread = threads[i] ?: continue
+                if (thread.state == Thread.State.RUNNABLE && BACKGROUND_POOLS.any { thread.name.startsWith(it) }) return true
+            }
+            return false
+        } finally {
+            threads.fill(null, 0, n)
         }
-        return false
     }
 
     // Tree

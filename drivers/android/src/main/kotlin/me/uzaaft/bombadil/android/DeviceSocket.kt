@@ -36,8 +36,7 @@ open class DeviceSocket(protected val adb: Adb, private val socketName: String) 
     fun request(request: JsonObject): JsonObject {
         check(!cancelled) { "cancelled" }
         val writer = writer ?: error("not connected to $socketName")
-        writer.write(request.toString())
-        writer.write("\n")
+        writer.write(request.toString() + "\n")
         writer.flush()
         val line = reader!!.readLine() ?: run {
             close()
@@ -85,7 +84,10 @@ open class DeviceSocket(protected val adb: Adb, private val socketName: String) 
         return runCatching {
             // adb accepts the connection even when nothing listens on the
             // device.
-            val s = Socket("127.0.0.1", port).apply { soTimeout = 30_000 }
+            val s = Socket("127.0.0.1", port).apply {
+                soTimeout = 30_000
+                tcpNoDelay = true
+            }
             socket = s
             reader = s.getInputStream().bufferedReader()
             writer = s.getOutputStream().bufferedWriter()

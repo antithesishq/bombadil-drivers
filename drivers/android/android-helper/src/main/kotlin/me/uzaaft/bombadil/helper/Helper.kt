@@ -597,6 +597,13 @@ class Helper : Instrumentation() {
         var activePackage: String? = null
         var activeTitle: String? = null
         for (info in infos) {
+            // Skip inactive system chrome (status/navigation bars) to avoid cross-process
+            // Binder traversals to systemui/launcher3 on every step, while keeping active
+            // system panels and any crash/ANR dialogs.
+            if (info.type == AccessibilityWindowInfo.TYPE_SYSTEM && !info.isActive && !info.isFocused) {
+                val title = info.title?.toString() ?: ""
+                if (title.isEmpty() || title == "Navigation bar" || title == "Status bar") continue
+            }
             val root = (if (prefetch != 0) info.getRoot(prefetch) else info.root) ?: continue
             val window = Tree.Window()
             window.type = windowType(info.type)
