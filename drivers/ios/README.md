@@ -21,12 +21,17 @@ Keep WDA on a trusted network or behind a tunnel; it controls the device.
 Actions are `{"Tap":{"name":"save"}}`, `{"Tap":{"x":100,"y":200}}`,
 `{"TypeText":{"name":"email","text":"user@example.com"}}`,
 `{"Swipe":{"direction":"up"}}`, `{"Drag":{"fromX":100,"fromY":400,
-"toX":100,"toY":100,"duration":0.1}}`, and `{"Wait":{"ms":100}}`.
+"toX":100,"toY":100,"duration":0.1}}`, `{"Wait":{"ms":100}}`, and
+`{"Activate":{}}`, which brings the app to the foreground and launches it if
+it isn't running.
 Selectors accept exact `name`, `label`, and short `type` (e.g. `Button`)
 and must match exactly one element. WDA's `name` is the accessibility identifier,
 falling back to the label when the identifier is empty.
 Coordinates are screen points, not pixels.
-State contains WDA's JSON `tree` and an optional `actionError`.
+State contains WDA's JSON `tree`, an optional `actionError`, and `appState`:
+the app's XCUIApplication state (`notRunning`, `runningBackgroundSuspended`,
+`runningBackground`, `runningForeground`, or `unknown`). A crash shows as
+`notRunning`; switching to another app shows as a background state.
 
 WDA idle/cool-off waits are disabled. When `--screenshots` is enabled and WDA's
 MJPEG stream is healthy, settling waits for visual quietness over the MJPEG

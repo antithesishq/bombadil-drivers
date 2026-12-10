@@ -63,6 +63,7 @@ public final class IOSDriver: BombadilDriver {
     private var lastObservationStarted: UInt64 = 0
     private var actionAttempted = false
     private var actionError: String?
+    private var lastAppState: JSONValue = .null
     private var stepIndex = 0
     private var lastStepFinishedNs: UInt64 = 0
     private var lastApplyFinishedNs: UInt64 = 0
@@ -282,7 +283,7 @@ public final class IOSDriver: BombadilDriver {
             if canReuseLastTree, let lastTree {
                 lastTreeChanged = false
                 stateMetadata.settled = lastSettled
-                return ["tree": lastTree, "actionError": .string(actionError)]
+                return ["tree": lastTree, "actionError": .string(actionError), "appState": lastAppState]
             }
         }
         let observeStart = configuration.profile ? DispatchTime.now().uptimeNanoseconds : 0
@@ -304,6 +305,7 @@ public final class IOSDriver: BombadilDriver {
         screencast = nil
         simulatorHID = nil
         lastTree = nil
+        lastAppState = .null
         lastTreeChanged = true
         lastSettled = false
         defer {
@@ -443,7 +445,7 @@ public final class IOSDriver: BombadilDriver {
                 if configuration.profile { cmpNs += DispatchTime.now().uptimeNanoseconds - cLast }
                 lastTreeChanged = changed
                 lastTree = tree
-                return ["tree": tree, "actionError": actionError.map(JSONValue.string) ?? .null]
+                return ["tree": tree, "actionError": actionError.map(JSONValue.string) ?? .null, "appState": try readAppState()]
             }
         }
 
@@ -475,11 +477,38 @@ public final class IOSDriver: BombadilDriver {
         if configuration.profile { cmpNs += DispatchTime.now().uptimeNanoseconds - cLast }
         lastTreeChanged = changed
         lastTree = tree
-        return ["tree": tree, "actionError": actionError.map(JSONValue.string) ?? .null]
+        return ["tree": tree, "actionError": actionError.map(JSONValue.string) ?? .null, "appState": try readAppState()]
+    }
+
+    /// The target app's XCUIApplication state, which tells a crash
+    /// (`notRunning`) apart from the app merely leaving the foreground.
+    private func readAppState() throws -> JSONValue {
+        let reply = try request("POST", route("wda/apps/state"), body: ["bundleId": .string(configuration.bundleIdentifier)])
+        let names = [0: "unknown", 1: "notRunning", 2: "runningBackgroundSuspended", 3: "runningBackground", 4: "runningForeground"]
+        guard case .int(let code) = reply, let name = names[code] else {
+            throw Failure.backend("WebDriverAgent returned no app state")
+        }
+        lastAppState = .string(name)
+        return lastAppState
     }
 
     private func readTree() throws -> JSONValue {
-        let tree = try request("GET", route("source"), query: sourceQuery)
+        // Right after the app returns to the foreground, its accessibility
+        // server can briefly be missing (kAXErrorServerNotFound). Reads are
+        // safe to repeat, so retry WDA errors a few times; transport errors
+        // still end the session.
+        var attempt = 0
+        let tree: JSONValue
+        while true {
+            do {
+                tree = try request("GET", route("source"), query: sourceQuery)
+                break
+            } catch let error as WebDriverError where attempt < 3 {
+                attempt += 1
+                log("source read failed, retrying (\(attempt)/3): \(error)")
+                Thread.sleep(forTimeInterval: 0.25)
+            }
+        }
         guard case .object = tree else { throw Failure.backend("WebDriverAgent returned no JSON hierarchy") }
         return tree
     }
@@ -556,6 +585,9 @@ public final class IOSDriver: BombadilDriver {
                     ["type": "pointerUp", "button": 0],
                 ])
             }
+        case "Activate":
+            // Brings the app to the foreground, launching it if it isn't running.
+            try mutate("wda/apps/activate", ["bundleId": .string(configuration.bundleIdentifier)])
         case "Wait":
             let milliseconds = try number("ms")
             guard (0...10_000).contains(milliseconds) else { throw Failure.malformed("wait must be between 0 and 10000 ms") }

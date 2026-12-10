@@ -15,6 +15,7 @@ final class IOSDriverTests: XCTestCase {
         var count = 0
         var matches = 1
         var failAfterTap = false
+        var appState = 4
         WebDriverProtocol.respond = { request in
             switch (request.httpMethod, request.url!.path) {
             case ("POST", "/session"): return (200, ["sessionId": "test"])
@@ -30,6 +31,10 @@ final class IOSDriverTests: XCTestCase {
             case ("POST", "/session/test/element/button/click"):
                 count += 1
                 return failAfterTap ? (500, ["error": "unknown error", "message": "reply failed after tapping"]) : (200, .null)
+            case ("POST", "/session/test/wda/apps/state"): return (200, .int(appState))
+            case ("POST", "/session/test/wda/apps/activate"):
+                appState = 4
+                return (200, .null)
             default: throw URLError(.badURL)
             }
         }
@@ -37,9 +42,10 @@ final class IOSDriverTests: XCTestCase {
         options.settleInterval = 0.001
         let driver = IOSDriver(options, session: session)
         defer { driver.stop() }
-        func state(_ value: Int, error: String? = nil) -> JSONValue {
+        func state(_ value: Int, error: String? = nil, app: String = "runningForeground") -> JSONValue {
             ["tree": ["type": "Application", "isVisible": "1", "children": [["type": "StaticText", "value": .int(value)]]],
-             "actionError": error.map(JSONValue.string) ?? .null]
+             "actionError": error.map(JSONValue.string) ?? .null,
+             "appState": .string(app)]
         }
         XCTAssertEqual(try driver.start(), state(0))
         XCTAssertTrue(driver.stateMetadata.settled)
@@ -56,6 +62,14 @@ final class IOSDriverTests: XCTestCase {
         count = 3
         XCTAssertEqual(try driver.apply(["Wait": ["ms": 0]]), state(3))
         XCTAssertNil(driver.stateMetadata.notApplied)
+        // A crash reads as notRunning, and leaving the foreground as background;
+        // Activate brings the app back.
+        appState = 1
+        XCTAssertEqual(try driver.apply(["Wait": ["ms": 0]]), state(3, app: "notRunning"))
+        appState = 3
+        XCTAssertEqual(try driver.apply(["Wait": ["ms": 0]]), state(3, app: "runningBackground"))
+        XCTAssertEqual(try driver.apply(["Activate": [:]]), state(3))
+        XCTAssertNil(driver.stateMetadata.notApplied)
 
         options.settleTimeout = 0
         let singleSnapshot = IOSDriver(options, session: session)
@@ -69,6 +83,7 @@ final class IOSDriverTests: XCTestCase {
         XCTAssertEqual(try reduced.start(), [
             "tree": ["type": "Application", "children": [["type": "StaticText", "value": 3]]],
             "actionError": .null,
+            "appState": "runningForeground",
         ])
     }
 
@@ -86,6 +101,7 @@ final class IOSDriverTests: XCTestCase {
                 snapshots += 1
                 if snapshots > 1 { Thread.sleep(forTimeInterval: 0.3) }
                 return (200, ["type": "Application"])
+            case ("POST", "/session/test/wda/apps/state"): return (200, 4)
             default: throw URLError(.badURL)
             }
         }
@@ -94,8 +110,36 @@ final class IOSDriverTests: XCTestCase {
         options.settleInterval = 0.001
         let driver = IOSDriver(options, session: session)
         defer { driver.stop() }
-        XCTAssertEqual(try driver.start(), ["tree": ["type": "Application"], "actionError": .null])
+        XCTAssertEqual(try driver.start(), ["tree": ["type": "Application"], "actionError": .null, "appState": "runningForeground"])
         XCTAssertFalse(driver.stateMetadata.settled)
+    }
+
+    func testSourceReadRetriesWhileAppAccessibilityReturns() throws {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [WebDriverProtocol.self]
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel(); WebDriverProtocol.respond = nil }
+        var failures = 2
+        WebDriverProtocol.respond = { request in
+            switch (request.httpMethod, request.url!.path) {
+            case ("POST", "/session"): return (200, ["sessionId": "test"])
+            case ("POST", "/session/test/appium/settings"), ("DELETE", "/session/test"): return (200, .null)
+            case ("GET", "/session/test/source"):
+                guard failures == 0 else {
+                    failures -= 1
+                    return (404, ["error": "stale element reference", "message": "Error getting main window kAXErrorServerNotFound"])
+                }
+                return (200, ["type": "Application"])
+            case ("POST", "/session/test/wda/apps/state"): return (200, 4)
+            default: throw URLError(.badURL)
+            }
+        }
+        var options = IOSConfiguration(serverURL: URL(string: "http://wda.test")!, bundleIdentifier: "example.app")
+        options.settleTimeout = 0
+        let driver = IOSDriver(options, session: session)
+        defer { driver.stop() }
+        XCTAssertEqual(try driver.start(), ["tree": ["type": "Application"], "actionError": .null, "appState": "runningForeground"])
+        XCTAssertEqual(failures, 0)
     }
 
     func testCoordinateGesturesUseW3CActionsAndSkipRedundantTypeClick() throws {
@@ -112,6 +156,7 @@ final class IOSDriverTests: XCTestCase {
             case ("POST", "/session"): return (200, ["sessionId": "test"])
             case ("POST", "/session/test/appium/settings"), ("DELETE", "/session/test"): return (200, .null)
             case ("GET", "/session/test/source"): return (200, ["type": "Application"])
+            case ("POST", "/session/test/wda/apps/state"): return (200, 4)
             case ("POST", "/session/test/actions"), ("POST", "/session/test/wda/swipe"): return (200, .null)
             case ("POST", "/session/test/elements"):
                 return (200, [["element-6066-11e4-a52e-4f735466cecf": "field"]])
@@ -179,6 +224,7 @@ final class IOSDriverTests: XCTestCase {
             case ("POST", "/session"): return (200, ["sessionId": "test"])
             case ("POST", "/session/test/appium/settings"), ("DELETE", "/session/test"): return (200, .null)
             case ("GET", "/session/test/source"): return (200, ["type": "Application"])
+            case ("POST", "/session/test/wda/apps/state"): return (200, 4)
             case ("GET", "/session/test/screenshot"): return (200, .string(fakePNG.base64EncodedString()))
             default: throw URLError(.badURL)
             }
@@ -246,6 +292,7 @@ final class IOSDriverTests: XCTestCase {
                 let query = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)!.queryItems ?? []
                 seenSourceQueries.append(query.first { $0.name == "excluded_attributes" }?.value ?? "")
                 return (200, ["type": "Application"])
+            case ("POST", "/session/test/wda/apps/state"): return (200, 4)
             default: throw URLError(.badURL)
             }
         }
@@ -282,6 +329,7 @@ final class IOSDriverTests: XCTestCase {
             case ("GET", "/session/test/source"):
                 sourceReads += 1
                 return (200, ["type": "Application", "version": .int(version)])
+            case ("POST", "/session/test/wda/apps/state"): return (200, 4)
             case ("POST", "/session/test/elements"):
                 if let elementsError { return elementsError }
                 return (200, [])
@@ -292,19 +340,19 @@ final class IOSDriverTests: XCTestCase {
         options.settleTimeout = 0
         let driver = IOSDriver(options, session: session)
         defer { driver.stop() }
-        XCTAssertEqual(try driver.start(), ["tree": ["type": "Application", "version": 0], "actionError": .null])
+        XCTAssertEqual(try driver.start(), ["tree": ["type": "Application", "version": 0], "actionError": .null, "appState": "runningForeground"])
         XCTAssertEqual(sourceReads, 1)
 
         // Malformed/unknown action reuses lastTree without an extra GET /source.
         version = 1
         let malformedState = try driver.apply(["UnknownAction": [:]])
-        XCTAssertEqual(malformedState, ["tree": ["type": "Application", "version": 0], "actionError": "unknown action UnknownAction"])
+        XCTAssertEqual(malformedState, ["tree": ["type": "Application", "version": 0], "actionError": "unknown action UnknownAction", "appState": "runningForeground"])
         XCTAssertNotNil(driver.stateMetadata.notApplied)
         XCTAssertEqual(sourceReads, 1)
 
         // Missing selector (0 matches) sets notApplied AND re-reads fresh state (version 1).
         let missState = try driver.apply(["Tap": ["name": "gone"]])
-        XCTAssertEqual(missState, ["tree": ["type": "Application", "version": 1], "actionError": "selector matched 0 elements; expected exactly one"])
+        XCTAssertEqual(missState, ["tree": ["type": "Application", "version": 1], "actionError": "selector matched 0 elements; expected exactly one", "appState": "runningForeground"])
         XCTAssertNotNil(driver.stateMetadata.notApplied)
         XCTAssertEqual(sourceReads, 2)
 
@@ -312,7 +360,7 @@ final class IOSDriverTests: XCTestCase {
         version = 2
         elementsError = (404, ["error": "no such element", "message": "element disappeared"])
         let wdaMissState = try driver.apply(["Tap": ["name": "gone"]])
-        XCTAssertEqual(wdaMissState, ["tree": ["type": "Application", "version": 2], "actionError": "element disappeared"])
+        XCTAssertEqual(wdaMissState, ["tree": ["type": "Application", "version": 2], "actionError": "element disappeared", "appState": "runningForeground"])
         XCTAssertEqual(driver.stateMetadata.notApplied, "element disappeared")
         XCTAssertEqual(sourceReads, 3)
     }
