@@ -251,6 +251,7 @@ final class IOSDriverTests: XCTestCase {
         }
         var defaults = IOSConfiguration(serverURL: URL(string: "http://wda.test")!, bundleIdentifier: "example.app")
         defaults.settleTimeout = 0
+        XCTAssertFalse(defaults.simulatorHID, "SimulatorHID must be opt-in (default off)")
         let defaultDriver = IOSDriver(defaults, session: session)
         defer { defaultDriver.stop() }
         _ = try defaultDriver.start()

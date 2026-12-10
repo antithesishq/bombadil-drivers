@@ -22,6 +22,11 @@ public struct IOSConfiguration {
     /// because querying custom actions adds ~80 ms per snapshot).
     public var includeCustomActions = false
     public var screenshots = false
+    /// Opt-in direct SimulatorKit IndigoHID input for coordinate gestures
+    /// (`Tap(x,y)`, `Drag`, `Swipe`) on a local booted iOS Simulator.
+    /// Default `false` (pure WDA HTTP).
+    public var simulatorHID = false
+    public var simulatorUDID: String? = nil
     /// Optional WDA `defaultAlertAction` (`"accept"` or `"dismiss"`) to
     /// automatically clear blocking OS permission sheets / system alerts.
     public var autoDismissAlerts: String? = nil
@@ -51,6 +56,7 @@ public final class IOSDriver: BombadilDriver {
     private let sourceQuery: [URLQueryItem]
     private var sessionID: String?
     private var screencast: MJPEGScreencast?
+    private var simulatorHID: SimulatorHIDClient?
     private var lastTree: JSONValue?
     private var lastTreeChanged = true
     private var lastSettled = false
@@ -211,6 +217,14 @@ public final class IOSDriver: BombadilDriver {
             stream.start()
             screencast = stream
         }
+        if configuration.simulatorHID {
+            let hidStart = configuration.profile ? DispatchTime.now().uptimeNanoseconds : 0
+            simulatorHID = SimulatorHIDClient(udid: configuration.simulatorUDID)
+            simulatorHID?.profileEnabled = configuration.profile
+            if let simulatorHID, configuration.profile {
+                profile("hid_init", since: hidStart, details: "step=0 udid=\(simulatorHID.udid)")
+            }
+        }
         return try observedState()
     }
 
@@ -288,6 +302,7 @@ public final class IOSDriver: BombadilDriver {
         }
         screencast?.stop()
         screencast = nil
+        simulatorHID = nil
         lastTree = nil
         lastTreeChanged = true
         lastSettled = false
@@ -492,11 +507,15 @@ public final class IOSDriver: BombadilDriver {
             if fields["x"] != nil || fields["y"] != nil {
                 let x = try number("x")
                 let y = try number("y")
-                try performTouchActions([
-                    ["type": "pointerMove", "duration": 0, "x": .int(Int(x.rounded())), "y": .int(Int(y.rounded()))],
-                    ["type": "pointerDown", "button": 0],
-                    ["type": "pointerUp", "button": 0],
-                ])
+                if let simulatorHID {
+                    try performHID("tap") { try simulatorHID.tap(x: x, y: y) }
+                } else {
+                    try performTouchActions([
+                        ["type": "pointerMove", "duration": 0, "x": .int(Int(x.rounded())), "y": .int(Int(y.rounded()))],
+                        ["type": "pointerDown", "button": 0],
+                        ["type": "pointerUp", "button": 0],
+                    ])
+                }
             } else {
                 try mutate("element/\(find(fields))/click", [:])
             }
@@ -511,7 +530,11 @@ public final class IOSDriver: BombadilDriver {
         case "Swipe":
             let direction = try string("direction")
             guard ["up", "down", "left", "right"].contains(direction) else { throw Failure.malformed("invalid swipe direction") }
-            try mutate("wda/swipe", ["direction": .string(direction)])
+            if let simulatorHID {
+                try performHID("swipe") { try simulatorHID.swipe(direction: direction) }
+            } else {
+                try mutate("wda/swipe", ["direction": .string(direction)])
+            }
         case "Drag":
             let fromX = try number("fromX")
             let fromY = try number("fromY")
@@ -521,12 +544,18 @@ public final class IOSDriver: BombadilDriver {
             guard (0...10).contains(duration) else {
                 throw Failure.malformed("drag press duration must be between 0 and 10 seconds")
             }
-            try performTouchActions([
-                ["type": "pointerMove", "duration": 0, "x": .int(Int(fromX.rounded())), "y": .int(Int(fromY.rounded()))],
-                ["type": "pointerDown", "button": 0],
-                ["type": "pointerMove", "duration": .int(Int((duration * 1000).rounded())), "x": .int(Int(toX.rounded())), "y": .int(Int(toY.rounded()))],
-                ["type": "pointerUp", "button": 0],
-            ])
+            if let simulatorHID {
+                try performHID("drag") {
+                    try simulatorHID.drag(fromX: fromX, fromY: fromY, toX: toX, toY: toY, duration: duration)
+                }
+            } else {
+                try performTouchActions([
+                    ["type": "pointerMove", "duration": 0, "x": .int(Int(fromX.rounded())), "y": .int(Int(fromY.rounded()))],
+                    ["type": "pointerDown", "button": 0],
+                    ["type": "pointerMove", "duration": .int(Int((duration * 1000).rounded())), "x": .int(Int(toX.rounded())), "y": .int(Int(toY.rounded()))],
+                    ["type": "pointerUp", "button": 0],
+                ])
+            }
         case "Wait":
             let milliseconds = try number("ms")
             guard (0...10_000).contains(milliseconds) else { throw Failure.malformed("wait must be between 0 and 10000 ms") }
@@ -542,6 +571,26 @@ public final class IOSDriver: BombadilDriver {
             "parameters": ["pointerType": "touch"],
             "actions": .array(steps),
         ]]])
+    }
+
+    private func performHID(_ kind: String, _ body: () throws -> Void) throws {
+        let started = configuration.profile ? DispatchTime.now().uptimeNanoseconds : 0
+        if configuration.profile { simulatorHID?.resetStats() }
+        defer {
+            if configuration.profile {
+                let s = simulatorHID?.stats ?? HIDProfileStats()
+                let buildMs = Double(s.buildNs) / 1_000_000
+                let sendMs = Double(s.sendNs) / 1_000_000
+                let sleepMs = Double(s.sleepNs) / 1_000_000
+                profile(
+                    "hid",
+                    since: started,
+                    details: "step=\(stepIndex) kind=\(kind) build_ms=\(fmt(buildMs)) send_ms=\(fmt(sendMs)) sleep_ms=\(fmt(sleepMs)) msgs=\(s.msgCount) skipped=\(s.skippedCount)"
+                )
+            }
+        }
+        actionAttempted = true
+        try body()
     }
 
     private func find(_ fields: [String: JSONValue]) throws -> String {

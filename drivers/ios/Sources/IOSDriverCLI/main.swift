@@ -15,6 +15,9 @@ let usage = """
       --stall-timeout-ms N   Bombadil response timeout (90000)
       --exclude-attributes LIST omit comma-separated visible,accessible,nativeAccessibilityElement,customActions,hittable,focused,traits,nativeFrame (customActions excluded by default)
       --include-custom-actions  include customActions in WDA page source snapshots
+      --simulator-hid       opt-in direct SimulatorKit IndigoHID input for coordinate Tap/Drag/Swipe (default: off)
+      --no-simulator-hid    disable SimulatorKit IndigoHID and use WDA HTTP for all gestures (default)
+      --simulator-udid UUID target Simulator UDID for IndigoHID input
       --auto-dismiss-alerts [accept|dismiss] configure WDA defaultAlertAction for system alerts
       --screenshots         include device screenshots (may show system UI)
       --profile             log HTTP and action timings to stderr
@@ -59,6 +62,9 @@ while let argument = arguments.popFirst() {
         }
         configuration.excludedAttributes = names
     case "--include-custom-actions": configuration.includeCustomActions = true
+    case "--simulator-hid": configuration.simulatorHID = true
+    case "--no-simulator-hid": configuration.simulatorHID = false
+    case "--simulator-udid": configuration.simulatorUDID = value(argument)
     case "--auto-dismiss-alerts":
         if let next = arguments.first, ["accept", "dismiss"].contains(next) {
             configuration.autoDismissAlerts = arguments.popFirst()

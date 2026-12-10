@@ -28,16 +28,30 @@ falling back to the label when the identifier is empty.
 Coordinates are screen points, not pixels.
 State contains WDA's JSON `tree` and an optional `actionError`.
 
-WDA idle/cool-off waits are disabled. Bombadil instead compares snapshots;
-this proves only observed UI stability. `--settle-timeout-ms 0` takes one
-snapshot and reports `settled: false`. No per-node HTTP reads or XPath are
-used. `--profile` separates HTTP and full-action costs. Screenshots are
-opt-in, show the device screen, and are not atomic with the hierarchy.
-Timeouts end the session; potentially applied actions are never retried.
+WDA idle/cool-off waits are disabled. When `--screenshots` is enabled and WDA's
+MJPEG stream is healthy, settling waits for visual quietness over the MJPEG
+stream (default `--settle-interval-ms 30`) and takes a single `GET /source`
+snapshot; otherwise Bombadil compares snapshots. `--settle-timeout-ms 0` takes
+one snapshot and reports `settled: false`. No per-node HTTP reads or XPath are
+used. `--profile` separates HTTP, HID, settle, screenshot, and full-action
+costs. Screenshots are opt-in (`--screenshots`), stream JPEG frames from WDA's
+MJPEG server (`--mjpeg-url`, default port 9100) with HTTP PNG fallback, show
+the device screen, and are not atomic with the hierarchy. Timeouts end the
+session; potentially applied actions are never retried.
 
-Full attribute capture is the default. If a specification does not need them,
-`--exclude-attributes visible,accessible,nativeAccessibilityElement` omits
-`isVisible`, `isAccessible`, and `isNativeAccessibilityElement` from every node.
-This also excludes them from stability comparisons; properties cannot check
-those fields. Excluding only `visible` is also supported. Use `--profile` to
-measure the capture cost for your app before reducing attribute coverage.
+By default, all actions go strictly over WDA HTTP. For local booted iOS
+Simulators, `--simulator-hid` (opt-in, default off, optional
+`--simulator-udid`) accelerates coordinate gestures (`Tap(x,y)`, `Drag`, `Swipe`)
+via `SimulatorKit` `IndigoHID` input with automatic WDA fallback; selector taps
+and `TypeText` always use WDA HTTP. Pass
+`--auto-dismiss-alerts [accept|dismiss]` to configure WDA's
+`defaultAlertAction` for blocking system alerts.
+
+`customActions` is excluded by default (pass `--include-custom-actions` to
+restore it) because querying it adds ~80 ms per snapshot. If a specification
+does not need other attributes, `--exclude-attributes` additionally omits
+comma-separated `visible`, `accessible`, `nativeAccessibilityElement`,
+`customActions`, `hittable`, `focused`, `traits`, and `nativeFrame` from every
+node. This also excludes them from stability comparisons; properties cannot
+check those fields. Use `--profile` to measure the capture cost for your app
+before reducing attribute coverage.
