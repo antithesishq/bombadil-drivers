@@ -72,7 +72,9 @@ impl Qmp {
         loop {
             let m = self.read()?;
             if m.get("event").is_some() {
-                ensure!(self.events.len() < 256, "QMP event overflow");
+                if self.events.len() >= 256 {
+                    self.events.remove(0);
+                }
                 self.events.push(m);
             } else if let Some(e) = m.get("error") {
                 bail!("QMP {cmd}: {e}");
@@ -166,7 +168,10 @@ impl VmBackend {
             Some(q) => match q.cmd("query-status") {
                 Ok(v) => {
                     self.st.events.append(&mut q.events);
-                    ensure!(self.st.events.len() <= 256, "event overflow");
+                    if self.st.events.len() > 256 {
+                        let drop_n = self.st.events.len() - 256;
+                        self.st.events.drain(..drop_n);
+                    }
                     match v["status"].as_str() {
                         Some("running") => Ps::Running,
                         Some("suspended") => Ps::Suspended,
@@ -261,13 +266,22 @@ impl VmBackend {
         {
             ensure!(id.vm_uuid.eq_ignore_ascii_case(&self.cfg.uuid), "UUID");
             let req = Req::Launch(self.app.clone(), self.logs.clone());
-            if self.prev_boot.as_ref().is_none_or(|b| b != &id.boot_id)
-                && a.call::<()>(req).is_ok()
-            {
-                self.st.boot_id = Some(id.boot_id);
-                self.st.application_generation += 1;
-                self.st.agent_connected = true;
-                (self.agent, self.reconnect) = (Some(a), false);
+            if self.prev_boot.as_ref().is_none_or(|b| b != &id.boot_id) {
+                match a.call::<()>(req) {
+                    Ok(()) => {
+                        self.st.boot_id = Some(id.boot_id);
+                        self.st.application_generation += 1;
+                        self.st.agent_connected = true;
+                        (self.agent, self.reconnect) = (Some(a), false);
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "[bombadil-linux] guest launch failed ({e:#})"
+                        );
+                        self.st.fault =
+                            Some(format!("guest launch failed: {e:#}"));
+                    }
+                }
             }
         }
         Ok(())
@@ -317,6 +331,12 @@ impl VmBackend {
         if matches!(op, Lc::PowerOff | Lc::Shutdown | Lc::Reset | Lc::Reboot) {
             self.agent = None;
         }
+        if matches!(op, Lc::PowerOn | Lc::Reset | Lc::Reboot | Lc::PowerOff) {
+            self.st.events.clear();
+            if let Some(q) = &mut self.qmp {
+                q.events.clear();
+            }
+        }
         if matches!(op, Lc::PowerOn | Lc::Reset | Lc::Reboot) {
             (self.reconnect, self.prev_boot) = (true, self.st.boot_id.clone());
         }
@@ -356,7 +376,9 @@ impl Backend for VmBackend {
             self.st.fault = Some(format!("{e:#}"));
             self.st.agent_connected = false;
         }
-        Ok(Some(self.st.clone()))
+        let snap = self.st.clone();
+        self.st.events.clear();
+        Ok(Some(snap))
     }
     fn lifecycle(&mut self, a: &LifecycleAction) -> Result<()> {
         a.validate()?;

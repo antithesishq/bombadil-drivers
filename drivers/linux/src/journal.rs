@@ -111,7 +111,7 @@ pub struct LogBatch {
 
 pub struct Journal {
     rt: Runtime,
-    queries: Vec<(LogOptions, String)>,
+    queries: Vec<(LogOptions, Option<String>)>,
 }
 
 impl Journal {
@@ -132,8 +132,7 @@ impl Journal {
             let cur = rows
                 .last()
                 .and_then(|r| r.get("__CURSOR").and_then(Value::as_str))
-                .context("no cursor")?
-                .to_string();
+                .map(str::to_string);
             j.queries.push((o, cur));
         }
         Ok(Some(j))
@@ -172,10 +171,16 @@ impl Journal {
                     "journal collection overflow"
                 );
                 ensure!(err.len() <= 65536, "journal diagnostic overflow");
+                let err_txt = String::from_utf8_lossy(&err);
+                let real_err: Vec<&str> = err_txt
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty() && !l.starts_with("Hint:"))
+                    .collect();
                 ensure!(
-                    ch.wait().await?.success() && err.is_empty(),
+                    ch.wait().await?.success() && real_err.is_empty(),
                     "journalctl incomplete access: {}",
-                    String::from_utf8_lossy(&err)
+                    real_err.join("; ")
                 );
                 out.split(|b| *b == b'\n')
                     .filter(|l| !l.is_empty())
@@ -192,21 +197,27 @@ impl Journal {
 
     pub fn poll(&mut self) -> Result<Vec<LogBatch>> {
         let mut batches = Vec::with_capacity(self.queries.len());
+        let mut next_cursors = Vec::with_capacity(self.queries.len());
         for (opt, cur) in &self.queries {
-            let anc = self
-                .read(opt, &[format!("--cursor={cur}"), "--lines=+1".into()])?;
-            let head = anc
-                .first()
-                .and_then(|r| r.get("__CURSOR").and_then(Value::as_str));
-            ensure!(head == Some(cur), "journal cursor was lost");
             let p = opt.level as u8;
             let lo = if opt.exact { p } else { 0 };
-            let mut args = vec![
-                format!("--after-cursor={cur}"),
+            let mut args = Vec::new();
+            if let Some(cur) = cur {
+                let anc = self.read(
+                    opt,
+                    &[format!("--cursor={cur}"), "--lines=+1".into()],
+                )?;
+                let head = anc
+                    .first()
+                    .and_then(|r| r.get("__CURSOR").and_then(Value::as_str));
+                ensure!(head == Some(cur.as_str()), "journal cursor was lost");
+                args.push(format!("--after-cursor={cur}"));
+            }
+            args.extend([
                 format!("--lines=+{}", MAX_ENTRIES + 1),
                 format!("--priority={lo}..{p}"),
                 "--".into(),
-            ];
+            ]);
             args.extend(opt.matches()?);
             let rows = self.read(opt, &args)?;
             ensure!(rows.len() <= MAX_ENTRIES, "journal entry limit exceeded");
@@ -231,13 +242,16 @@ impl Journal {
                     fields,
                 });
             }
-            let cursor = entries
+            let next_cur = entries
                 .last()
-                .map_or_else(|| cur.clone(), |e| e.cursor.clone());
+                .map(|e| e.cursor.clone())
+                .or_else(|| cur.clone());
+            let cursor = next_cur.clone().unwrap_or_default();
+            next_cursors.push(next_cur);
             batches.push(LogBatch { cursor, entries });
         }
-        for ((_, cur), b) in self.queries.iter_mut().zip(&batches) {
-            cur.clone_from(&b.cursor);
+        for ((_, cur), next) in self.queries.iter_mut().zip(next_cursors) {
+            *cur = next;
         }
         Ok(batches)
     }

@@ -82,6 +82,9 @@ fn read_stat(
     buf: &mut [u8; 1024],
 ) -> Result<(u32, u32, String, u64, String)> {
     let n = File::open(p).and_then(|mut f| f.read(buf))?;
+    if n == 0 {
+        return Err(io::Error::from(io::ErrorKind::NotFound).into());
+    }
     parse_stat(&String::from_utf8_lossy(&buf[..n]))
 }
 
@@ -96,13 +99,21 @@ fn read_cmd(p: &Path, buf: &mut Vec<u8>) -> Result<Option<String>> {
         }
         Err(e) => return Err(e.into()),
     }
-    ensure!(buf.len() <= MAX_CMD, "command too large");
+    if buf.len() > MAX_CMD {
+        buf.truncate(MAX_CMD);
+    }
     if buf.last() == Some(&0) {
         buf.pop();
     }
     buf.iter_mut().filter(|b| **b == 0).for_each(|b| *b = b' ');
-    let cmd = String::from_utf8_lossy(buf).into_owned();
-    ensure!(cmd.len() <= MAX_CMD, "command too large");
+    let mut cmd = String::from_utf8_lossy(buf).into_owned();
+    if cmd.len() > MAX_CMD {
+        let mut end = MAX_CMD;
+        while end > 0 && !cmd.is_char_boundary(end) {
+            end -= 1;
+        }
+        cmd.truncate(end);
+    }
     Ok(Some(cmd))
 }
 
@@ -159,7 +170,7 @@ pub fn snapshot() -> Result<Vec<ProcessInfo>> {
 
 pub fn belongs_to_tree(mut cur: u32, root: u32) -> bool {
     let mut buf = [0u8; 1024];
-    for _ in 0..9 {
+    for _ in 0..32 {
         if cur == root {
             return true;
         }
@@ -235,9 +246,10 @@ mod tests {
         }
         fs::write(&p, vec![b'a'; MAX_CMD]).unwrap();
         assert_eq!(read_cmd(&p, &mut buf).unwrap().unwrap().len(), MAX_CMD);
-        for bad in [vec![b'a'; MAX_CMD + 1], vec![0xff; MAX_CMD]] {
-            fs::write(&p, bad).unwrap();
-            assert!(read_cmd(&p, &mut buf).is_err());
+        for big in [vec![b'a'; MAX_CMD + 1], vec![0xff; MAX_CMD]] {
+            fs::write(&p, big).unwrap();
+            let got = read_cmd(&p, &mut buf).unwrap().unwrap();
+            assert!(got.len() <= MAX_CMD);
         }
     }
 
