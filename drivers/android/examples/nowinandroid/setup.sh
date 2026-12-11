@@ -37,15 +37,13 @@ if [[ $(git -C "$NIA_DIR" rev-parse HEAD) != "$NIA_COMMIT" ]]; then
   git -C "$NIA_DIR" checkout --detach "$NIA_COMMIT"
 fi
 
-if [[ ! -f $NIA_APK || -n $(find "$NIA_DIR" "$here/agent-keep.pro" -newer "$NIA_APK" \( -name '*.kt' -o -name '*.pro' \) -not -path '*/build/*' -print -quit) ]]; then
+if [[ ! -f $NIA_APK || -n $(find "$NIA_DIR" -newer "$NIA_APK" -name '*.kt' -not -path '*/build/*' -print -quit) ]]; then
   # Nixpkgs' Gradle is older than the 9.x that nowinandroid's AGP needs,
   # so use its wrapper (with the dev shell's JDK and Android SDK).
-  (cd "$NIA_DIR" && ./gradlew --console=plain --init-script "$here/agent-keep.init.gradle" "$NIA_TASK")
+  (cd "$NIA_DIR" && ./gradlew --console=plain "$NIA_TASK")
 fi
 
-(cd "$repo" && gradle --console=plain -q installDist agentDex)
-# The agent runs inside the app, so it must carry the app's signature.
-"$repo/android-agent/package.sh" "$repo/build/agent/dex" "$NIA_PACKAGE" "$NIA_KEYSTORE" "$NIA_AGENT"
+(cd "$repo" && gradle --console=plain -q installDist)
 
 mkdir -p "$ANDROID_AVD_HOME"
 if [[ ! -d $ANDROID_AVD_HOME/$AVD_NAME.avd ]]; then

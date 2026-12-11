@@ -15,471 +15,314 @@ import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction
 import android.view.accessibility.AccessibilityNodeProvider
 import android.view.inspector.WindowInspector
+import android.webkit.WebView
 import me.uzaaft.bombadil.helper.Tree
 import java.lang.ref.WeakReference
+import java.util.concurrent.ConcurrentHashMap
+import kotlin.math.abs
+import kotlin.math.roundToInt
 
-/**
- * Framework-independent in-process OS accessibility tree extractor and action
- * dispatcher across Views, Jetpack Compose, Flutter, React Native, and WebView:
- *   - Enumerates all app windows in Z-order via public API 29+
- *     [WindowInspector.getGlobalWindowViews].
- *   - Walks regular [View]/[ViewGroup] hierarchies directly via
- *     [View.createAccessibilityNodeInfo] and virtual subtrees directly via
- *     [View.getAccessibilityNodeProvider] ->
- *     [AccessibilityNodeProvider.createAccessibilityNodeInfo] (direct
- *     in-process traversal with zero Binder IPC and no persistent accessibility
- *     connection state slowing down frames).
- *   - Dispatches actions directly via [View.performAccessibilityAction] /
- *     [AccessibilityNodeProvider.performAction].
- *   - Uses shared [Tree] so node IDs and JSON schema match `Helper.tree()`.
- *
- * Strictly main-thread only.
- */
+/** Framework-independent in-process accessibility tree extractor & action dispatcher (main thread only). */
 internal object InProcessTree {
     private const val TAG = "BombadilJvmti"
-    private const val MAX_TREE_DEPTH = 64
-    private val SYSTEM_BAR_BACKGROUNDS = setOf(
-        android.R.id.statusBarBackground,
-        android.R.id.navigationBarBackground,
-    )
+    private const val MAX_TREE_DEPTH = 128
+    private val SYSTEM_BAR_BACKGROUNDS = setOf(android.R.id.statusBarBackground, android.R.id.navigationBarBackground)
 
-    data class Snapshot(
-        val stateJson: String,
-        val buildMs: Long,
-        val hasExternalSurface: Boolean,
-    )
+    private class TraversalFallbackException(msg: String) : RuntimeException(msg)
+    private class WalkState(var truncated: Boolean = false)
 
-    data class ActOutcome(
-        val done: Boolean,
-        val fallback: Boolean = false,
-        val fallbackTap: Boolean = false,
-        val reason: String? = null,
-    )
+    data class Snapshot(val stateJson: String, val buildMs: Long, val hasExternalSurface: Boolean)
+    data class ActOutcome(val done: Boolean, val fallback: Boolean = false, val fallbackTap: Boolean = false, val reason: String? = null)
 
-    private sealed class NodeHandle {
-        abstract val rootViewRef: WeakReference<View>
+    private sealed class NodeHandle(val rootViewRef: WeakReference<View>) {
         abstract fun freshInfo(): AccessibilityNodeInfo?
         abstract fun perform(actionId: Int, args: Bundle? = null): Boolean
 
-        class RealView(
-            val viewRef: WeakReference<View>,
-            override val rootViewRef: WeakReference<View>,
-        ) : NodeHandle() {
-            override fun freshInfo(): AccessibilityNodeInfo? {
-                val v = viewRef.get() ?: return null
-                if (!v.isAttachedToWindow || !v.isShown) return null
-                return runCatching { v.createAccessibilityNodeInfo() }.getOrNull()
-            }
-
-            override fun perform(actionId: Int, args: Bundle?): Boolean {
-                val v = viewRef.get() ?: return false
-                if (!v.isAttachedToWindow || !v.isShown) return false
-                return runCatching { v.performAccessibilityAction(actionId, args) }.getOrDefault(false)
-            }
+        class RealView(val viewRef: WeakReference<View>, rootViewRef: WeakReference<View>) : NodeHandle(rootViewRef) {
+            private fun live() = viewRef.get()?.takeIf { it.isAttachedToWindow && it.isShown }
+            override fun freshInfo() = live()?.let { runCatching { it.createAccessibilityNodeInfo() }.getOrNull() }
+            override fun perform(actionId: Int, args: Bundle?) = live()?.let { runCatching { it.performAccessibilityAction(actionId, args) }.getOrDefault(false) } ?: false
         }
 
         class Virtual(
-            val hostViewRef: WeakReference<View>,
-            val providerRef: WeakReference<AccessibilityNodeProvider>,
-            val virtualId: Int,
-            override val rootViewRef: WeakReference<View>,
-        ) : NodeHandle() {
-            override fun freshInfo(): AccessibilityNodeInfo? {
-                val host = hostViewRef.get() ?: return null
-                if (!host.isAttachedToWindow || !host.isShown) return null
-                val provider = providerRef.get() ?: host.accessibilityNodeProvider ?: return null
-                return runCatching { provider.createAccessibilityNodeInfo(virtualId) }.getOrNull()
-            }
-
-            override fun perform(actionId: Int, args: Bundle?): Boolean {
-                val host = hostViewRef.get() ?: return false
-                if (!host.isAttachedToWindow || !host.isShown) return false
-                val provider = providerRef.get() ?: host.accessibilityNodeProvider ?: return false
-                return runCatching { provider.performAction(virtualId, actionId, args) }.getOrDefault(false)
-            }
+            val hostViewRef: WeakReference<View>, val providerRef: WeakReference<AccessibilityNodeProvider>,
+            val virtualId: Int, rootViewRef: WeakReference<View>,
+        ) : NodeHandle(rootViewRef) {
+            private fun provider() = hostViewRef.get()?.takeIf { it.isAttachedToWindow && it.isShown }?.let { providerRef.get() ?: it.accessibilityNodeProvider }
+            override fun freshInfo() = provider()?.let { runCatching { it.createAccessibilityNodeInfo(virtualId) }.getOrNull() }
+            override fun perform(actionId: Int, args: Bundle?) = provider()?.let { runCatching { it.performAction(virtualId, actionId, args) }.getOrDefault(false) } ?: false
         }
     }
 
-    // Cached reflection for packed 64-bit child IDs returned by AccessibilityNodeProvider.
-    private val getChildIdMethod by lazy {
-        runCatching {
-            AccessibilityNodeInfo::class.java
-                .getDeclaredMethod("getChildId", Int::class.javaPrimitiveType!!)
-                .apply { isAccessible = true }
-        }.onFailure { Log.w(TAG, "AccessibilityNodeInfo.getChildId unavailable: ${it.message}") }.getOrNull()
-    }
+    private fun declared(cls: Class<*>, name: String, vararg types: Class<*>) =
+        runCatching { cls.getDeclaredMethod(name, *types).apply { isAccessible = true } }.getOrNull()
 
-    private val getVirtualDescendantIdMethod by lazy {
-        runCatching {
-            AccessibilityNodeInfo::class.java
-                .getDeclaredMethod("getVirtualDescendantId", Long::class.javaPrimitiveType!!)
-                .apply { isAccessible = true }
-        }.onFailure { Log.w(TAG, "AccessibilityNodeInfo.getVirtualDescendantId unavailable: ${it.message}") }.getOrNull()
+    private val getChildIdMethod by lazy { declared(AccessibilityNodeInfo::class.java, "getChildId", Int::class.javaPrimitiveType!!) }
+    private val getVirtualDescendantIdMethod by lazy { declared(AccessibilityNodeInfo::class.java, "getVirtualDescendantId", Long::class.javaPrimitiveType!!) }
+    private val getAccessibilityViewIdFromNodeIdMethod by lazy { declared(AccessibilityNodeInfo::class.java, "getAccessibilityViewId", Long::class.javaPrimitiveType!!) }
+    private val getViewAccessibilityViewIdMethod by lazy { declared(View::class.java, "getAccessibilityViewId") }
+    private val undefinedItemId by lazy {
+        runCatching { AccessibilityNodeInfo::class.java.getDeclaredField("UNDEFINED_ITEM_ID").apply { isAccessible = true }.getInt(null) }.getOrDefault(Int.MAX_VALUE)
     }
-
-    private val getAccessibilityViewIdFromNodeIdMethod by lazy {
-        runCatching {
-            AccessibilityNodeInfo::class.java
-                .getDeclaredMethod("getAccessibilityViewId", Long::class.javaPrimitiveType!!)
-                .apply { isAccessible = true }
-        }.getOrNull()
-    }
-
-    private val getViewAccessibilityViewIdMethod by lazy {
-        runCatching {
-            View::class.java
-                .getDeclaredMethod("getAccessibilityViewId")
-                .apply { isAccessible = true }
-        }.getOrNull()
-    }
-
-    private val undefinedItemId: Int by lazy {
-        runCatching {
-            AccessibilityNodeInfo::class.java
-                .getDeclaredField("UNDEFINED_ITEM_ID")
-                .apply { isAccessible = true }
-                .getInt(null)
-        }.getOrDefault(Int.MAX_VALUE)
-    }
-
-    private val canWalkProviderDirectly: Boolean
-        get() = getChildIdMethod != null && getVirtualDescendantIdMethod != null
+    private val customA11yChildrenCache = ConcurrentHashMap<Class<*>, Boolean>()
 
     private var nodeCache: Map<String, NodeHandle> = emptyMap()
 
     fun clearCacheFor(view: View) {
-        if (nodeCache.isEmpty()) return
-        nodeCache = nodeCache.filterValues { handle ->
-            val rv = handle.rootViewRef.get()
-            rv != null && rv !== view
-        }
+        if (nodeCache.isNotEmpty()) nodeCache = nodeCache.filterValues { it.rootViewRef.get().let { rv -> rv != null && rv !== view } }
     }
 
-    /**
-     * Discovers any currently visible, focused, non-finishing [Activity] from
-     * [WindowInspector.getGlobalWindowViews]. Handles the cold-start race where
-     * `MainActivity.onResume()` ran before `registerActivityLifecycleCallbacks`.
-     */
     fun discoverFocusedActivity(): Activity? {
-        val visibleTopFirst = visibleWindowsTopFirst() ?: return null
-        if (visibleTopFirst.none { it.hasWindowFocus() }) return null
-        for (view in visibleTopFirst) {
-            val act = findActivity(view)
-            if (act != null && !act.isFinishing && !act.isDestroyed) return act
-        }
-        return null
+        val visible = visibleWindowsTopFirst()?.takeIf { ws -> ws.any { it.hasWindowFocus() } } ?: return null
+        return visible.firstNotNullOfOrNull { findActivity(it)?.takeIf { a -> !a.isFinishing && !a.isDestroyed } }
     }
 
-    /**
-     * Captures the in-process accessibility tree for all visible app windows
-     * and refreshes [nodeCache] for subsequent [performAct] calls.
-     *
-     * Returns `null` (`inProcess = false`, triggering fallback to `Helper.tree()`)
-     * whenever no app activity is resumed, an activity is finishing, no app window
-     * holds input focus (system dialog / permission prompt / foreign app), or
-     * direct provider traversal is unavailable.
-     */
     fun capture(resumedActivities: Set<Activity>, defaultPackageName: String): Snapshot? {
         val start = SystemClock.uptimeMillis()
-        if (resumedActivities.isEmpty() || resumedActivities.any { it.isFinishing || it.isDestroyed }) {
-            return null
-        }
-
-        val visibleTopFirst = visibleWindowsTopFirst() ?: return null
-        val focusable = topFocusable(visibleTopFirst) ?: return null
-        // Require at least one app window to hold window focus: if a system dialog,
-        // permission prompt, or foreign app is in front, ALL app windows lose focus.
-        // Checking `any` (rather than only `focusable`) avoids spurious fallback during
-        // the ~2–5 ms handoff while focus transfers from MainActivity to a newly attached
-        // in-app Dialog (e.g. Compose Settings dialog).
-        if (visibleTopFirst.none { it.hasWindowFocus() }) {
-            return null
-        }
+        if (resumedActivities.isEmpty() || resumedActivities.any { it.isFinishing || it.isDestroyed }) return null
+        val visible = visibleWindowsTopFirst()?.takeIf { ws -> ws.any { it.hasWindowFocus() } } ?: return null
+        val focusable = visible.firstOrNull {
+            val p = it.layoutParams as? WindowManager.LayoutParams
+            p == null || (p.flags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE) == 0
+        } ?: return null
+        val actualFocused = visible.firstOrNull { it.hasWindowFocus() } ?: focusable
 
         val windows = ArrayList<Tree.Window>()
-        var activePackage: String? = null
-        var activeTitle: String? = null
-        var topActivity: Activity? = null
-        var externalSurface = false
+        var activePackage: String? = null; var activeTitle: String? = null
+        var topActivity: Activity? = null; var externalSurface = false
         val loc = IntArray(2)
 
-        for ((i, view) in visibleTopFirst.withIndex()) {
+        for ((i, view) in visible.withIndex()) {
             if (hasVisibleExternalSurface(view)) externalSurface = true
-
             val act = findActivity(view)
             if (topActivity == null && act != null) topActivity = act
-
-            val title = act?.title?.toString()?.takeIf { it.isNotEmpty() } ?: windowTitle(view)
+            val title = act?.title?.toString()?.takeIf { it.isNotEmpty() }
+                ?: (view.layoutParams as? WindowManager.LayoutParams)?.title?.toString()?.takeIf { '/' !in it } ?: ""
             val pkg = view.context?.packageName?.takeIf { it.isNotEmpty() } ?: defaultPackageName
-
             view.getLocationOnScreen(loc)
-            val window = Tree.Window()
-            window.type = "application"
-            window.packageName = pkg
-            window.title = title
-            // Mark the topmost focusable app window focused/active when focus is
-            // currently inside our app (including brief in-app Dialog focus handoff).
-            val isFocusedWindow = view.hasWindowFocus() || (view === focusable)
-            window.focused = isFocusedWindow
-            window.active = isFocusedWindow
-            window.layer = visibleTopFirst.size - i
-            window.left = loc[0]
-            window.top = loc[1]
-            window.right = loc[0] + view.width
-            window.bottom = loc[1] + view.height
-
-            val rootNode = runCatching { walkView(view, rootView = view, depth = 0) }.onFailure {
-                Log.w(TAG, "in-process view/provider traversal failed: ${it.message}")
-            }.getOrNull() ?: return null
-
-            window.root = rootNode
-            windows.add(window)
-            if (window.active && activePackage == null) {
-                activePackage = pkg
-                activeTitle = title
+            val isFocused = view === actualFocused
+            val walkState = WalkState()
+            val rootNode = try {
+                walkView(view, view, 0, walkState)
+            } catch (t: TraversalFallbackException) {
+                Log.w(TAG, "in-process capture falling back to Helper: ${t.message}")
+                return null
+            } catch (t: Throwable) {
+                Log.w(TAG, "in-process view/provider traversal failed: ${t.message}")
+                return null
+            } ?: return null
+            val scaledW = (view.width * abs(view.scaleX)).roundToInt().coerceAtLeast(0)
+            val scaledH = (view.height * abs(view.scaleY)).roundToInt().coerceAtLeast(0)
+            windows.add(Tree.Window().apply {
+                type = "application"; packageName = pkg; this.title = title; focused = isFocused; active = isFocused
+                truncated = walkState.truncated
+                layer = visible.size - i; left = loc[0]; top = loc[1]; right = loc[0] + scaledW; bottom = loc[1] + scaledH
+                root = rootNode
+            })
+            if (isFocused && activePackage == null) { activePackage = pkg; activeTitle = title }
+            val flags = (view.layoutParams as? WindowManager.LayoutParams)?.flags
+            if (flags != null && (flags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE) == 0 &&
+                ((flags and WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL) == 0 ||
+                    (flags and WindowManager.LayoutParams.FLAG_DIM_BEHIND) != 0)
+            ) {
+                break
             }
-            if (isModal(view)) break
+        }
+        if (windows.isEmpty() || activePackage == null) return null
+
+        actualFocused.rootWindowInsets?.takeIf { it.isVisible(WindowInsets.Type.ime()) }?.let { insets ->
+            val h = insets.getInsets(WindowInsets.Type.ime()).bottom
+            if (h > 0) {
+                val wm = actualFocused.context?.getSystemService(WindowManager::class.java)
+                val displayBounds = runCatching { wm?.currentWindowMetrics?.bounds }.getOrNull()
+                val dm = actualFocused.resources?.displayMetrics
+                actualFocused.getLocationOnScreen(loc)
+                val dispLeft = displayBounds?.left ?: 0
+                val dispRight = displayBounds?.right ?: dm?.widthPixels ?: (loc[0] + actualFocused.width)
+                val dispBottom = displayBounds?.bottom ?: dm?.heightPixels ?: (loc[1] + actualFocused.height)
+                windows.add(0, Tree.Window().apply {
+                    type = "inputMethod"; layer = Int.MAX_VALUE
+                    left = dispLeft; right = dispRight; bottom = dispBottom; top = (dispBottom - h).coerceAtLeast(0)
+                })
+            }
         }
 
-        if (windows.isEmpty() || activePackage == null) {
-            return null
+        val byId = Tree.build(windows).takeIf { it.isNotEmpty() } ?: return null
+        nodeCache = HashMap<String, NodeHandle>(byId.size).apply {
+            for ((id, n) in byId) (n.handle as? NodeHandle)?.let { put(id, it) }
         }
-
-        buildKeyboardWindow(focusable)?.let { windows.add(0, it) }
-
-        val byId = Tree.build(windows)
-        if (byId.isEmpty()) {
-            return null
-        }
-
-        val newCache = HashMap<String, NodeHandle>(byId.size)
-        for ((id, node) in byId) {
-            val handle = node.handle as? NodeHandle
-            if (handle != null) newCache[id] = handle
-        }
-        nodeCache = newCache
-
         val activityName = (topActivity ?: resumedActivities.lastOrNull())?.javaClass?.name
-        val stateJson = Tree.json(activePackage, activityName, activeTitle, windows)
-        val buildMs = (SystemClock.uptimeMillis() - start).coerceAtLeast(0L)
-        return Snapshot(
-            stateJson = stateJson,
-            buildMs = buildMs,
-            hasExternalSurface = externalSurface,
-        )
+        return Snapshot(Tree.json(activePackage, activityName, activeTitle, windows), (SystemClock.uptimeMillis() - start).coerceAtLeast(0L), externalSurface)
     }
 
-    /**
-     * Dispatches `click`, `longClick`, `setText`, or `scroll` directly on the
-     * cached [View] or [AccessibilityNodeProvider] virtual node in-process.
-     */
     fun performAct(
-        resumedActivities: Set<Activity>,
-        action: String,
-        nodeId: String,
-        text: String,
-        replace: Boolean,
-        direction: String,
+        resumedActivities: Set<Activity>, action: String, nodeId: String,
+        text: String, replace: Boolean, direction: String, value: Float? = null,
     ): ActOutcome {
-        if (resumedActivities.isEmpty() || resumedActivities.any { it.isFinishing || it.isDestroyed }) {
-            return ActOutcome(done = false, fallback = true, reason = "not_resumed")
-        }
-        val visibleTopFirst = visibleWindowsTopFirst()
-            ?: return ActOutcome(done = false, fallback = true, reason = "no_visible_windows")
-        if (visibleTopFirst.none { it.hasWindowFocus() }) {
-            return ActOutcome(done = false, fallback = true, reason = "unfocused")
-        }
-
-        if (nodeId.isEmpty()) {
-            return ActOutcome(done = false, fallback = true, reason = "missing_node")
-        }
-        val handle = nodeCache[nodeId]
-            ?: return ActOutcome(done = false, fallback = true, reason = "not_in_cache")
-        val rootView = handle.rootViewRef.get()
-        if (rootView == null || !isWindowVisible(rootView)) {
-            return ActOutcome(done = false, fallback = true, reason = "root_detached")
-        }
-        val info = handle.freshInfo()
-            ?: return ActOutcome(done = false, fallback = true, reason = "stale_node")
+        if (resumedActivities.isEmpty() || resumedActivities.any { it.isFinishing || it.isDestroyed }) return ActOutcome(false, fallback = true, reason = "not_resumed")
+        val visible = visibleWindowsTopFirst() ?: return ActOutcome(false, fallback = true, reason = "no_visible_windows")
+        if (visible.none { it.hasWindowFocus() }) return ActOutcome(false, fallback = true, reason = "unfocused")
+        if (nodeId.isEmpty()) return ActOutcome(false, fallback = true, reason = "missing_node")
+        val handle = nodeCache[nodeId] ?: return ActOutcome(false, fallback = true, reason = "not_in_cache")
+        if (handle.rootViewRef.get()?.let(::isWindowVisible) != true) return ActOutcome(false, fallback = true, reason = "root_detached")
+        val info = handle.freshInfo() ?: return ActOutcome(false, fallback = true, reason = "stale_node")
 
         return when (action) {
             "click" -> {
-                if (info.actionList.contains(AccessibilityAction.ACTION_CLICK) &&
-                    handle.perform(AccessibilityNodeInfo.ACTION_CLICK)
-                ) {
-                    ActOutcome(done = true)
-                } else {
-                    ActOutcome(done = false, fallbackTap = true, reason = "needs_tap")
-                }
+                if (!info.isEnabled) return ActOutcome(false, fallback = false, reason = "disabled")
+                if (AccessibilityAction.ACTION_CLICK in info.actionList && handle.perform(AccessibilityNodeInfo.ACTION_CLICK)) ActOutcome(true)
+                else ActOutcome(false, fallbackTap = true, reason = "needs_tap")
             }
-
             "longClick" -> {
-                if (info.actionList.contains(AccessibilityAction.ACTION_LONG_CLICK) &&
-                    handle.perform(AccessibilityNodeInfo.ACTION_LONG_CLICK)
-                ) {
-                    ActOutcome(done = true)
-                } else {
-                    ActOutcome(done = false, fallbackTap = true, reason = "needs_long_tap")
-                }
+                if (!info.isEnabled) return ActOutcome(false, fallback = false, reason = "disabled")
+                if (AccessibilityAction.ACTION_LONG_CLICK in info.actionList && handle.perform(AccessibilityNodeInfo.ACTION_LONG_CLICK)) ActOutcome(true)
+                else ActOutcome(false, fallbackTap = true, reason = "needs_long_tap")
             }
-
             "setText" -> {
-                if (!info.isEditable) {
-                    return ActOutcome(done = false, fallback = true, reason = "not_editable")
-                }
-                var current = info.text?.toString() ?: ""
-                if (info.isShowingHintText) current = ""
-                val nextText = if (replace) text else current + text
+                if (!info.isEditable) return ActOutcome(false, fallback = true, reason = "not_editable")
+                if (!info.isEnabled) return ActOutcome(false, fallback = false, reason = "disabled")
+                if (!info.isFocused) handle.perform(AccessibilityNodeInfo.ACTION_FOCUS)
+                val effectiveReplace = replace || info.isPassword
+                val current = if (info.isShowingHintText) "" else info.text?.toString() ?: ""
                 val args = Bundle().apply {
-                    putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, nextText)
+                    putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, if (effectiveReplace) text else current + text)
                 }
-                if (handle.perform(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) {
-                    ActOutcome(done = true)
-                } else {
-                    ActOutcome(done = false, fallback = true, reason = "set_text_failed")
-                }
+                if (handle.perform(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) ActOutcome(true) else ActOutcome(false, fallback = true, reason = "set_text_failed")
             }
-
+            "setProgress" -> {
+                if (!info.isEnabled) return ActOutcome(false, fallback = false, reason = "disabled")
+                val v = value ?: return ActOutcome(false, fallback = false, reason = "missing_value")
+                val args = Bundle().apply { putFloat(AccessibilityNodeInfo.ACTION_ARGUMENT_PROGRESS_VALUE, v) }
+                if (handle.perform(AccessibilityAction.ACTION_SET_PROGRESS.id, args)) ActOutcome(true)
+                else ActOutcome(false, fallback = true, reason = "set_progress_failed")
+            }
+            "enter" -> {
+                if (!info.isEnabled) return ActOutcome(false, fallback = false, reason = "disabled")
+                if ((AccessibilityAction.ACTION_IME_ENTER in info.actionList || info.isEditable) &&
+                    handle.perform(AccessibilityAction.ACTION_IME_ENTER.id)
+                ) ActOutcome(true)
+                else ActOutcome(false, fallback = true, reason = "needs_key_enter")
+            }
             "scroll" -> performScroll(handle, info, direction)
-
-            else -> ActOutcome(done = false, fallback = true, reason = "unsupported_action")
+            else -> ActOutcome(false, fallback = true, reason = "unsupported_action")
         }
     }
 
     private fun performScroll(handle: NodeHandle, info: AccessibilityNodeInfo, direction: String): ActOutcome {
-        val (directional, relative, oppositeDirectional, oppositeRelative) = when (direction) {
-            "down" -> listOf(
-                AccessibilityAction.ACTION_SCROLL_DOWN,
-                AccessibilityAction.ACTION_SCROLL_FORWARD,
-                AccessibilityAction.ACTION_SCROLL_UP,
-                AccessibilityAction.ACTION_SCROLL_BACKWARD,
-            )
-            "up" -> listOf(
-                AccessibilityAction.ACTION_SCROLL_UP,
-                AccessibilityAction.ACTION_SCROLL_BACKWARD,
-                AccessibilityAction.ACTION_SCROLL_DOWN,
-                AccessibilityAction.ACTION_SCROLL_FORWARD,
-            )
-            "right" -> listOf(
-                AccessibilityAction.ACTION_SCROLL_RIGHT,
-                AccessibilityAction.ACTION_SCROLL_FORWARD,
-                AccessibilityAction.ACTION_SCROLL_LEFT,
-                AccessibilityAction.ACTION_SCROLL_BACKWARD,
-            )
-            "left" -> listOf(
-                AccessibilityAction.ACTION_SCROLL_LEFT,
-                AccessibilityAction.ACTION_SCROLL_BACKWARD,
-                AccessibilityAction.ACTION_SCROLL_RIGHT,
-                AccessibilityAction.ACTION_SCROLL_FORWARD,
-            )
-            else -> return ActOutcome(done = false, fallback = true, reason = "unknown_direction")
+        val (dir, rel, oppDir, oppRel) = when (direction) {
+            "down" -> listOf(AccessibilityAction.ACTION_SCROLL_DOWN, AccessibilityAction.ACTION_SCROLL_FORWARD, AccessibilityAction.ACTION_SCROLL_UP, AccessibilityAction.ACTION_SCROLL_BACKWARD)
+            "up" -> listOf(AccessibilityAction.ACTION_SCROLL_UP, AccessibilityAction.ACTION_SCROLL_BACKWARD, AccessibilityAction.ACTION_SCROLL_DOWN, AccessibilityAction.ACTION_SCROLL_FORWARD)
+            "right" -> listOf(AccessibilityAction.ACTION_SCROLL_RIGHT, AccessibilityAction.ACTION_SCROLL_FORWARD, AccessibilityAction.ACTION_SCROLL_LEFT, AccessibilityAction.ACTION_SCROLL_BACKWARD)
+            "left" -> listOf(AccessibilityAction.ACTION_SCROLL_LEFT, AccessibilityAction.ACTION_SCROLL_BACKWARD, AccessibilityAction.ACTION_SCROLL_RIGHT, AccessibilityAction.ACTION_SCROLL_FORWARD)
+            else -> return ActOutcome(false, fallback = true, reason = "unknown_direction")
         }
         val actions = info.actionList
-        if (actions.contains(directional)) {
-            return if (handle.perform(directional.id)) {
-                ActOutcome(done = true)
-            } else {
-                ActOutcome(done = false, reason = "at the end")
-            }
+        val vertical = direction == "down" || direction == "up"
+        val hasVertical = AccessibilityAction.ACTION_SCROLL_UP in actions || AccessibilityAction.ACTION_SCROLL_DOWN in actions
+        val hasHorizontal = AccessibilityAction.ACTION_SCROLL_LEFT in actions || AccessibilityAction.ACTION_SCROLL_RIGHT in actions
+        val hasOrthogonal = if (vertical) hasHorizontal else hasVertical
+        val hasSameAxis = if (vertical) hasVertical else hasHorizontal
+
+        if (dir in actions) return if (handle.perform(dir.id)) ActOutcome(true) else ActOutcome(false, reason = "at the end")
+        if (oppDir in actions) return ActOutcome(false, reason = "at the end")
+        if (!hasOrthogonal && !hasSameAxis) {
+            if (rel in actions) return if (handle.perform(rel.id)) ActOutcome(true) else ActOutcome(false, reason = "at the end")
+            if (oppRel in actions) return ActOutcome(false, reason = "at the end")
         }
-        if (actions.contains(relative)) {
-            return if (handle.perform(relative.id)) {
-                ActOutcome(done = true)
-            } else {
-                ActOutcome(done = false, reason = "at the end")
-            }
-        }
-        if (actions.contains(oppositeDirectional) || actions.contains(oppositeRelative)) {
-            return ActOutcome(done = false, reason = "at the end")
-        }
-        return ActOutcome(done = false, fallback = true, reason = "needs_swipe")
+        return ActOutcome(false, fallback = true, reason = "needs_swipe")
     }
 
-    private fun walkView(view: View, rootView: View, depth: Int): Tree.Node? {
-        if (depth > MAX_TREE_DEPTH) return null
-        val provider = view.accessibilityNodeProvider
-        if (provider != null) {
-            if (!canWalkProviderDirectly) return null
-            val hostInfo = provider.createAccessibilityNodeInfo(AccessibilityNodeProvider.HOST_VIEW_ID)
-                ?: return null
-            val embeddedChildren = lazy(LazyThreadSafetyMode.NONE) { indexEmbeddedChildViews(view) }
-            return walkProviderNode(
-                hostView = view,
-                provider = provider,
-                virtualId = AccessibilityNodeProvider.HOST_VIEW_ID,
-                info = hostInfo,
-                rootView = rootView,
-                embeddedChildren = embeddedChildren,
-                depth = depth,
-            )
+    private fun isComposeOrWebView(view: View): Boolean {
+        val name = view.javaClass.name
+        return name.endsWith(".AndroidComposeView") || view is WebView
+    }
+
+    private fun overridesAddChildrenForAccessibility(view: ViewGroup): Boolean =
+        customA11yChildrenCache.computeIfAbsent(view.javaClass) { cls ->
+            runCatching {
+                cls.getMethod("addChildrenForAccessibility", ArrayList::class.java).declaringClass != ViewGroup::class.java
+            }.getOrDefault(false)
         }
 
+    private fun walkView(view: View, rootView: View, depth: Int, walkState: WalkState): Tree.Node? {
+        if (depth > MAX_TREE_DEPTH) {
+            walkState.truncated = true
+            return null
+        }
+        val provider = view.accessibilityNodeProvider
+        if (provider != null) {
+            if (getChildIdMethod == null || getVirtualDescendantIdMethod == null) {
+                throw TraversalFallbackException("AccessibilityNodeProvider reflection unavailable for ${view.javaClass.name}")
+            }
+            val hostInfo = provider.createAccessibilityNodeInfo(AccessibilityNodeProvider.HOST_VIEW_ID)
+                ?: throw TraversalFallbackException("createAccessibilityNodeInfo(HOST_VIEW_ID) returned null for ${view.javaClass.name}")
+            if (!hostInfo.isVisibleToUser && !view.getGlobalVisibleRect(Rect())) return null
+            val embedded = lazy(LazyThreadSafetyMode.NONE) { indexEmbeddedChildViews(view) }
+            return walkProviderNode(view, provider, AccessibilityNodeProvider.HOST_VIEW_ID, hostInfo, rootView, embedded, depth, walkState)
+        }
+        if (isComposeOrWebView(view)) {
+            throw TraversalFallbackException("${view.javaClass.name} has no AccessibilityNodeProvider")
+        }
         val info = view.createAccessibilityNodeInfo() ?: return null
-        val node = toTreeNode(
-            info = info,
-            handle = NodeHandle.RealView(WeakReference(view), WeakReference(rootView)),
-            fallbackResourceId = resourceName(view),
-        )
-        if (view is ViewGroup &&
-            view.importantForAccessibility != View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS &&
-            depth < MAX_TREE_DEPTH
-        ) {
-            for (i in 0 until view.childCount) {
-                val child = view.getChildAt(i) ?: continue
-                if (child.visibility != View.VISIBLE || child.id in SYSTEM_BAR_BACKGROUNDS) continue
-                val childNode = walkView(child, rootView, depth + 1) ?: continue
-                node.children.add(childNode)
+        val isZeroSizeGroup = view is ViewGroup && (view.width <= 0 || view.height <= 0) && view.isShown
+        if (!info.isVisibleToUser && !isZeroSizeGroup) return null
+
+        val fallbackId = if (view.id == View.NO_ID || (view.id ushr 24) == 0) "" else runCatching { view.resources.getResourceName(view.id) }.getOrDefault("")
+        val node = toTreeNode(info, NodeHandle.RealView(WeakReference(view), WeakReference(rootView)), fallbackId)
+        if (view is ViewGroup && view.importantForAccessibility != View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS) {
+            if (depth >= MAX_TREE_DEPTH) {
+                if (view.childCount > 0) walkState.truncated = true
+            } else if (overridesAddChildrenForAccessibility(view)) {
+                val a11yChildren = ArrayList<View>()
+                if (runCatching { view.addChildrenForAccessibility(a11yChildren); true }.getOrDefault(false)) {
+                    for (child in a11yChildren) {
+                        if (child.visibility == View.VISIBLE && child.id !in SYSTEM_BAR_BACKGROUNDS) {
+                            walkView(child, rootView, depth + 1, walkState)?.let(node.children::add)
+                        }
+                    }
+                } else {
+                    walkDirectChildren(view, rootView, depth, walkState, node)
+                }
+            } else {
+                walkDirectChildren(view, rootView, depth, walkState, node)
             }
         }
         return node
     }
 
-    private fun walkProviderNode(
-        hostView: View,
-        provider: AccessibilityNodeProvider,
-        virtualId: Int,
-        info: AccessibilityNodeInfo,
-        rootView: View,
-        embeddedChildren: Lazy<Map<Int, View>>,
-        depth: Int,
-    ): Tree.Node {
-        val handle = NodeHandle.Virtual(
-            hostViewRef = WeakReference(hostView),
-            providerRef = WeakReference(provider),
-            virtualId = virtualId,
-            rootViewRef = WeakReference(rootView),
-        )
-        val node = toTreeNode(info = info, handle = handle, fallbackResourceId = "")
-        if (depth >= MAX_TREE_DEPTH) return node
+    private fun walkDirectChildren(view: ViewGroup, rootView: View, depth: Int, walkState: WalkState, parent: Tree.Node) {
+        for (i in 0 until view.childCount) {
+            val child = view.getChildAt(i) ?: continue
+            if (child.visibility == View.VISIBLE &&
+                child.id !in SYSTEM_BAR_BACKGROUNDS &&
+                child.importantForAccessibility != View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+            ) {
+                walkView(child, rootView, depth + 1, walkState)?.let(parent.children::add)
+            }
+        }
+    }
 
-        val childIdFn = getChildIdMethod ?: return node
-        val virtualIdFn = getVirtualDescendantIdMethod ?: return node
+    private fun walkProviderNode(
+        hostView: View, provider: AccessibilityNodeProvider, virtualId: Int, info: AccessibilityNodeInfo,
+        rootView: View, embeddedChildren: Lazy<Map<Int, View>>, depth: Int, walkState: WalkState,
+    ): Tree.Node {
+        val node = toTreeNode(info, NodeHandle.Virtual(WeakReference(hostView), WeakReference(provider), virtualId, WeakReference(rootView)), "")
+        if (depth >= MAX_TREE_DEPTH) {
+            if (info.childCount > 0) walkState.truncated = true
+            return node
+        }
+        val childIdFn = getChildIdMethod ?: throw TraversalFallbackException("getChildId unavailable")
+        val virtualIdFn = getVirtualDescendantIdMethod ?: throw TraversalFallbackException("getVirtualDescendantId unavailable")
         val viewIdFn = getAccessibilityViewIdFromNodeIdMethod
-        val count = info.childCount
-        for (i in 0 until count) {
-            val packedId = childIdFn.invoke(info, i) as Long
-            val childVirtualId = virtualIdFn.invoke(null, packedId) as Int
-            if (childVirtualId != undefinedItemId && childVirtualId != AccessibilityNodeProvider.HOST_VIEW_ID) {
-                val childInfo = provider.createAccessibilityNodeInfo(childVirtualId) ?: continue
-                if (!childInfo.isVisibleToUser) continue
-                node.children.add(
-                    walkProviderNode(
-                        hostView = hostView,
-                        provider = provider,
-                        virtualId = childVirtualId,
-                        info = childInfo,
-                        rootView = rootView,
-                        embeddedChildren = embeddedChildren,
-                        depth = depth + 1,
-                    ),
-                )
+        for (i in 0 until info.childCount) {
+            val packed = childIdFn.invoke(info, i) as Long
+            val childVirt = virtualIdFn.invoke(null, packed) as Int
+            if (childVirt != undefinedItemId && childVirt != AccessibilityNodeProvider.HOST_VIEW_ID) {
+                val childInfo = provider.createAccessibilityNodeInfo(childVirt)?.takeIf { it.isVisibleToUser } ?: continue
+                node.children.add(walkProviderNode(hostView, provider, childVirt, childInfo, rootView, embeddedChildren, depth + 1, walkState))
             } else if (viewIdFn != null) {
-                // Embedded real View inside an AccessibilityNodeProvider (e.g. Compose AndroidView).
-                val childViewId = viewIdFn.invoke(null, packedId) as Int
-                val embedded = embeddedChildren.value[childViewId] ?: continue
-                if (embedded.visibility != View.VISIBLE) continue
-                val childNode = walkView(embedded, rootView, depth + 1) ?: continue
-                node.children.add(childNode)
+                val embedded = embeddedChildren.value[viewIdFn.invoke(null, packed) as Int]?.takeIf { it.visibility == View.VISIBLE } ?: continue
+                walkView(embedded, rootView, depth + 1, walkState)?.let(node.children::add)
             }
         }
         return node
@@ -500,61 +343,56 @@ internal object InProcessTree {
         return map
     }
 
-    private fun toTreeNode(
-        info: AccessibilityNodeInfo,
-        handle: NodeHandle,
-        fallbackResourceId: String,
-    ): Tree.Node {
-        val node = Tree.Node()
-        node.handle = handle
-        val rawResId = str(info.viewIdResourceName)
-        node.resourceId = if (rawResId.isNotEmpty()) rawResId else fallbackResourceId
-        node.className = str(info.className)
-        node.text = str(info.text)
-        node.desc = str(info.contentDescription)
-        node.clickable = info.isClickable
-        node.longClickable = info.isLongClickable
-        node.scrollable = info.isScrollable
-        node.enabled = info.isEnabled
-        node.checkable = info.isCheckable
-        node.checked = info.isChecked
-        node.selected = info.isSelected
-        node.focused = info.isFocused
-        node.editable = info.isEditable
-        if (node.editable && info.isShowingHintText) node.text = ""
-        val r = Rect()
-        info.getBoundsInScreen(r)
-        node.left = r.left
-        node.top = r.top
-        node.right = r.right
-        node.bottom = r.bottom
-        return node
+    private fun extractScrollDirs(actions: List<AccessibilityAction>): List<String> {
+        val dirs = ArrayList<String>(4)
+        if (AccessibilityAction.ACTION_SCROLL_UP in actions) dirs.add("up")
+        if (AccessibilityAction.ACTION_SCROLL_DOWN in actions) dirs.add("down")
+        if (AccessibilityAction.ACTION_SCROLL_LEFT in actions) dirs.add("left")
+        if (AccessibilityAction.ACTION_SCROLL_RIGHT in actions) dirs.add("right")
+        return dirs
     }
 
-    private fun resourceName(view: View): String {
-        if (view.id == View.NO_ID || (view.id ushr 24) == 0) return ""
-        return runCatching { view.resources.getResourceName(view.id) }.getOrDefault("")
+    private fun toTreeNode(info: AccessibilityNodeInfo, handle: NodeHandle, fallbackResourceId: String): Tree.Node {
+        val r = Rect().also { info.getBoundsInScreen(it) }
+        val actions = info.actionList
+        val dirs = extractScrollDirs(actions)
+        return Tree.Node().apply {
+            this.handle = handle
+            resourceId = (info.viewIdResourceName?.toString() ?: "").ifEmpty { fallbackResourceId }
+            className = info.className?.toString() ?: ""
+            text = info.text?.toString() ?: ""
+            desc = info.contentDescription?.toString() ?: ""
+            hint = info.hintText?.toString() ?: ""
+            error = info.error?.toString() ?: ""
+            stateDesc = info.stateDescription?.toString() ?: ""
+            clickable = info.isClickable || AccessibilityAction.ACTION_CLICK in actions
+            longClickable = info.isLongClickable || AccessibilityAction.ACTION_LONG_CLICK in actions
+            expandable = AccessibilityAction.ACTION_EXPAND in actions || AccessibilityAction.ACTION_COLLAPSE in actions
+            scrollDirs = dirs
+            scrollable = info.isScrollable || dirs.isNotEmpty() ||
+                AccessibilityAction.ACTION_SCROLL_FORWARD in actions || AccessibilityAction.ACTION_SCROLL_BACKWARD in actions
+            enabled = info.isEnabled; checkable = info.isCheckable; checked = info.isChecked
+            selected = info.isSelected; focused = info.isFocused; editable = info.isEditable
+            password = info.isPassword; inputType = info.inputType
+            range = info.rangeInfo?.let { Tree.Range(it.min, it.max, it.current) }
+            if (editable && info.isShowingHintText) text = ""
+            left = r.left; top = r.top; right = r.right; bottom = r.bottom
+        }
     }
 
-    private fun visibleWindowsTopFirst(): List<View>? {
-        val raw = runCatching { WindowInspector.getGlobalWindowViews() }.getOrNull() ?: return null
-        val visible = raw.asReversed().filter { isWindowVisible(it) }
-        return visible.takeIf { it.isNotEmpty() }
+    private fun windowZRank(v: View): Int {
+        val type = (v.layoutParams as? WindowManager.LayoutParams)?.type ?: WindowManager.LayoutParams.TYPE_BASE_APPLICATION
+        return if (type == WindowManager.LayoutParams.TYPE_APPLICATION_MEDIA) 0 else type
     }
 
-    private fun isWindowVisible(view: View): Boolean =
-        view.isAttachedToWindow && view.windowVisibility == View.VISIBLE && view.isShown &&
-            view.width > 0 && view.height > 0
+    private fun visibleWindowsTopFirst(): List<View>? =
+        runCatching { WindowInspector.getGlobalWindowViews() }.getOrNull()
+            ?.asReversed()
+            ?.filter(::isWindowVisible)
+            ?.sortedByDescending(::windowZRank)
+            ?.takeIf { it.isNotEmpty() }
 
-    private fun topFocusable(windowsTopFirst: List<View>): View? = windowsTopFirst.firstOrNull { view ->
-        val params = view.layoutParams as? WindowManager.LayoutParams
-        params == null || (params.flags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE) == 0
-    }
-
-    private fun isModal(view: View): Boolean {
-        val flags = (view.layoutParams as? WindowManager.LayoutParams)?.flags ?: return false
-        return (flags and (WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL)) == 0
-    }
+    private fun isWindowVisible(v: View) = v.isAttachedToWindow && v.windowVisibility == View.VISIBLE && v.isShown && v.width > 0 && v.height > 0
 
     private fun findActivity(view: View): Activity? {
         var ctx: Context? = view.context
@@ -564,27 +402,4 @@ internal object InProcessTree {
         }
         return null
     }
-
-    private fun windowTitle(view: View): String {
-        val raw = (view.layoutParams as? WindowManager.LayoutParams)?.title?.toString() ?: return ""
-        return if ('/' in raw) "" else raw
-    }
-
-    private fun buildKeyboardWindow(front: View): Tree.Window? {
-        val insets = front.rootWindowInsets ?: return null
-        if (!insets.isVisible(WindowInsets.Type.ime())) return null
-        val height = insets.getInsets(WindowInsets.Type.ime()).bottom
-        val loc = IntArray(2)
-        front.getLocationOnScreen(loc)
-        return Tree.Window().apply {
-            type = "inputMethod"
-            layer = Int.MAX_VALUE
-            left = loc[0]
-            right = loc[0] + front.width
-            bottom = loc[1] + front.height
-            top = bottom - height
-        }
-    }
-
-    private fun str(s: CharSequence?): String = s?.toString() ?: ""
 }

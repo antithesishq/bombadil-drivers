@@ -1,5 +1,13 @@
 package me.uzaaft.bombadil.android
 
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.doubleOrNull
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.longOrNull
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.InputStream
 import java.io.OutputStream
@@ -9,7 +17,33 @@ import java.net.Socket
 import java.nio.channels.FileChannel
 import java.nio.channels.FileLock
 import java.nio.file.StandardOpenOption
+import java.security.MessageDigest
+import java.util.Objects
 import java.util.concurrent.TimeUnit
+
+internal fun sha256Hex(bytes: ByteArray): String =
+    MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+
+internal fun isTruthyEnv(env: String?): Boolean =
+    env != null && env.trim().lowercase() in setOf("1", "true", "yes")
+
+internal fun shellSingleQuote(value: String): String = "'" + value.replace("'", "'\"'\"'") + "'"
+
+internal fun JsonObject.str(key: String): String? = (this[key] as? JsonPrimitive)?.contentOrNull
+internal fun JsonObject.int(key: String): Int? = (this[key] as? JsonPrimitive)?.intOrNull
+internal fun JsonObject.long(key: String): Long? = (this[key] as? JsonPrimitive)?.longOrNull
+internal fun JsonObject.bool(key: String): Boolean? = (this[key] as? JsonPrimitive)?.booleanOrNull
+internal fun JsonObject.dbl(key: String): Double? = (this[key] as? JsonPrimitive)?.doubleOrNull
+
+internal fun readFully(input: InputStream, dst: ByteArray, length: Int): Boolean {
+    var offset = 0
+    while (offset < length) {
+        val n = input.read(dst, offset, length - offset)
+        if (n <= 0) return false
+        offset += n
+    }
+    return true
+}
 
 /** Runs `adb` against one device. */
 class Adb(
@@ -19,11 +53,13 @@ class Adb(
         "ADB_SERVER_SOCKET", "ANDROID_ADB_SERVER_ADDRESS", "ANDROID_ADB_SERVER_PORT",
     ).none { System.getenv(it) != null }) InetSocketAddress("127.0.0.1", 5037) else null,
 ) {
-    /** Runs `adb -s <serial> <args>` and returns its stdout, failing on a nonzero exit. */
+    @Volatile private var cancelled = false
+    private var current: Process? = null
+    private var capture: Socket? = null
+
     fun run(vararg args: String, timeoutSeconds: Long = 60): String =
         read(*args, timeoutSeconds = timeoutSeconds) { it.readBytes().toString(Charsets.UTF_8) }
 
-    /** Consumes stdout while the command runs, draining any unread output before checking its exit. */
     fun <T> read(vararg args: String, timeoutSeconds: Long = 60, consume: (InputStream) -> T): T {
         val command = listOf(adb, "-s", serial) + args
         val process = synchronized(this) {
@@ -32,14 +68,11 @@ class Adb(
         }
         process.outputStream.close()
         val stderr = StringBuilder()
-        val stderrReader = Thread { stderr.append(process.errorStream.bufferedReader().readText()) }
-            .apply { start() }
+        val stderrReader = Thread { stderr.append(process.errorStream.bufferedReader().readText()) }.apply { start() }
         val stdout: T
         try {
             stdout = process.inputStream.use { input ->
-                val result = consume(input)
-                input.transferTo(OutputStream.nullOutputStream())
-                result
+                consume(input).also { input.transferTo(OutputStream.nullOutputStream()) }
             }
             check(process.waitFor(timeoutSeconds, TimeUnit.SECONDS)) {
                 "timed out after ${timeoutSeconds}s: ${command.joinToString(" ")}"
@@ -55,13 +88,10 @@ class Adb(
         return stdout
     }
 
-    /** Streams a capture directly from the running default ADB server, without a client process. */
+    /** Streams a capture directly from the default ADB server, falling back to `adb exec-out`. */
     fun <T> screencap(png: Boolean = false, consume: (InputStream) -> T): T {
-        val endpoint = server
-        if (endpoint == null) {
-            return read("exec-out", "screencap", *if (png) arrayOf("-p") else emptyArray(),
-                timeoutSeconds = 10, consume = consume)
-        }
+        fun fallback() = read("exec-out", "screencap", *if (png) arrayOf("-p") else emptyArray(), timeoutSeconds = 10, consume = consume)
+        val endpoint = server ?: return fallback()
         val socket = synchronized(this) {
             check(!cancelled) { "cancelled" }
             Socket().also { capture = it }
@@ -69,11 +99,9 @@ class Adb(
         try {
             try {
                 socket.connect(endpoint, 10_000)
-            } catch (e: ConnectException) {
-                // The CLI owns server startup/version handling. No capture has been sent yet.
+            } catch (_: ConnectException) {
                 check(!cancelled) { "cancelled" }
-                return read("exec-out", "screencap", *if (png) arrayOf("-p") else emptyArray(),
-                    timeoutSeconds = 10, consume = consume)
+                return fallback()
             }
             socket.soTimeout = 10_000
             socket.tcpNoDelay = true
@@ -97,14 +125,9 @@ class Adb(
                 return true
             }
             request("host:transport:$serial")
-            // Unlike legacy exec's raw-mode PTY, shell v2 raw uses pipes. It
-            // also keeps diagnostics and exit status separate from image bytes.
             if (!request(if (png) "shell,v2,raw:screencap -p" else "shell,v2,raw:screencap", allowRejection = true)) {
-                // Service rejection happens before execution (e.g. old adbd).
-                // Never retry a command after the service has accepted it.
                 socket.close()
-                return read("exec-out", "screencap", *if (png) arrayOf("-p") else emptyArray(),
-                    timeoutSeconds = 10, consume = consume)
+                return fallback()
             }
             val stdout = ShellOutput(input)
             val result = consume(stdout)
@@ -117,11 +140,6 @@ class Adb(
         }
     }
 
-    @Volatile private var cancelled = false
-    private var current: Process? = null
-    private var capture: Socket? = null
-
-    /** Kills the command in progress and makes later ones fail, until [resume]. */
     @Synchronized fun cancel() {
         cancelled = true
         current?.destroyForcibly()
@@ -132,33 +150,52 @@ class Adb(
         cancelled = false
     }
 
-    /** Runs [command] in the device's shell, without a terminal, and returns its output. */
     fun shell(command: String, timeoutSeconds: Long = 60) = run("exec-out", command, timeoutSeconds = timeoutSeconds)
 
-    /** Starts a long-running `adb -s <serial> <args>` process; caller owns its lifecycle. */
     fun startProcess(vararg args: String, mergeError: Boolean = false): Process {
         check(!cancelled) { "cancelled" }
-        val command = listOf(adb, "-s", serial) + args
-        return ProcessBuilder(command)
-            .redirectErrorStream(mergeError)
-            .start()
+        return ProcessBuilder(listOf(adb, "-s", serial) + args).redirectErrorStream(mergeError).start()
+    }
+
+    /** Returns `(hostPort, ownedForward)` for `localabstract:<socketName>`, reusing an existing forward if present. */
+    internal fun forwardAbstract(socketName: String, timeoutSeconds: Long = 5): Pair<Int, Boolean> {
+        val existing = run("forward", "--list", timeoutSeconds = timeoutSeconds).lines()
+            .map { it.trim().split(Regex("\\s+")) }
+            .firstOrNull { it.size == 3 && it[0] == serial && it[2] == "localabstract:$socketName" }
+        return if (existing != null) existing[1].removePrefix("tcp:").toInt() to false
+        else run("forward", "tcp:0", "localabstract:$socketName", timeoutSeconds = timeoutSeconds).trim().toInt() to true
+    }
+
+    internal fun removeForward(port: Int) {
+        runCatching { run("forward", "--remove", "tcp:$port", timeoutSeconds = 3) }
+    }
+
+    internal fun resolvePids(packageName: String): Set<Int> = runCatching {
+        shell("pidof $packageName", timeoutSeconds = 3).trim().split(Regex("\\s+")).mapNotNull { it.toIntOrNull() }.toSet()
+    }.getOrDefault(emptySet())
+
+    internal fun resolvePid(packageName: String): Int? = resolvePids(packageName).firstOrNull()
+
+    /** Pushes [bytes] to [remotePath] unless `sha256sum` on device already matches. */
+    internal fun pushIfChanged(bytes: ByteArray, remotePath: String, prefix: String, suffix: String): Boolean {
+        val existing = runCatching { shell("sha256sum $remotePath 2>/dev/null", timeoutSeconds = 5) }.getOrNull()
+        if (existing != null && existing.trim().startsWith(sha256Hex(bytes))) return true
+        val temp = File.createTempFile(prefix, suffix)
+        return try {
+            temp.writeBytes(bytes)
+            run("push", temp.path, remotePath, timeoutSeconds = 30)
+            true
+        } finally {
+            temp.delete()
+        }
     }
 
     companion object {
-        /**
-         * Claims the first of [serials] that no other process on this host
-         * has claimed, so parallel drivers each get their own device. The
-         * claim lasts until this process exits.
-         */
         fun claim(serials: List<String>): Adb {
             val directory = File(System.getProperty("java.io.tmpdir"), "bombadil-adb-locks").apply { mkdirs() }
             for (serial in serials) {
-                val channel = FileChannel.open(
-                    File(directory, serial).toPath(),
-                    StandardOpenOption.CREATE,
-                    StandardOpenOption.WRITE,
-                )
-                val lock: FileLock? = channel.tryLock()
+                val channel = FileChannel.open(File(directory, serial).toPath(), StandardOpenOption.CREATE, StandardOpenOption.WRITE)
+                val lock = channel.tryLock()
                 if (lock != null) {
                     heldLocks += lock
                     return Adb(serial)
@@ -172,19 +209,18 @@ class Adb(
     }
 }
 
-/** ADB shell-v2 packets: expose only stdout, and require a successful exit. */
 private class ShellOutput(private val input: InputStream) : InputStream() {
     private var remaining = 0
     private var exited = false
-    private val stderr = java.io.ByteArrayOutputStream()
+    private val stderr = ByteArrayOutputStream()
 
     override fun read(): Int {
-        val byte = ByteArray(1)
-        return if (read(byte, 0, 1) == -1) -1 else byte[0].toInt() and 255
+        val b = ByteArray(1)
+        return if (read(b, 0, 1) == -1) -1 else b[0].toInt() and 255
     }
 
     override fun read(bytes: ByteArray, offset: Int, length: Int): Int {
-        java.util.Objects.checkFromIndexSize(offset, length, bytes.size)
+        Objects.checkFromIndexSize(offset, length, bytes.size)
         if (length == 0) return 0
         while (remaining == 0) {
             if (exited) return -1
@@ -195,14 +231,14 @@ private class ShellOutput(private val input: InputStream) : InputStream() {
             check(size <= Int.MAX_VALUE) { "invalid ADB shell packet length: $size" }
             remaining = size.toInt()
             when (header[0].toInt()) {
-                1 -> Unit // stdout, streamed without allocating the packet
+                1 -> Unit
                 2 -> {
-                    val buffer = ByteArray(8192)
+                    val buf = ByteArray(8192)
                     while (remaining > 0) {
-                        val count = input.read(buffer, 0, minOf(buffer.size, remaining))
-                        check(count > 0) { "truncated ADB shell stderr" }
-                        stderr.write(buffer, 0, minOf(count, 65536 - stderr.size()))
-                        remaining -= count
+                        val n = input.read(buf, 0, minOf(buf.size, remaining))
+                        check(n > 0) { "truncated ADB shell stderr" }
+                        stderr.write(buf, 0, minOf(n, 65536 - stderr.size()))
+                        remaining -= n
                     }
                 }
                 3 -> {
@@ -217,9 +253,9 @@ private class ShellOutput(private val input: InputStream) : InputStream() {
                 else -> error("unexpected ADB shell channel: ${header[0]}")
             }
         }
-        val count = input.read(bytes, offset, minOf(length, remaining))
-        check(count > 0) { "truncated ADB shell stdout" }
-        remaining -= count
-        return count
+        val n = input.read(bytes, offset, minOf(length, remaining))
+        check(n > 0) { "truncated ADB shell stdout" }
+        remaining -= n
+        return n
     }
 }

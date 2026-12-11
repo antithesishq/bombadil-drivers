@@ -7,7 +7,6 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
-import me.uzaaft.bombadil.CoverageDelta
 import java.io.File
 import java.net.ServerSocket
 import java.nio.ByteBuffer
@@ -103,12 +102,12 @@ class AdbAppDriverTest {
                 assertTrue(atEnd.settled)
                 assertEquals(0, nextCalls)
                 assertEquals(0, treeCalls)
-                // Missing host selector also reuses the settled cached state without calling next or tree.
+                // Missing host selector refreshes via tree (never returns stale cached state silently).
                 val skipped = driver.apply(Json.parseToJsonElement("""{"Tap":{"text":"missing"}}"""))
-                assertTrue(skipped.notApplied != null)
+                assertEquals("action target not found", skipped.notApplied)
                 assertTrue(skipped.settled)
                 assertEquals(0, nextCalls)
-                assertEquals(0, treeCalls)
+                assertEquals(1, treeCalls)
                 // Device-side refusal / disappeared node resyncs via tree (never 500ms next).
                 reason = "no such node"
                 treeState = Json.parseToJsonElement("""{"package":"updated","windows":[]}""").jsonObject
@@ -116,85 +115,10 @@ class AdbAppDriverTest {
                 assertEquals("no such node", refused.notApplied)
                 assertEquals(JsonPrimitive("updated"), refused.state.jsonObject["package"])
                 assertEquals(0, nextCalls)
-                assertEquals(1, treeCalls)
+                assertEquals(2, treeCalls)
                 fixture.helper.reply = originalReply
                 stable = true
                 assertTrue(driver.start().settled)
-            } finally {
-                driver.stop()
-            }
-        }
-    }
-
-    @Test
-    fun agentSettlingAndDisconnectionUseTheResponseThatSuppliedTheState() {
-        Fixture().use { fixture ->
-            fixture.helper.reply = { """{"ok":true,"stable":true,"state":${fixture.appState}}""" }
-            var settled = false
-            var disconnect = false
-            fixture.agent.reply = {
-                if (disconnect) null else """{"ok":true,"done":true,"settled":$settled,"focused":true,"state":${fixture.appState},"blocked":[{"action":"view"}]}"""
-            }
-            val driver = fixture.driver(withAgent = true)
-            try {
-                val initial = driver.start()
-                assertFalse(initial.settled) // Agent cap overrides the helper's stable tree.
-                assertNull(initial.notApplied)
-                assertEquals(Json.parseToJsonElement("""[{"action":"view"}]"""), initial.state.jsonObject["blockedIntents"])
-                settled = true
-                assertTrue(driver.apply(JsonPrimitive("Back")).settled)
-                settled = false
-                assertFalse(driver.apply(JsonPrimitive("Back")).settled)
-                disconnect = true
-                val fallback = driver.apply(JsonPrimitive("Back"))
-                assertTrue(fallback.settled) // The helper's newly captured state is stable.
-                assertNull(fallback.notApplied) // The connection can close after the action applied.
-                assertTrue(fallback.timestampUs >= initial.timestampUs)
-            } finally {
-                driver.stop()
-            }
-        }
-    }
-
-    @Test
-    fun leavingAgentUsesHelperCapAndPreservesActionRefusal() {
-        Fixture().use { fixture ->
-            fixture.helper.reply = { command ->
-                if (command == "await") """{"ok":true,"signal":"windowCap","state":{"package":"other","windows":[]}}"""
-                else """{"ok":true,"stable":true,"state":${fixture.appState}}"""
-            }
-            fixture.agent.reply = { command ->
-                if (command == "state") """{"ok":true,"settled":true,"focused":true,"top":"app/Main","state":${fixture.appState}}"""
-                else """{"ok":true,"done":false,"reason":"refused","leaving":true,"from":"app/Main"}"""
-            }
-            val driver = fixture.driver(withAgent = true)
-            try {
-                driver.start()
-                val result = driver.apply(JsonPrimitive("Back"))
-                assertFalse(result.settled)
-                assertEquals("refused", result.notApplied)
-                assertEquals(JsonPrimitive("other"), result.state.jsonObject["package"])
-            } finally {
-                driver.stop()
-            }
-        }
-    }
-
-    @Test
-    fun fallbackTimestampBelongsToHelperCaptureNotLaterAgentAttempt() {
-        Fixture().use { fixture ->
-            fixture.helper.reply = { """{"ok":true,"stable":true,"state":${fixture.appState}}""" }
-            var afterHelperCapture = 0L
-            fixture.agent.reply = {
-                Thread.sleep(20)
-                afterHelperCapture = System.currentTimeMillis() * 1_000
-                """{"ok":true,"settled":false,"focused":false,"state":${fixture.appState}}"""
-            }
-            val driver = fixture.driver(withAgent = true)
-            try {
-                val result = driver.start()
-                assertTrue(result.settled)
-                assertTrue(result.timestampUs < afterHelperCapture)
             } finally {
                 driver.stop()
             }
@@ -293,7 +217,6 @@ class AdbAppDriverTest {
                 packageName = "app",
                 useActivityController = true,
                 useOsOracle = true,
-                useGpuLayer = false,
                 useJvmti = false,
                 controllerDexProvider = { "dex".toByteArray() },
             )
@@ -315,7 +238,7 @@ class AdbAppDriverTest {
                 val blocked = step1.state.jsonObject.getValue("blockedIntents").jsonArray
                 assertEquals(1, blocked.size)
                 assertEquals(
-                    Json.parseToJsonElement("""{"action":"android.intent.action.VIEW","data":"https://developer.android.com","package":"com.android.chrome"}"""),
+                    Json.parseToJsonElement("""{"action":"android.intent.action.VIEW","data":"https://developer.android.com","package":"com.android.chrome","component":null}"""),
                     blocked[0],
                 )
                 // Normal step must NOT invoke slow dumpsys after start().
@@ -351,168 +274,6 @@ class AdbAppDriverTest {
         } finally {
             wakeServer.close()
             wakeThread.join(1_000)
-            helper.close()
-            dir.deleteRecursively()
-        }
-    }
-
-    @Test
-    fun tier1GpuLayerSettlesViaTreeLogsTimingsCapsFramesAndCleansUpAfterCancel() {
-        val dir = Files.createTempDirectory("bombadil-tier1-gpu-test").toFile()
-        val helper = Responder(helper = true)
-        val gpuServer = ServerSocket(0)
-        val gpuConnected = CountDownLatch(1)
-        var gpuWriter: java.io.BufferedWriter? = null
-        val gpuThread = thread(isDaemon = true) {
-            runCatching {
-                val sock = gpuServer.accept()
-                val out = sock.getOutputStream().bufferedWriter(Charsets.UTF_8)
-                out.write("""{"type":"hello","pid":4242,"renderer":"gles","seq":0,"tsNs":1000}""" + "\n")
-                out.flush()
-                gpuWriter = out
-                gpuConnected.countDown()
-            }
-        }
-        try {
-            val commands = File(dir, "commands")
-            val timings = File(dir, "timings.jsonl")
-            val eventFifo = File(dir, "controller-events").apply { writeText("") }
-            val adbStub = File(dir, "adb").apply {
-                writeText(
-                    """
-                    |#!/bin/sh
-                    |printf '%s\n' "${'$'}*" >> '${commands.path}'
-                    |case "${'$'}*" in
-                    |  *"forward --list"*)
-                    |    echo "test tcp:${helper.port} localabstract:bombadil-helper"
-                    |    echo "test tcp:${gpuServer.localPort} localabstract:bombadil-gles-4242"
-                    |    ;;
-                    |  *"forward tcp:0"*) exit 1 ;;
-                    |  *"getprop sys.boot_completed"*) echo 1 ;;
-                    |  *"getprop ro.build.version.sdk"*) echo 35 ;;
-                    |  *"pm clear app"*) echo Success ;;
-                    |  *"resolve-activity"*) echo app/Main ;;
-                    |  *"run-as app echo debuggable"*) echo debuggable ;;
-                    |  *"pidof app"*) echo 4242 ;;
-                    |  *"sha256sum"*) exit 1 ;;
-                    |  *"push "*) exit 0 ;;
-                    |  *"app_process"*)
-                    |    echo '{"type":"ready","api":35}'
-                    |    SENT=0
-                    |    while true; do
-                    |      LINES=${'$'}(wc -l < '${eventFifo.path}')
-                    |      if [ "${'$'}LINES" -gt "${'$'}SENT" ]; then
-                    |        sed -n "${'$'}((SENT + 1)),${'$'}{LINES}p" '${eventFifo.path}'
-                    |        SENT=${'$'}LINES
-                    |      fi
-                    |      sleep 0.02
-                    |    done
-                    |    ;;
-                    |esac
-                    |exit 0
-                    """.trimMargin() + "\n",
-                )
-                setExecutable(true)
-            }
-            val appState = Json.parseToJsonElement("""{"package":"app","windows":[]}""").jsonObject
-            var nextCalls = 0
-            var treeCalls = 0
-            helper.reply = { command ->
-                when (command) {
-                    "settle" -> """{"ok":true,"stable":true,"state":$appState}"""
-                    "next" -> {
-                        nextCalls++
-                        """{"ok":true,"signal":"frame","state":$appState}"""
-                    }
-                    "tree" -> {
-                        treeCalls++
-                        """{"ok":true,"buildMs":2,"state":$appState}"""
-                    }
-                    else -> """{"ok":true,"done":true,"via":"action"}"""
-                }
-            }
-            val driver = AdbAppDriver(
-                adb = Adb("test", adbStub.absolutePath),
-                packageName = "app",
-                gapMs = 25,
-                frameTimeoutMs = 500,
-                screenshots = false,
-                timingLog = timings,
-                useActivityController = true,
-                useOsOracle = false,
-                useGpuLayer = true,
-                useJvmti = false,
-                gpuMaxFrames = 3,
-                controllerDexProvider = { "dex".toByteArray() },
-            )
-            try {
-                assertTrue(driver.start().settled)
-                assertTrue(gpuConnected.await(2, TimeUnit.SECONDS))
-
-                // Step 1: single frame settles via GPU monitor + tree() (zero helper `next` calls).
-                val t1 = thread(isDaemon = true) {
-                    Thread.sleep(15)
-                    gpuWriter!!.apply {
-                        write("""{"type":"frame","renderer":"gles","seq":1,"tsNs":2000}""" + "\n")
-                        flush()
-                    }
-                }
-                val s1 = driver.apply(JsonPrimitive("Back"))
-                t1.join(2_000)
-                assertTrue(s1.settled)
-                assertEquals(0, nextCalls)
-                assertEquals(1, treeCalls)
-
-                // Step 2: 3 rapid frames hit SETTLE_FRAMES_MAX = 3 -> settled = false, signal = frame_cap.
-                val t2 = thread(isDaemon = true) {
-                    repeat(3) { i ->
-                        Thread.sleep(8)
-                        gpuWriter!!.apply {
-                            write("""{"type":"frame","renderer":"gles","seq":${i + 2},"tsNs":${3000 + i}}""" + "\n")
-                            flush()
-                        }
-                    }
-                }
-                val s2 = driver.apply(JsonPrimitive("Back"))
-                t2.join(2_000)
-                assertFalse(s2.settled)
-                assertEquals(0, nextCalls)
-                assertEquals(2, treeCalls)
-
-                // Step 3: blocked_intent interrupts GPU wait immediately -> settled = true.
-                val t3 = thread(isDaemon = true) {
-                    Thread.sleep(15)
-                    eventFifo.appendText(
-                        """{"type":"blocked_intent","action":"android.intent.action.VIEW","data":"https://example.com","package":"com.android.chrome","tsMs":4000}""" + "\n",
-                    )
-                }
-                val s3 = driver.apply(JsonPrimitive("Back"))
-                t3.join(2_000)
-                assertTrue(s3.settled)
-                assertEquals(1, s3.state.jsonObject.getValue("blockedIntents").jsonArray.size)
-                assertEquals(0, nextCalls)
-                assertEquals(3, treeCalls)
-
-                val timingLines = timings.readLines().map { Json.parseToJsonElement(it).jsonObject }
-                assertEquals(JsonPrimitive("gles"), timingLines[1]["gpu.renderer"])
-                assertEquals(JsonPrimitive("frame"), timingLines[1]["gpu.signal"])
-                assertEquals(JsonPrimitive(1), timingLines[1]["gpu.frames"])
-                assertEquals(JsonPrimitive("frame_cap"), timingLines[2]["gpu.signal"])
-                assertEquals(JsonPrimitive(3), timingLines[2]["gpu.frames"])
-                assertEquals(JsonPrimitive("blocked_intent"), timingLines[3]["gpu.signal"])
-            } finally {
-                // Simulate Bombadil Terminate: cancel() followed by stop() MUST still clean up GPU settings!
-                driver.cancel()
-                driver.stop()
-            }
-
-            val allCommands = commands.readText()
-            assertTrue("settings delete global enable_gpu_debug_layers" in allCommands)
-            assertTrue("settings delete global gpu_debug_layers" in allCommands)
-        } finally {
-            runCatching { gpuWriter?.close() }
-            runCatching { gpuServer.close() }
-            gpuThread.join(1_000)
             helper.close()
             dir.deleteRecursively()
         }
@@ -613,10 +374,8 @@ class AdbAppDriverTest {
                 timingLog = timings,
                 useActivityController = true,
                 useOsOracle = false,
-                useGpuLayer = true,
                 useJvmti = true,
-                jvmtiCoverage = true,
-                gpuMaxFrames = 3,
+                maxFrames = 3,
                 controllerDexProvider = { "dex".toByteArray() },
                 jvmtiSoProvider = { "so".toByteArray() },
                 jvmtiDexProvider = { "dex".toByteArray() },
@@ -624,36 +383,32 @@ class AdbAppDriverTest {
             try {
                 val init = driver.start()
                 assertTrue(init.settled)
-                assertEquals(CoverageDelta(edges = listOf(10L, 20L), blocks = listOf(30L)), init.coverage)
+                assertNull(init.coverage)
                 val ranCommands = commands.readText()
                 assertTrue(
-                    ranCommands.contains("--attach-agent '/data/data/app/code_cache/libbombadil_jvmti.so=/data/data/app/code_cache/bombadil-jvmti-helper.dex|app|cov'"),
-                    "expected --attach-agent launch flag with opt-in |cov",
-                )
-                assertFalse(
-                    ranCommands.contains("enable_gpu_debug_layers"),
-                    "must NOT inject GPU debug layers when JVMTI agent prepared successfully",
+                    ranCommands.contains("--attach-agent '/data/data/app/code_cache/libbombadil_jvmti.so=/data/data/app/code_cache/bombadil-jvmti-helper.dex|app'"),
+                    "expected --attach-agent launch flag",
                 )
                 assertTrue(ranCommands.contains("dumpsys deviceidle whitelist +app"), "expected deviceidle whitelist")
                 assertTrue(ranCommands.contains("am set-standby-bucket app active"), "expected active standby bucket")
                 assertTrue(ranCommands.contains("cmd power set-fixed-performance-mode-enabled true"), "expected fixed perf mode")
 
-                // Step 1: Back uses synchronous key 4 (no 50ms minIdleWaitMs floor); idle + exception + coverage merged.
+                // Step 1: Back uses synchronous key 4 with default minIdleWaitMs (35ms); idle + exception merged.
                 jvmtiReply.set { req ->
                     assertEquals(JsonPrimitive(false), req["renderFence"])
-                    assertNull(req["minIdleWaitMs"])
-                    """{"ok":true,"settled":true,"signal":"idle","waitMs":3,"frames":0,"renderFenceMs":0,"resumed":true,"exceptions":[{"type":"java.lang.IllegalArgumentException","message":"bad","frame":"App.kt:5","uncaught":true}],"coverage":{"edges":[40],"blocks":[50]}}"""
+                    assertEquals(JsonPrimitive(JvmtiMonitor.DEFAULT_MIN_IDLE_WAIT_MS), req["minIdleWaitMs"])
+                    """{"ok":true,"settled":true,"signal":"idle","waitMs":3,"frames":0,"renderFenceMs":0,"resumed":true,"exceptions":[{"type":"java.lang.IllegalArgumentException","message":"bad","frame":"App.kt:5","uncaught":true}]}"""
                 }
                 val s1 = driver.apply(JsonPrimitive("Back"))
                 assertTrue(s1.settled)
                 assertEquals(1, s1.state.jsonObject.getValue("exceptions").jsonArray.size)
-                assertEquals(CoverageDelta(edges = listOf(40L), blocks = listOf(50L)), s1.coverage)
+                assertNull(s1.coverage)
                 assertEquals(0, nextCalls)
                 assertEquals(1, treeCalls)
 
-                // Step 2: Tap omits minIdleWaitMs; frame_cap settles as settled=false.
+                // Step 2: Tap passes minIdleWaitMs; frame_cap settles as settled=false.
                 jvmtiReply.set { req ->
-                    assertNull(req["minIdleWaitMs"])
+                    assertEquals(JsonPrimitive(JvmtiMonitor.DEFAULT_MIN_IDLE_WAIT_MS), req["minIdleWaitMs"])
                     """{"ok":true,"settled":false,"signal":"frame_cap","waitMs":45,"frames":3,"renderFenceMs":0,"resumed":true,"exceptions":[]}"""
                 }
                 val s2 = driver.apply(Json.parseToJsonElement("""{"Tap":{"x":10,"y":20}}"""))
@@ -663,7 +418,12 @@ class AdbAppDriverTest {
 
                 // Step 3: blocked_intent fast-path skips awaitIdle completely.
                 var idleCalled = false
-                jvmtiReply.set { idleCalled = true; null }
+                jvmtiReply.set { req ->
+                    when (req["cmd"]?.jsonPrimitive?.content) {
+                        "drain_exceptions" -> """{"ok":true,"exceptions":[]}"""
+                        else -> { idleCalled = true; null }
+                    }
+                }
                 eventFifo.appendText(
                     """{"type":"blocked_intent","action":"android.intent.action.VIEW","data":"https://example.com","package":"com.android.chrome","tsMs":5000}""" + "\n",
                 )
@@ -682,9 +442,6 @@ class AdbAppDriverTest {
                 val timingLines = timings.readLines().map { Json.parseToJsonElement(it).jsonObject }
                 assertEquals(JsonPrimitive(false), timingLines[0]["ss.reused"])
                 assertEquals(JsonPrimitive("idle"), timingLines[1]["jvmti.signal"])
-                assertEquals(JsonPrimitive("jvmti"), timingLines[1]["cov.source"])
-                assertEquals(JsonPrimitive(1), timingLines[1]["cov.edges"])
-                assertEquals(JsonPrimitive(1), timingLines[1]["cov.blocks"])
                 assertEquals(JsonPrimitive("frame_cap"), timingLines[2]["jvmti.signal"])
                 assertEquals(JsonPrimitive(3), timingLines[2]["jvmti.frames"])
                 assertEquals(JsonPrimitive("blocked_intent"), timingLines[3]["jvmti.signal"])
@@ -705,6 +462,12 @@ class AdbAppDriverTest {
         val dir = Files.createTempDirectory("bombadil-tier2-snap-test").toFile()
         val helper = Responder(helper = true)
         val jvmtiServer = ServerSocket(0)
+        val jvmtiTreeCalls = AtomicInteger(0)
+        val jvmtiActCalls = AtomicInteger(0)
+        val appState = Json.parseToJsonElement("""{"package":"app","activity":"MainHelper","windows":[]}""").jsonObject
+        val jvmtiState = Json.parseToJsonElement(
+            """{"package":"app","activity":"MainInProcess","windows":[{"type":"application","package":"app","title":"Main","active":true,"focused":true,"bounds":[0,0,1080,2400],"nodes":[{"id":"n1","text":"Go","clickable":true,"bounds":[0,0,100,200],"children":[]}]}]}""",
+        ).jsonObject
         val jvmtiThread = thread(isDaemon = true) {
             runCatching {
                 while (!jvmtiServer.isClosed) {
@@ -712,8 +475,21 @@ class AdbAppDriverTest {
                         val input = sock.getInputStream().bufferedReader(Charsets.UTF_8)
                         val output = sock.getOutputStream().bufferedWriter(Charsets.UTF_8)
                         while (true) {
-                            input.readLine() ?: break
-                            output.write("""{"ok":true,"pid":7171,"api":35,"resumed":true,"exceptions":0}""" + "\n")
+                            val line = input.readLine() ?: break
+                            val req = Json.parseToJsonElement(line).jsonObject
+                            val resp = when (req["cmd"]?.jsonPrimitive?.content) {
+                                "ping" -> """{"ok":true,"pid":7171,"api":35,"resumed":true,"exceptions":0}"""
+                                "tree" -> {
+                                    jvmtiTreeCalls.incrementAndGet()
+                                    """{"ok":true,"inProcess":true,"buildMs":1,"resumed":true,"hasExternalSurface":false,"state":$jvmtiState}"""
+                                }
+                                "act" -> {
+                                    jvmtiActCalls.incrementAndGet()
+                                    """{"ok":true,"done":true,"inProcess":true,"settled":true,"signal":"idle","waitMs":1.0,"frames":0,"renderFenceMs":0.0,"buildMs":1,"resumed":true,"hasExternalSurface":false,"state":$jvmtiState,"exceptions":[]}"""
+                                }
+                                else -> """{"ok":true}"""
+                            }
+                            output.write(resp + "\n")
                             output.flush()
                         }
                     }
@@ -722,6 +498,7 @@ class AdbAppDriverTest {
         }
         try {
             val commands = File(dir, "commands")
+            val timings = File(dir, "timings.jsonl")
             val snapState = File(dir, "snap-state").apply { writeText("absent") }
             val adbStub = File(dir, "adb").apply {
                 writeText(
@@ -766,7 +543,6 @@ class AdbAppDriverTest {
                 )
                 setExecutable(true)
             }
-            val appState = Json.parseToJsonElement("""{"package":"app","windows":[]}""").jsonObject
             var settleCalls = 0
             var treeCalls = 0
             helper.reply = { command ->
@@ -786,9 +562,9 @@ class AdbAppDriverTest {
                 adb = Adb("emulator-5560", adbStub.absolutePath),
                 packageName = "app",
                 screenshots = false,
+                timingLog = timings,
                 useActivityController = false,
                 useOsOracle = false,
-                useGpuLayer = false,
                 useJvmti = true,
                 jvmtiSoProvider = { "so".toByteArray() },
                 jvmtiDexProvider = { "dex".toByteArray() },
@@ -796,11 +572,13 @@ class AdbAppDriverTest {
                 useHttpProxy = true,
             )
             try {
-                // First start: cold launch + proxy BEFORE helper.connect() + auto-save snapshot.
+                // First start: cold launch + proxy BEFORE helper.connect() + JVMTI priming + auto-save snapshot.
                 val first = driver.start()
                 assertTrue(first.settled)
                 assertEquals(1, settleCalls)
                 assertEquals(0, treeCalls)
+                assertEquals(1, jvmtiTreeCalls.get())
+                assertEquals(JsonPrimitive("MainInProcess"), first.state.jsonObject["activity"])
                 val firstCommands = commands.readLines()
                 assertTrue(firstCommands.any { "emu avd snapshot save warm_clean" in it })
                 val firstProxyIdx = firstCommands.indexOfFirst { "http_proxy" in it }
@@ -808,12 +586,14 @@ class AdbAppDriverTest {
                 assertTrue(firstProxyIdx in 0 until firstHelperIdx, "httpProxy must start before helper.connect() in start()")
 
                 // Second start: fast-path snapshot restore (no pm clear, no am start, no code_cache rewrite,
-                // proxy still starts before helper.connect(), uses tree()).
+                // proxy still starts before helper.connect(), JVMTI reconnects and returns inProcess tree).
                 commands.writeText("")
                 val second = driver.start()
                 assertTrue(second.settled)
                 assertEquals(1, settleCalls)
-                assertEquals(1, treeCalls)
+                assertEquals(0, treeCalls, "snapshot restore must use JVMTI inProcess tree instead of Helper fallback")
+                assertEquals(2, jvmtiTreeCalls.get())
+                assertEquals(JsonPrimitive("MainInProcess"), second.state.jsonObject["activity"])
                 val secondCommands = commands.readLines()
                 assertTrue(secondCommands.any { "emu avd snapshot load warm_clean" in it })
                 assertTrue(secondCommands.none { "pm clear" in it || "am start" in it })
@@ -823,169 +603,30 @@ class AdbAppDriverTest {
                 assertTrue(secondProxyIdx in 0 until secondHelperIdx, "httpProxy must start before helper.connect() in restoreFromSnapshot()")
                 assertEquals(Json.parseToJsonElement("[]"), second.state.jsonObject["httpErrors"])
                 assertEquals(Json.parseToJsonElement("[]"), second.state.jsonObject["blockedRequests"])
+
+                // Subsequent step after snapshot restore must stay on single-RTT JVMTI act.
+                val afterRestore = driver.apply(Json.parseToJsonElement("""{"Tap":{"node":"n1"}}"""))
+                assertTrue(afterRestore.settled)
+                assertEquals(1, jvmtiActCalls.get(), "apply() after snapshot restore must use reconnected JVMTI monitor")
+                assertEquals(0, treeCalls)
+
+                // Third start after stop() (which calls jvmtiMonitor.close() setting closing=true) must ALSO
+                // reconnect JVMTI and return an inProcess tree on snapshot restore.
+                driver.stop()
+                val third = driver.start()
+                assertTrue(third.settled)
+                assertEquals(3, jvmtiTreeCalls.get(), "snapshot restore after stop() must clear closing and reconnect JVMTI")
+                assertEquals(0, treeCalls)
+                assertEquals(JsonPrimitive("MainInProcess"), third.state.jsonObject["activity"])
+
+                val timingLines = timings.readLines().map { Json.parseToJsonElement(it).jsonObject }
+                assertEquals(JsonPrimitive(true), timingLines[1]["snapshot.restored"])
+                assertEquals(JsonPrimitive("tree"), timingLines[1]["jvmti.via"])
+                assertEquals(JsonPrimitive(true), timingLines[1]["jvmti.inProcess"])
+                assertEquals(JsonPrimitive(true), timingLines[3]["snapshot.restored"])
+                assertEquals(JsonPrimitive(true), timingLines[3]["jvmti.inProcess"])
             } finally {
                 driver.stop()
-            }
-        } finally {
-            runCatching { jvmtiServer.close() }
-            jvmtiThread.join(1_000)
-            helper.close()
-            dir.deleteRecursively()
-        }
-    }
-
-    @Test
-    fun coverageIsNullByDefaultWithoutOptInJvmtiAndGpuFallbackActivatesOnlyWhenJvmtiUnavailable() {
-        Fixture().use { fixture ->
-            val screenA = Json.parseToJsonElement(
-                """{"package":"app","activity":"Main","windows":[{"nodes":[{"id":"n1","children":[]}]}]}""",
-            ).jsonObject
-            val screenB = Json.parseToJsonElement(
-                """{"package":"app","activity":"Main","windows":[{"nodes":[{"id":"n1","children":[{"id":"n2","children":[]}]}]}]}""",
-            ).jsonObject
-            var current = screenA
-            fixture.helper.reply = { command ->
-                when (command) {
-                    "settle" -> """{"ok":true,"stable":true,"state":$current}"""
-                    "next" -> """{"ok":true,"signal":"frame","state":$current}"""
-                    else -> """{"ok":true,"done":true,"via":"action"}"""
-                }
-            }
-            val timings = File(Files.createTempDirectory("bombadil-nocov").toFile(), "timings.jsonl")
-            val driver = fixture.driver(timingLog = timings)
-            try {
-                // Default mode without JVMTI must NEVER fabricate UI-state novelty coverage.
-                val s0 = driver.start()
-                assertNull(s0.coverage)
-
-                current = screenB
-                val s1 = driver.apply(JsonPrimitive("Back"))
-                assertNull(s1.coverage)
-
-                current = screenA
-                val s2 = driver.apply(JsonPrimitive("Back"))
-                assertNull(s2.coverage)
-
-                val lines = timings.readLines().map { Json.parseToJsonElement(it).jsonObject }
-                assertTrue(lines.all { it["cov.source"] == null && it["cov.edges"] == null && it["cov.blocks"] == null })
-            } finally {
-                driver.stop()
-                timings.parentFile.deleteRecursively()
-            }
-        }
-
-        // Verify: (a) default jvmtiCoverage=false omits |cov and keeps coverage == null even with JVMTI connected,
-        // and (b) when JVMTI prepare() returns null, GPU debug layers ARE prepared cleanly as fallback.
-        val dir = Files.createTempDirectory("bombadil-jvmti-default-test").toFile()
-        val helper = Responder(helper = true)
-        val jvmtiServer = ServerSocket(0)
-        val jvmtiThread = thread(isDaemon = true) {
-            runCatching {
-                while (!jvmtiServer.isClosed) {
-                    jvmtiServer.accept().use { sock ->
-                        val input = sock.getInputStream().bufferedReader(Charsets.UTF_8)
-                        val output = sock.getOutputStream().bufferedWriter(Charsets.UTF_8)
-                        while (true) {
-                            val line = input.readLine() ?: break
-                            val req = Json.parseToJsonElement(line).jsonObject
-                            val resp = when (req["cmd"]?.jsonPrimitive?.content) {
-                                "ping" -> """{"ok":true,"pid":8181,"api":35,"resumed":true,"exceptions":0,"armedMethods":0}"""
-                                else -> """{"ok":true,"settled":true,"signal":"idle","waitMs":1,"frames":0,"renderFenceMs":0,"resumed":true,"exceptions":[]}"""
-                            }
-                            output.write(resp + "\n")
-                            output.flush()
-                        }
-                    }
-                }
-            }
-        }
-        try {
-            val commands = File(dir, "commands")
-            val adbStub = File(dir, "adb").apply {
-                writeText(
-                    """
-                    |#!/bin/sh
-                    |printf '%s\n' "${'$'}*" >> '${commands.path}'
-                    |case "${'$'}*" in
-                    |  *"forward --list"*)
-                    |    echo "test tcp:${helper.port} localabstract:bombadil-helper"
-                    |    echo "test tcp:${jvmtiServer.localPort} localabstract:bombadil-jvmti-8181"
-                    |    ;;
-                    |  *"forward tcp:0"*) exit 1 ;;
-                    |  *"getprop sys.boot_completed"*) echo 1 ;;
-                    |  *"getprop ro.build.version.sdk"*) echo 35 ;;
-                    |  *"getprop ro.product.cpu.abi"*) echo x86_64 ;;
-                    |  *"pm clear app"*) echo Success ;;
-                    |  *"resolve-activity"*) echo app/Main ;;
-                    |  *"run-as app echo debuggable"*) echo debuggable ;;
-                    |  *"pidof app"*) echo 8181 ;;
-                    |  *"sha256sum"*) exit 1 ;;
-                    |  *"push "*) exit 0 ;;
-                    |esac
-                    |exit 0
-                    """.trimMargin() + "\n",
-                )
-                setExecutable(true)
-            }
-            val appState = Json.parseToJsonElement("""{"package":"app","windows":[]}""").jsonObject
-            helper.reply = { command ->
-                when (command) {
-                    "settle" -> """{"ok":true,"stable":true,"state":$appState}"""
-                    "tree" -> """{"ok":true,"buildMs":1,"state":$appState}"""
-                    else -> """{"ok":true,"done":true,"via":"action"}"""
-                }
-            }
-
-            // (a) Default jvmtiCoverage = false: no |cov flag, coverage is null, no dual GPU injection.
-            val defaultJvmtiDriver = AdbAppDriver(
-                adb = Adb("test", adbStub.absolutePath),
-                packageName = "app",
-                screenshots = false,
-                useActivityController = false,
-                useOsOracle = false,
-                useGpuLayer = true,
-                useJvmti = true,
-                jvmtiSoProvider = { "so".toByteArray() },
-                jvmtiDexProvider = { "dex".toByteArray() },
-                jvmtiCoverage = false,
-            )
-            try {
-                val init = defaultJvmtiDriver.start()
-                assertNull(init.coverage)
-                val step = defaultJvmtiDriver.apply(JsonPrimitive("Back"))
-                assertNull(step.coverage)
-                val ran = commands.readText()
-                assertTrue(
-                    ran.contains("--attach-agent '/data/data/app/code_cache/libbombadil_jvmti.so=/data/data/app/code_cache/bombadil-jvmti-helper.dex|app'"),
-                    "default JVMTI launch must omit |cov",
-                )
-                assertFalse(ran.contains("|cov"))
-                assertFalse(ran.contains("enable_gpu_debug_layers"), "no GPU debug layers when JVMTI prepares")
-            } finally {
-                defaultJvmtiDriver.stop()
-            }
-
-            // (b) When JVMTI prepare() returns null (missing .so), GPU debug layer prepare() runs as fallback.
-            commands.writeText("")
-            val gpuFallbackDriver = AdbAppDriver(
-                adb = Adb("test", adbStub.absolutePath),
-                packageName = "app",
-                screenshots = false,
-                useActivityController = false,
-                useOsOracle = false,
-                useGpuLayer = true,
-                useJvmti = true,
-                jvmtiSoProvider = { null },
-                jvmtiDexProvider = { "dex".toByteArray() },
-                jvmtiCoverage = false,
-            )
-            try {
-                gpuFallbackDriver.start()
-                val ran = commands.readText()
-                assertTrue(ran.contains("enable_gpu_debug_layers 1"), "GPU debug layers must activate when JVMTI prepare() returns null")
-                assertFalse(ran.contains("--attach-agent"))
-            } finally {
-                gpuFallbackDriver.stop()
             }
         } finally {
             runCatching { jvmtiServer.close() }
@@ -1098,7 +739,6 @@ class AdbAppDriverTest {
                 timingLog = timings,
                 useActivityController = false,
                 useOsOracle = false,
-                useGpuLayer = false,
                 useJvmti = true,
                 jvmtiSoProvider = { "so".toByteArray() },
                 jvmtiDexProvider = { "dex".toByteArray() },
@@ -1293,7 +933,6 @@ class AdbAppDriverTest {
                 timingLog = timings,
                 useActivityController = false,
                 useOsOracle = false,
-                useGpuLayer = false,
                 useJvmti = true,
                 jvmtiSoProvider = { "so".toByteArray() },
                 jvmtiDexProvider = { "dex".toByteArray() },
@@ -1347,7 +986,7 @@ class AdbAppDriverTest {
                     assertEquals("scroll", req["action"]?.jsonPrimitive?.content)
                     assertEquals("n2", req["node"]?.jsonPrimitive?.content)
                     assertEquals("down", req["direction"]?.jsonPrimitive?.content)
-                    out.write("""{"ok":true,"done":false,"reason":"at the end","settled":true,"frames":0,"waitMs":0,"inProcess":false}""" + "\n")
+                    out.write("""{"ok":true,"done":false,"reason":"at the end","settled":true,"frames":0,"waitMs":0,"inProcess":false,"exceptions":[]}""" + "\n")
                     out.flush()
                 }
                 val s3 = driver.apply(Json.parseToJsonElement("""{"Scroll":{"direction":"down","node":"n2"}}"""))
@@ -1493,11 +1132,141 @@ class AdbAppDriverTest {
         }
     }
 
+    @Test
+    fun finishNotAppliedTreeResetsLastTreeWasInProcess() {
+        val dir = Files.createTempDirectory("bombadil-not-applied-tree-test").toFile()
+        val helperRequests = CopyOnWriteArrayList<JsonObject>()
+        val helper = Responder(helper = true, onRequest = { helperRequests += it })
+        val inProcessState = Json.parseToJsonElement(
+            """{"package":"app","activity":"MainInProcess","windows":[{"type":"application","package":"app","title":"Main","active":true,"focused":true,"bounds":[0,0,1080,2400],"nodes":[{"id":"n1","text":"Go","clickable":true,"bounds":[0,0,100,200],"children":[]}]}]}""",
+        ).jsonObject
+        val helperState = Json.parseToJsonElement(
+            """{"package":"app","activity":"FromHelper","windows":[{"type":"application","package":"app","title":"Main","active":true,"focused":true,"bounds":[0,0,1080,2400],"nodes":[{"id":"h1","text":"Fresh","clickable":true,"bounds":[0,0,100,200],"children":[]}]}]}""",
+        ).jsonObject
+
+        val jvmtiServer = ServerSocket(0)
+        val jvmtiRequests = CopyOnWriteArrayList<JsonObject>()
+        val jvmtiReply = AtomicReference<(JsonObject) -> String> { req ->
+            when (req["cmd"]?.jsonPrimitive?.content) {
+                "tree" -> """{"ok":true,"inProcess":true,"buildMs":1,"resumed":true,"hasExternalSurface":false,"state":$inProcessState}"""
+                else -> """{"ok":true,"settled":true,"signal":"idle","waitMs":1,"frames":0,"renderFenceMs":0,"resumed":true,"inProcess":true,"buildMs":1,"state":$inProcessState,"exceptions":[]}"""
+            }
+        }
+        val jvmtiThread = thread(isDaemon = true) {
+            runCatching {
+                while (!jvmtiServer.isClosed) {
+                    jvmtiServer.accept().use { sock ->
+                        val input = sock.getInputStream().bufferedReader(Charsets.UTF_8)
+                        val output = sock.getOutputStream().bufferedWriter(Charsets.UTF_8)
+                        while (true) {
+                            val line = input.readLine() ?: break
+                            val req = Json.parseToJsonElement(line).jsonObject
+                            val cmd = req["cmd"]?.jsonPrimitive?.content
+                            val resp = if (cmd == "ping") {
+                                """{"ok":true,"pid":9393,"api":35,"resumed":true,"exceptions":0}"""
+                            } else {
+                                jvmtiRequests += req
+                                jvmtiReply.get()(req)
+                            }
+                            output.write(resp + "\n")
+                            output.flush()
+                        }
+                    }
+                }
+            }
+        }
+        try {
+            val adbStub = File(dir, "adb").apply {
+                writeText(
+                    """
+                    |#!/bin/sh
+                    |case "${'$'}*" in
+                    |  *"forward --list"*)
+                    |    echo "test tcp:${helper.port} localabstract:bombadil-helper"
+                    |    echo "test tcp:${jvmtiServer.localPort} localabstract:bombadil-jvmti-9393"
+                    |    ;;
+                    |  *"forward tcp:0"*) exit 1 ;;
+                    |  *"getprop sys.boot_completed"*) echo 1 ;;
+                    |  *"getprop ro.build.version.sdk"*) echo 35 ;;
+                    |  *"getprop ro.product.cpu.abi"*) echo x86_64 ;;
+                    |  *"pm clear app"*) echo Success ;;
+                    |  *"resolve-activity"*) echo app/Main ;;
+                    |  *"run-as app echo debuggable"*) echo debuggable ;;
+                    |  *"pidof app"*) echo 9393 ;;
+                    |  *"sha256sum"*) exit 1 ;;
+                    |  *"push "*) exit 0 ;;
+                    |esac
+                    |exit 0
+                    """.trimMargin() + "\n",
+                )
+                setExecutable(true)
+            }
+            helper.reply = { command ->
+                when (command) {
+                    "settle" -> """{"ok":true,"stable":true,"state":$inProcessState}"""
+                    "tree" -> """{"ok":true,"buildMs":2,"state":$helperState}"""
+                    else -> """{"ok":true,"done":true,"via":"action"}"""
+                }
+            }
+            val driver = AdbAppDriver(
+                adb = Adb("test", adbStub.absolutePath),
+                packageName = "app",
+                screenshots = false,
+                useActivityController = false,
+                useOsOracle = false,
+                useJvmti = true,
+                jvmtiSoProvider = { "so".toByteArray() },
+                jvmtiDexProvider = { "dex".toByteArray() },
+            )
+            try {
+                // Start primes lastTreeWasInProcess = true via JVMTI tree.
+                val init = driver.start()
+                assertTrue(init.settled)
+                assertEquals(JsonPrimitive("MainInProcess"), init.state.jsonObject["activity"])
+
+                // Step 1: Single-RTT JVMTI act refuses with a non-"at the end" reason ->
+                // finishNotAppliedTree() fetches Helper.tree() and MUST reset lastTreeWasInProcess = false.
+                helperRequests.clear()
+                jvmtiRequests.clear()
+                jvmtiReply.set { req ->
+                    assertEquals("act", req["cmd"]?.jsonPrimitive?.content)
+                    """{"ok":true,"done":false,"reason":"no such node","inProcess":false,"exceptions":[]}"""
+                }
+                val s1 = driver.apply(Json.parseToJsonElement("""{"Tap":{"node":"n1"}}"""))
+                assertEquals("no such node", s1.notApplied)
+                assertEquals(JsonPrimitive("FromHelper"), s1.state.jsonObject["activity"])
+                assertEquals(listOf(JsonPrimitive("tree")), helperRequests.map { it["cmd"] })
+
+                // Step 2: Next Tap on Helper node "h1" must skip JVMTI act and call Helper click directly.
+                helperRequests.clear()
+                jvmtiRequests.clear()
+                jvmtiReply.set { req ->
+                    assertEquals("idle", req["cmd"]?.jsonPrimitive?.content, "must not send Helper node ID to JVMTI act")
+                    """{"ok":true,"settled":true,"signal":"frame","waitMs":1.0,"frames":1,"renderFenceMs":0.0,"resumed":true,"hasExternalSurface":false,"inProcess":true,"buildMs":1,"state":$inProcessState,"exceptions":[]}"""
+                }
+                val s2 = driver.apply(Json.parseToJsonElement("""{"Tap":{"node":"h1"}}"""))
+                assertTrue(s2.settled)
+                assertNull(s2.notApplied)
+                assertEquals(1, helperRequests.size, "expected direct Helper click without JVMTI act fallback: $helperRequests")
+                assertEquals(JsonPrimitive("click"), helperRequests[0]["cmd"])
+                assertEquals(JsonPrimitive("h1"), helperRequests[0]["node"])
+                assertEquals(JsonPrimitive(false), helperRequests[0]["arm"])
+                assertEquals(listOf(JsonPrimitive("idle")), jvmtiRequests.map { it["cmd"] })
+            } finally {
+                driver.stop()
+            }
+        } finally {
+            runCatching { jvmtiServer.close() }
+            jvmtiThread.join(1_000)
+            helper.close()
+            dir.deleteRecursively()
+        }
+    }
+
     /** Exercises the public driver over real host sockets and an adb command stub. */
     private class Fixture(sdk: Int = 34) : AutoCloseable {
         val appState = Json.parseToJsonElement("""{"package":"app","windows":[]}""").jsonObject
         val helper = Responder(helper = true)
-        val agent = Responder(helper = false)
         private val directory = Files.createTempDirectory("bombadil-driver-test").toFile()
         val commands = File(directory, "commands")
         private val adb = File(directory, "adb").apply {
@@ -1506,8 +1275,7 @@ class AdbAppDriverTest {
                 |printf '%s\n' "${'$'}*" >> '${commands.path}'
                 |case "${'$'}*" in
                 |  *"forward --list"*)
-                |    echo "test tcp:${helper.port} localabstract:bombadil-helper"
-                |    echo "test tcp:${agent.port} localabstract:bombadil-agent" ;;
+                |    echo "test tcp:${helper.port} localabstract:bombadil-helper" ;;
                 |  *"getprop sys.boot_completed"*) echo 1 ;;
                 |  *"getprop ro.build.version.sdk"*) echo $sdk ;;
                 |  *"pm clear app"*) echo Success ;;
@@ -1518,26 +1286,18 @@ class AdbAppDriverTest {
             setExecutable(true)
         }
 
-        fun driver(
-            withAgent: Boolean = false,
-            jvmtiCoverage: Boolean = false,
-            timingLog: File? = null,
-        ) = AdbAppDriver(
+        fun driver(timingLog: File? = null) = AdbAppDriver(
             Adb("test", adb.absolutePath), "app",
-            agentApk = if (withAgent) File(directory, "agent.apk").apply { writeText("test") } else null,
             timingLog = timingLog,
             useActivityController = false,
             useOsOracle = false,
-            useGpuLayer = false,
             useJvmti = false,
             snapshotName = null,
             useHttpProxy = false,
-            jvmtiCoverage = jvmtiCoverage,
         )
 
         override fun close() {
             helper.close()
-            agent.close()
             directory.deleteRecursively()
         }
     }

@@ -1,10 +1,15 @@
 package me.uzaaft.bombadil.controller
 
+import android.content.Intent
+import android.os.Binder
 import android.os.Build
 import android.os.IBinder
 import android.os.Looper
+import android.os.Parcel
+import android.os.Process
 import org.json.JSONObject
 import java.io.BufferedReader
+import java.io.File
 import java.io.IOException
 import java.io.InputStreamReader
 import java.lang.reflect.InvocationTargetException
@@ -13,205 +18,238 @@ import java.nio.charset.StandardCharsets
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Tier 0 UID 2000 (`app_process`) daemon registering an `IActivityController`
- * with `ActivityManager` (`imAMonkey = false`).
- *
- * Invocation:
- * ```
- * CLASSPATH=/data/local/tmp/bombadil-controller.dex app_process /system/bin \
- *   me.uzaaft.bombadil.controller.ControllerMain <targetPackage> [allowlistCsv]
- * ```
- *
- * Streams single-line JSONL events to stdout while Binder threads service
- * `IActivityController` callbacks, and blocks reading stdin until
- * `{"cmd":"stop"}` or EOF, then unregisters the controller cleanly.
+ * UID 2000 `app_process` daemon registering an `IActivityController` with
+ * `ActivityManager` (`imAMonkey = false`), streaming JSONL events to stdout
+ * until `{"cmd":"stop"}` or EOF on stdin.
  */
 object ControllerMain {
+    private const val MAX_TRACE_CHARS = 4096
+    private const val OWNER_FILE = "/data/local/tmp/bombadil-controller.owner"
+    private val DEFAULT_ALLOWLIST = setOf(
+        "com.google.android.permissioncontroller", "com.android.permissioncontroller",
+        "com.android.packageinstaller", "com.google.android.packageinstaller",
+    )
+    private val DEFAULT_ALLOWED_ACTIONS = setOf(
+        "android.intent.action.OPEN_DOCUMENT",
+        "android.provider.action.PICK_IMAGES",
+        "android.intent.action.GET_CONTENT",
+        "android.intent.action.CREATE_DOCUMENT",
+        "android.settings.APPLICATION_DETAILS_SETTINGS",
+    )
+
     private val outLock = Any()
+    @Volatile private var activeBinder: IBinder? = null
+    @Volatile private var activeProxy: Any? = null
 
-    // Strong GC roots keeping the registered Binder + AIDL proxy alive until unregister.
-    @Volatile
-    private var activeBinder: IBinder? = null
+    private fun parseCsv(raw: String): Set<String> {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty() || trimmed == "-") return emptySet()
+        return trimmed.split(',').map(String::trim).filter(String::isNotEmpty).toSet()
+    }
 
-    @Volatile
-    private var activeProxy: Any? = null
+    internal fun isTargetRelatedProcess(proc: String?, targetPackage: String): Boolean {
+        if (proc.isNullOrEmpty()) return false
+        if (proc == targetPackage || proc.startsWith("$targetPackage:")) return true
+        if (":sandboxed_process" in proc) return true
+        return false
+    }
 
     @JvmStatic
     fun main(args: Array<String>) {
         if (args.isEmpty() || args[0].isBlank()) {
-            emitError("Usage: ControllerMain <targetPackage> [allowlistCsv]")
+            emit(JSONObject().put("type", "error").put("message", "Usage: ControllerMain <targetPackage> [allowPackagesCsv] [--allow-packages <csv>] [--allow-actions <csv>]"))
             System.exit(1)
             return
         }
-
         val targetPackage = args[0].trim()
-        val allowlist = parseAllowlist(args.getOrNull(1))
+        var allowlist: Set<String> = DEFAULT_ALLOWLIST
+        var allowActions: Set<String> = DEFAULT_ALLOWED_ACTIONS
 
-        val registration: Registration = try {
-            prepareMainLooper()
-            registerController(targetPackage, allowlist)
+        var i = 1
+        while (i < args.size) {
+            val arg = args[i]
+            when {
+                arg == "--allow-packages" && i + 1 < args.size -> allowlist = parseCsv(args[++i])
+                arg.startsWith("--allow-packages=") -> allowlist = parseCsv(arg.substringAfter('='))
+                arg == "--allow-actions" && i + 1 < args.size -> allowActions = parseCsv(args[++i])
+                arg.startsWith("--allow-actions=") -> allowActions = parseCsv(arg.substringAfter('='))
+                i == 1 && !arg.startsWith("--") -> allowlist = parseCsv(arg)
+            }
+            i++
+        }
+
+        val unregister = try {
+            @Suppress("DEPRECATION")
+            if (Looper.getMainLooper() == null) Looper.prepareMainLooper()
+            registerController(targetPackage, allowlist, allowActions)
         } catch (t: Throwable) {
-            val cause = unwrap(t)
+            val cause = if (t is InvocationTargetException && t.cause != null) t.cause!! else t
             cause.printStackTrace(System.err)
-            emitError("${cause.javaClass.simpleName}: ${cause.message ?: "registration failed"}")
+            emit(JSONObject().put("type", "error").put("message", "${cause.javaClass.simpleName}: ${cause.message ?: "registration failed"}"))
             System.exit(1)
             return
         }
 
-        val unregistered = AtomicBoolean(false)
-        fun unregisterOnce() {
-            if (unregistered.compareAndSet(false, true)) {
-                runCatching { registration.unregister() }
-            }
-        }
-
-        Runtime.getRuntime().addShutdownHook(Thread({ unregisterOnce() }, "controller-shutdown"))
+        val done = AtomicBoolean(false)
+        fun cleanup() { if (done.compareAndSet(false, true)) runCatching { unregister() } }
+        Runtime.getRuntime().addShutdownHook(Thread(::cleanup, "controller-shutdown"))
 
         try {
-            emit(
-                JSONObject()
-                    .put("type", "ready")
-                    .put("api", Build.VERSION.SDK_INT),
-            )
-            readControlLoop()
+            emit(JSONObject().put("type", "ready").put("api", Build.VERSION.SDK_INT).put("pid", Process.myPid()))
+            val reader = BufferedReader(InputStreamReader(System.`in`, StandardCharsets.UTF_8))
+            while (true) {
+                val line = try { reader.readLine() } catch (_: IOException) { null } ?: break
+                val t = line.trim()
+                if (t.isNotEmpty() && runCatching { JSONObject(t).optString("cmd") == "stop" }.getOrDefault(false)) break
+            }
         } finally {
-            unregisterOnce()
+            cleanup()
         }
-        // Explicitly exit so Binder pool threads cannot keep the process alive.
         System.exit(0)
     }
 
-    private fun parseAllowlist(raw: String?): Set<String> {
-        if (raw.isNullOrBlank()) return ControllerHandler.DEFAULT_ALLOWLIST
-        val parsed = raw.split(",")
-            .map { it.trim() }
-            .filter { it.isNotEmpty() }
-            .toSet()
-        return parsed.ifEmpty { ControllerHandler.DEFAULT_ALLOWLIST }
-    }
-
-    @Suppress("DEPRECATION")
-    private fun prepareMainLooper() {
-        if (Looper.getMainLooper() == null) {
-            Looper.prepareMainLooper()
-        }
-    }
-
-    private fun registerController(targetPackage: String, allowlist: Set<String>): Registration {
+    private fun registerController(targetPackage: String, allowlist: Set<String>, allowActions: Set<String>): () -> Unit {
         val am = getActivityManagerService()
-        val controllerInterface = Class.forName("android.app.IActivityController")
-        val stubClass = Class.forName("android.app.IActivityController\$Stub")
-        val txCodes = TransactionCodes.resolve(controllerInterface, stubClass)
+        val iface = Class.forName("android.app.IActivityController")
+        val stub = Class.forName("android.app.IActivityController\$Stub")
+        val descriptor = listOf(iface, stub).firstNotNullOfOrNull { c ->
+            runCatching { c.getDeclaredField("DESCRIPTOR").apply { isAccessible = true }.get(null) as? String }
+                .getOrNull()?.takeIf { it.isNotEmpty() }
+        } ?: "android.app.IActivityController"
+        fun tx(name: String, offset: Int) = runCatching {
+            stub.getDeclaredField(name).apply { isAccessible = true }.getInt(null)
+        }.getOrDefault(IBinder.FIRST_CALL_TRANSACTION + offset)
 
-        val handler = ControllerHandler(
-            targetPackage = targetPackage,
-            allowlist = allowlist,
-            emit = ::emit,
-        )
-        val binder = ActivityControllerBinder(txCodes, handler)
-        val asInterface = stubClass.getMethod("asInterface", IBinder::class.java)
-        val controllerProxy = asInterface.invoke(null, binder)
-            ?: error("IActivityController\$Stub.asInterface returned null")
+        val txStarting = tx("TRANSACTION_activityStarting", 0)
+        val txResuming = tx("TRANSACTION_activityResuming", 1)
+        val txCrashed = tx("TRANSACTION_appCrashed", 2)
+        val txEarlyAnr = tx("TRANSACTION_appEarlyNotResponding", 3)
+        val txAnr = tx("TRANSACTION_appNotResponding", 4)
+        val txSysAnr = tx("TRANSACTION_systemNotResponding", 5)
 
-        val setController = am.javaClass.getMethod(
-            "setActivityController",
-            controllerInterface,
-            Boolean::class.javaPrimitiveType,
-        )
-        activeBinder = binder
-        activeProxy = controllerProxy
-        try {
-            // Always pass imAMonkey = false so SUTs do not suppress destructive paths.
-            setController.invoke(am, controllerProxy, false)
-        } catch (t: Throwable) {
-            activeBinder = null
-            activeProxy = null
-            throw t
+        val binder = object : Binder(descriptor) {
+            override fun onTransact(code: Int, data: Parcel, reply: Parcel?, flags: Int): Boolean {
+                if (code == IBinder.INTERFACE_TRANSACTION) { reply?.writeString(descriptor); return true }
+                when (code) {
+                    txStarting -> {
+                        data.enforceInterface(descriptor)
+                        val intent = data.readTypedObject(Intent.CREATOR)
+                        val pkg = data.readString()
+                        val action = intent?.action
+                        val allow = (pkg != null && (pkg == targetPackage || pkg in allowlist)) ||
+                            (action != null && action in allowActions)
+                        if (!allow) runCatching {
+                            emit(JSONObject().put("type", "blocked_intent")
+                                .put("action", nonEmpty(action))
+                                .put("data", nonEmpty(intent?.dataString))
+                                .put("package", nonEmpty(pkg))
+                                .put("component", nonEmpty(intent?.component?.flattenToShortString()))
+                                .put("tsMs", System.currentTimeMillis()))
+                        }
+                        reply?.writeNoException(); reply?.writeInt(if (allow) 1 else 0)
+                    }
+                    txResuming -> {
+                        data.enforceInterface(descriptor)
+                        val pkg = data.readString()
+                        runCatching { emit(JSONObject().put("type", "activity_resuming").put("package", pkg ?: JSONObject.NULL).put("tsMs", System.currentTimeMillis())) }
+                        reply?.writeNoException(); reply?.writeInt(1)
+                    }
+                    txCrashed -> {
+                        data.enforceInterface(descriptor)
+                        val proc = data.readString(); val pid = data.readInt()
+                        val shortMsg = data.readString(); val longMsg = data.readString()
+                        val timeMs = data.readLong(); val stack = data.readString()
+                        runCatching {
+                            emit(JSONObject().put("type", "crash").put("process", proc ?: JSONObject.NULL).put("pid", pid)
+                                .put("shortMsg", shortMsg ?: JSONObject.NULL).put("longMsg", longMsg ?: JSONObject.NULL)
+                                .put("timeMs", timeMs).put("stackTrace", truncate(stack) ?: JSONObject.NULL))
+                        }
+                        val kill = isTargetRelatedProcess(proc, targetPackage)
+                        reply?.writeNoException(); reply?.writeInt(if (kill) 0 else 1)
+                    }
+                    txEarlyAnr -> {
+                        data.enforceInterface(descriptor)
+                        val proc = data.readString(); val pid = data.readInt(); val ann = data.readString()
+                        runCatching {
+                            emit(JSONObject().put("type", "anr_early").put("process", proc ?: JSONObject.NULL).put("pid", pid)
+                                .put("annotation", ann ?: JSONObject.NULL).put("tsMs", System.currentTimeMillis()))
+                        }
+                        val target = isTargetRelatedProcess(proc, targetPackage)
+                        reply?.writeNoException(); reply?.writeInt(if (target) 0 else 1)
+                    }
+                    txAnr -> {
+                        data.enforceInterface(descriptor)
+                        val proc = data.readString(); val pid = data.readInt(); val stats = data.readString()
+                        runCatching {
+                            emit(JSONObject().put("type", "anr").put("process", proc ?: JSONObject.NULL).put("pid", pid)
+                                .put("stats", truncate(stats) ?: JSONObject.NULL).put("tsMs", System.currentTimeMillis()))
+                        }
+                        val kill = isTargetRelatedProcess(proc, targetPackage)
+                        reply?.writeNoException(); reply?.writeInt(if (kill) -1 else 1)
+                    }
+                    txSysAnr -> {
+                        data.enforceInterface(descriptor)
+                        val msg = data.readString()
+                        runCatching { emit(JSONObject().put("type", "system_not_responding").put("message", msg ?: JSONObject.NULL).put("tsMs", System.currentTimeMillis())) }
+                        reply?.writeNoException(); reply?.writeInt(1) // keep waiting; never kill system_server
+                    }
+                    else -> return super.onTransact(code, data, reply, flags)
+                }
+                return true
+            }
         }
 
-        return Registration(am = am, setController = setController)
+        val proxy = stub.getMethod("asInterface", IBinder::class.java).invoke(null, binder)
+            ?: error("IActivityController\$Stub.asInterface returned null")
+        val setController: Method = am.javaClass.getMethod("setActivityController", iface, Boolean::class.javaPrimitiveType)
+        val ownerToken = "${Process.myPid()}:${System.nanoTime()}"
+        activeBinder = binder; activeProxy = proxy
+        try {
+            runCatching { File(OWNER_FILE).writeText(ownerToken, StandardCharsets.UTF_8) }
+            setController.invoke(am, proxy, false)
+        } catch (t: Throwable) {
+            activeBinder = null; activeProxy = null; throw t
+        }
+        return {
+            try {
+                val currentOwner = runCatching {
+                    File(OWNER_FILE).takeIf { it.exists() }?.readText(StandardCharsets.UTF_8)?.trim()
+                }.getOrNull()
+                if (currentOwner == null || currentOwner == ownerToken) {
+                    setController.invoke(am, null, false)
+                    if (currentOwner == ownerToken) runCatching { File(OWNER_FILE).delete() }
+                }
+            } finally {
+                activeBinder = null; activeProxy = null
+            }
+        }
     }
 
     private fun getActivityManagerService(): Any {
+        val candidates = listOf("android.app.ActivityManager" to "getService", "android.app.ActivityManagerNative" to "getDefault")
         var primaryError: Throwable? = null
-        try {
-            val amClass = Class.forName("android.app.ActivityManager")
-            val getService = amClass.getDeclaredMethod("getService")
-            getService.isAccessible = true
-            val service = getService.invoke(null)
-            if (service != null) return service
-        } catch (t: Throwable) {
-            primaryError = unwrap(t)
-        }
-
-        try {
-            val amNative = Class.forName("android.app.ActivityManagerNative")
-            val getDefault = amNative.getDeclaredMethod("getDefault")
-            getDefault.isAccessible = true
-            val service = getDefault.invoke(null)
-            if (service != null) return service
-        } catch (t: Throwable) {
-            val fallbackError = unwrap(t)
-            if (primaryError != null) {
-                fallbackError.addSuppressed(primaryError)
+        for ((cls, method) in candidates) {
+            try {
+                val svc = Class.forName(cls).getDeclaredMethod(method).apply { isAccessible = true }.invoke(null)
+                if (svc != null) return svc
+            } catch (t: Throwable) {
+                val err = if (t is InvocationTargetException && t.cause != null) t.cause!! else t
+                if (primaryError == null) primaryError = err else primaryError.addSuppressed(err)
             }
-            throw fallbackError
         }
-
-        throw IllegalStateException(
-            "ActivityManager service unavailable",
-            primaryError,
-        )
-    }
-
-    private fun readControlLoop() {
-        val reader = BufferedReader(InputStreamReader(System.`in`, StandardCharsets.UTF_8))
-        while (true) {
-            val line = try {
-                reader.readLine()
-            } catch (_: IOException) {
-                null
-            } ?: break
-
-            val trimmed = line.trim()
-            if (trimmed.isEmpty()) continue
-            val isStop = runCatching {
-                JSONObject(trimmed).optString("cmd") == "stop"
-            }.getOrDefault(false)
-            if (isStop) break
-        }
+        throw IllegalStateException("ActivityManager service unavailable", primaryError)
     }
 
     private fun emit(obj: JSONObject) {
         val bytes = (obj.toString() + "\n").toByteArray(StandardCharsets.UTF_8)
-        synchronized(outLock) {
-            System.out.write(bytes)
-            System.out.flush()
-        }
+        synchronized(outLock) { System.out.write(bytes); System.out.flush() }
     }
 
-    private fun emitError(message: String) {
-        emit(
-            JSONObject()
-                .put("type", "error")
-                .put("message", message),
-        )
-    }
+    private fun nonEmpty(v: String?): Any = if (v.isNullOrEmpty()) JSONObject.NULL else v
 
-    private fun unwrap(t: Throwable): Throwable =
-        if (t is InvocationTargetException && t.cause != null) t.cause!! else t
-
-    private class Registration(
-        private val am: Any,
-        private val setController: Method,
-    ) {
-        fun unregister() {
-            try {
-                setController.invoke(am, null, false)
-            } finally {
-                activeBinder = null
-                activeProxy = null
-            }
-        }
+    private fun truncate(v: String?): String? {
+        if (v == null || v.length <= MAX_TRACE_CHARS) return v
+        val end = if (Character.isHighSurrogate(v[MAX_TRACE_CHARS - 1])) MAX_TRACE_CHARS - 1 else MAX_TRACE_CHARS
+        return v.substring(0, end)
     }
 }

@@ -492,12 +492,35 @@ class HttpProxyOracleTest {
             assertTrue(rootCmds.any { it.contains("reverse tcp:$rootPort tcp:$rootPort") }, "Missing reverse: $rootCmds")
             assertTrue(rootCmds.any { it.contains("push ") && it.contains("/data/local/tmp/$hash.0") }, "Missing cert push: $rootCmds")
             assertTrue(rootCmds.any { it.contains("mount --bind") && it.contains("nsenter --mount=/proc/") }, "Missing Conscrypt APEX mount + nsenter: $rootCmds")
-            assertTrue(rootCmds.any { it.contains("iptables -t nat -A OUTPUT -m owner --uid-owner 10248 -p tcp --dport 80 ! -d 127.0.0.1 -j REDIRECT --to-ports $rootPort") }, "Missing iptables 80 add: $rootCmds")
-            assertTrue(rootCmds.any { it.contains("iptables -t nat -A OUTPUT -m owner --uid-owner 10248 -p tcp --dport 443 ! -d 127.0.0.1 -j REDIRECT --to-ports $rootPort") }, "Missing iptables 443 add: $rootCmds")
-            assertTrue(rootCmds.any { it.contains("iptables -t nat -D OUTPUT -m owner --uid-owner 10248 -p tcp --dport 80 ! -d 127.0.0.1 -j REDIRECT --to-ports $rootPort") }, "Missing iptables 80 delete: $rootCmds")
-            assertTrue(rootCmds.any { it.contains("iptables -t nat -D OUTPUT -m owner --uid-owner 10248 -p tcp --dport 443 ! -d 127.0.0.1 -j REDIRECT --to-ports $rootPort") }, "Missing iptables 443 delete: $rootCmds")
+            assertTrue(rootCmds.any { it.contains("iptables -t nat -N BOMBADIL_MITM") }, "Missing BOMBADIL_MITM NAT chain create: $rootCmds")
+            assertTrue(rootCmds.any { it.contains("iptables -t nat -A BOMBADIL_MITM -m owner --uid-owner 10248 -p tcp --dport 80 ! -d 127.0.0.1 -j REDIRECT --to-ports $rootPort") }, "Missing iptables 80 add: $rootCmds")
+            assertTrue(rootCmds.any { it.contains("iptables -t nat -A BOMBADIL_MITM -m owner --uid-owner 10248 -p tcp --dport 443 ! -d 127.0.0.1 -j REDIRECT --to-ports $rootPort") }, "Missing iptables 443 add: $rootCmds")
+            assertTrue(rootCmds.any { it.contains("iptables -t nat -I OUTPUT 1 -j BOMBADIL_MITM") }, "Missing NAT OUTPUT jump: $rootCmds")
+            assertTrue(rootCmds.any { it.contains("iptables -t filter -N BOMBADIL_MITM") && it.contains("-p udp --dport 443 ! -d 127.0.0.1 -j REJECT") }, "Missing QUIC UDP 443 reject rule: $rootCmds")
+            assertTrue(rootCmds.any { it.contains("iptables -t nat -D OUTPUT -j BOMBADIL_MITM") && it.contains("iptables -t nat -F BOMBADIL_MITM") && it.contains("iptables -t nat -X BOMBADIL_MITM") }, "Missing NAT BOMBADIL_MITM cleanup: $rootCmds")
+            assertTrue(rootCmds.any { it.contains("iptables -t filter -D OUTPUT -j BOMBADIL_MITM") && it.contains("iptables -t filter -F BOMBADIL_MITM") && it.contains("iptables -t filter -X BOMBADIL_MITM") }, "Missing filter BOMBADIL_MITM cleanup: $rootCmds")
             assertTrue(rootCmds.any { it.contains("umount") && it.contains("/apex/com.android.conscrypt/cacerts") }, "Missing Conscrypt umount: $rootCmds")
             assertTrue(rootCmds.any { it.contains("reverse --remove tcp:$rootPort") }, "Missing reverse --remove: $rootCmds")
+
+            // --- Case 3b: Custom proxy ports & cleanupStaleDeviceState ---
+            val customLog = File(dir, "custom.log")
+            val customAdb = createFakeAdb(dir, "adb-custom", customLog, uid = "0")
+            val customProxy = HttpProxyOracle(
+                adb = customAdb,
+                packageName = "com.example.app",
+                enabled = true,
+                mitmRoot = true,
+                proxyPorts = listOf(80, 443, 8443),
+            )
+            customProxy.cleanupStaleDeviceState()
+            assertTrue(customProxy.start())
+            val customPort = assertNotNull(customProxy.localPort)
+            customProxy.close()
+            val customCmds = customLog.readLines()
+            assertTrue(customCmds.any { it.contains("--dport 8443 ! -d 127.0.0.1 -j REDIRECT --to-ports $customPort") }, "Missing custom port 8443 rule: $customCmds")
+            assertTrue(customCmds.any { it.contains("settings delete global http_proxy") }, "cleanupStaleDeviceState should clear global http_proxy: $customCmds")
+            assertEquals(listOf(80, 443, 8080), HttpProxyOracle.parsePorts("80, 443, 8080, 99999, invalid, 80"))
+            assertEquals(AndroidProxyDevice.DEFAULT_PROXY_PORTS, HttpProxyOracle.parsePorts("bad"))
 
             // --- Case 4: Root unavailable falls back cleanly to non-root mode ---
             val fallbackLog = File(dir, "fallback.log")
@@ -523,6 +546,75 @@ class HttpProxyOracleTest {
             assertTrue(logs.any { it.contains("falling back to non-root", ignoreCase = true) }, "Should log root fallback: $logs")
         } finally {
             dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun websocketUpgradePreservesHeadersAndTunnelsBidirectionally() {
+        val upstreamServer = java.net.ServerSocket(0, 8, java.net.InetAddress.getByName("127.0.0.1"))
+        val receivedUpgradeHeader = java.util.concurrent.atomic.AtomicReference<String?>(null)
+        val serverThread = Thread {
+            runCatching {
+                upstreamServer.accept().use { sock ->
+                    sock.soTimeout = 5_000
+                    val inp = sock.getInputStream()
+                    val head = readUntilBlankLine(inp)
+                    receivedUpgradeHeader.set(head)
+                    val out = sock.getOutputStream()
+                    out.write(
+                        ("HTTP/1.1 101 Switching Protocols\r\n" +
+                            "Upgrade: websocket\r\n" +
+                            "Connection: Upgrade\r\n" +
+                            "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n")
+                            .toByteArray(Charsets.ISO_8859_1),
+                    )
+                    out.flush()
+                    val buf = ByteArray(5)
+                    val n = inp.read(buf)
+                    if (n > 0) {
+                        out.write("echo:".toByteArray(Charsets.US_ASCII))
+                        out.write(buf, 0, n)
+                        out.flush()
+                    }
+                }
+            }
+        }.apply { isDaemon = true; start() }
+
+        val proxy = HttpProxyOracle(adb = Adb("test", "/bin/true"), packageName = "com.example.app", enabled = true)
+        try {
+            val proxyPort = proxy.startProxyOnly(initializeCa = false)
+            proxy.upstreamTargetResolver = { _, _, _ -> "127.0.0.1" to upstreamServer.localPort }
+
+            Socket("127.0.0.1", proxyPort).use { client ->
+                client.soTimeout = 5_000
+                val out = client.getOutputStream()
+                val inp = client.getInputStream()
+                out.write(
+                    ("GET http://ws.example.com/chat HTTP/1.1\r\n" +
+                        "Host: ws.example.com\r\n" +
+                        "Connection: Upgrade\r\n" +
+                        "Upgrade: websocket\r\n" +
+                        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n" +
+                        "Sec-WebSocket-Version: 13\r\n\r\n").toByteArray(Charsets.ISO_8859_1),
+                )
+                out.flush()
+                val respHead = readUntilBlankLine(inp)
+                assertTrue(respHead.startsWith("HTTP/1.1 101"), "Expected 101 Switching Protocols, got: $respHead")
+                assertTrue(respHead.contains("Upgrade: websocket", ignoreCase = true), "Missing Upgrade header: $respHead")
+                assertTrue(respHead.contains("Connection: Upgrade", ignoreCase = true), "Missing Connection: Upgrade header: $respHead")
+
+                out.write("hello".toByteArray(Charsets.US_ASCII))
+                out.flush()
+                val reply = inp.readNBytes(10).toString(Charsets.US_ASCII)
+                assertEquals("echo:hello", reply)
+            }
+            val upstreamHead = receivedUpgradeHeader.get() ?: ""
+            assertTrue(upstreamHead.contains("Upgrade: websocket", ignoreCase = true), "Upstream missing Upgrade header: $upstreamHead")
+            assertTrue(upstreamHead.contains("Connection: Upgrade", ignoreCase = true), "Upstream missing Connection header: $upstreamHead")
+        } finally {
+            proxy.close()
+            runCatching { upstreamServer.close() }
+            serverThread.join(1_000)
         }
     }
 

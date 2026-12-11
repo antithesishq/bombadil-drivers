@@ -3,6 +3,7 @@ package me.uzaaft.bombadil.android
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -10,6 +11,8 @@ import me.uzaaft.bombadil.helper.Tree
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNotEquals
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
 
 class TreeTest {
     private fun node(
@@ -96,5 +99,116 @@ class TreeTest {
         val window = screen(0, "Same", "Same")
         val ids = state(window).flatten().filter { it.str("label") == "Follow" }.map { it.str("id") }
         assertEquals(ids[0] + "-1", ids[1])
+    }
+
+    @Test
+    fun prunePreservesVisibleChildrenUnderEmptyBoundsParent() {
+        val visibleChild = node(listOf(20, 40, 200, 120), text = "Clipped child", clickable = true)
+        val emptyParent = node(listOf(0, 0, 0, 0), text = "Hidden wrapper", children = listOf(visibleChild))
+        val emptyLeaf = node(listOf(10, 10, 10, 10), text = "Zero area leaf")
+        val root = node(listOf(0, 0, 1080, 2400), children = listOf(emptyParent, emptyLeaf))
+        val window = Tree.Window().apply {
+            type = "application"; packageName = "app"; this.root = root; right = 1080; bottom = 2400
+        }
+        val json = state(window)
+        val labels = json.flatten().map { it.str("label") }
+        assertEquals(listOf("Clipped child"), labels)
+    }
+
+    @Test
+    fun keepsRangeSlidersExpandableScrollDirsAndSemanticFields() {
+        val slider = Tree.Node().apply {
+            className = "android.widget.SeekBar"
+            enabled = true
+            range = Tree.Range(0f, 100f, 42.5f)
+            left = 40; top = 100; right = 900; bottom = 180
+        }
+        val nanSlider = Tree.Node().apply {
+            className = "android.widget.SeekBar"
+            enabled = true
+            resourceId = "nan_slider"
+            range = Tree.Range(0f, Float.POSITIVE_INFINITY, Float.NaN)
+            left = 40; top = 200; right = 900; bottom = 280
+        }
+        val carousel = Tree.Node().apply {
+            className = "androidx.recyclerview.widget.RecyclerView"
+            enabled = true
+            scrollable = true
+            scrollDirs = listOf("left", "right")
+            expandable = true
+            stateDesc = "Expanded"
+            left = 0; top = 300; right = 1080; bottom = 700
+        }
+        val passwordField = Tree.Node().apply {
+            className = "android.widget.EditText"
+            enabled = true; editable = true; password = true; inputType = 129
+            hint = "Password"; error = "Too short"
+            left = 40; top = 750; right = 1000; bottom = 850
+        }
+        val root = node(listOf(0, 0, 1080, 2400), children = listOf(slider, nanSlider, carousel, passwordField))
+        val foreground = Tree.Window().apply {
+            type = "application"; packageName = "app"; active = true; focused = true
+            truncated = true; this.root = root; right = 1080; bottom = 2400
+        }
+        val background = Tree.Window().apply {
+            type = "application"; packageName = "app"; active = false; focused = false
+            occluded = true; right = 1080; bottom = 2400
+        }
+        Tree.build(listOf(foreground, background))
+        val json = Json.parseToJsonElement(Tree.json("app", "app.Main", "App", listOf(foreground, background))).jsonObject
+
+        assertEquals(JsonPrimitive(true), json["truncated"])
+        val windows = json.getValue("windows").jsonArray
+        assertEquals(JsonPrimitive(true), windows[0].jsonObject["truncated"])
+        assertNull(windows[0].jsonObject["occluded"])
+        assertEquals(JsonPrimitive(true), windows[1].jsonObject["occluded"])
+        assertNull(windows[1].jsonObject["truncated"])
+
+        val nodes = json.flatten()
+        assertEquals(4, nodes.size, "range-only slider must not be pruned: $nodes")
+        val sliderJson = nodes[0]
+        assertEquals("SeekBar", sliderJson.str("class"))
+        val rangeObj = sliderJson.getValue("range").jsonObject
+        assertEquals(JsonPrimitive(0.0f), rangeObj["min"])
+        assertEquals(JsonPrimitive(100.0f), rangeObj["max"])
+        assertEquals(JsonPrimitive(42.5f), rangeObj["current"])
+
+        assertNull(nodes[1]["range"], "non-finite range must be omitted from JSON")
+
+        val carouselJson = nodes[2]
+        assertEquals(JsonPrimitive(true), carouselJson["expandable"])
+        assertEquals(JsonPrimitive("Expanded"), carouselJson["stateDesc"])
+        assertEquals(listOf(JsonPrimitive("left"), JsonPrimitive("right")), carouselJson.getValue("scrollDirs").jsonArray.toList())
+
+        val pwJson = nodes[3]
+        assertEquals(JsonPrimitive("Password"), pwJson["hint"])
+        assertEquals(JsonPrimitive("Too short"), pwJson["error"])
+        assertEquals(JsonPrimitive(true), pwJson["password"])
+        assertEquals(JsonPrimitive(129), pwJson["inputType"])
+    }
+
+    @Test
+    fun editableNodeIdRemainsStableWhenTextChanges() {
+        fun editId(typed: String): String {
+            val edit = Tree.Node().apply {
+                className = "android.widget.EditText"
+                resourceId = "search:input"
+                hint = "Search topics"
+                text = typed
+                editable = true; enabled = true; clickable = true
+                left = 40; top = 100; right = 1000; bottom = 200
+            }
+            val window = Tree.Window().apply {
+                type = "application"; packageName = "app"; root = edit; right = 1080; bottom = 2400
+            }
+            return state(window).flatten().single().str("id")
+        }
+
+        val idEmpty = editId("")
+        val idTyped = editId("jetpack compose")
+        val idReplaced = editId("android")
+        assertEquals(idEmpty, idTyped)
+        assertEquals(idEmpty, idReplaced)
+        assertTrue(idEmpty.isNotEmpty())
     }
 }
