@@ -12,6 +12,8 @@ fn scoped_journals_keep_cursors_levels_and_collection_failures() {
         std::fs::write(&program, r#"#!/bin/sh
 mode=$(cat "$JOURNAL_TEST_MODE_FILE" 2>/dev/null)
 if [ "$mode" = access ]; then echo 'Permission denied' >&2; exit 0; fi
+if [ "$mode" = hint ]; then echo 'Hint: You are currently not seeing messages from other users.' >&2; fi
+if [ "$mode" = empty ]; then exit 0; fi
 row='{"__CURSOR":"first","__REALTIME_TIMESTAMP":"123456789","PRIORITY":"3","MESSAGE":"storage failed","TARGET":"storage"}'
 case " $* " in
   *' --after-cursor='*)
@@ -78,6 +80,13 @@ esac
     assert_eq!(batches[0].cursor, "first");
     assert!(batches[1].entries.is_empty());
     assert!(journal.poll().unwrap().iter().all(|b| b.entries.is_empty()));
+    // Benign Hint lines and empty boot journals must succeed.
+    for mode in ["hint", "empty"] {
+        std::fs::write(std::env::var("JOURNAL_TEST_MODE_FILE").unwrap(), mode)
+            .unwrap();
+        let mut j = Journal::start(vec![options(false)]).unwrap().unwrap();
+        let _ = j.poll().unwrap();
+    }
     for (mode, message) in [
         ("lost", "cursor was lost"),
         ("malformed", "invalid journal JSON"),
