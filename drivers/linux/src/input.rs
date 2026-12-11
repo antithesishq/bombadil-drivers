@@ -2,7 +2,8 @@ use std::{
     fmt::Write as _,
     io::{Seek, SeekFrom, Write},
     os::fd::AsFd,
-    time::Instant,
+    thread::sleep,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, bail, ensure};
@@ -31,6 +32,9 @@ use crate::{
     wl_noop,
 };
 
+const EXTRA_KEYCODE_BASE: u32 = 190;
+const MAX_EXTRA_CHARS: usize = 64;
+
 /// Pure black-box virtual pointer & keyboard over Wayland protocols.
 pub struct WaylandInput {
     conn: Connection,
@@ -40,6 +44,7 @@ pub struct WaylandInput {
     kbd: VirtKbd,
     epoch: Instant,
     mods: u32,
+    extra_chars: Vec<char>,
 }
 
 #[derive(Default)]
@@ -95,13 +100,7 @@ impl WaylandInput {
         let km_mgr = state.kbd.as_ref().context("no virtual keyboard")?;
         let ptr = pm.create_virtual_pointer(Some(seat), &qh, ());
         let kbd = km_mgr.create_virtual_keyboard(seat, &qh, ());
-        let km = build_xkb_keymap();
-        let mut f = create_memfd("bombadil-keymap")?;
-        f.write_all(km.as_bytes())?;
-        f.seek(SeekFrom::Start(0))?;
-        kbd.keymap(KeymapFormat::XkbV1 as u32, f.as_fd(), km.len() as u32);
-        queue.roundtrip(&mut state)?;
-        Ok(Self {
+        let mut this = Self {
             conn,
             queue,
             state,
@@ -109,7 +108,22 @@ impl WaylandInput {
             kbd,
             epoch: Instant::now(),
             mods: 0,
-        })
+            extra_chars: Vec::new(),
+        };
+        this.upload_keymap(&[])?;
+        Ok(this)
+    }
+
+    fn upload_keymap(&mut self, extra: &[char]) -> Result<()> {
+        let km = build_xkb_keymap(extra);
+        let mut f = create_memfd("bombadil-keymap")?;
+        f.write_all(km.as_bytes())?;
+        f.seek(SeekFrom::Start(0))?;
+        self.kbd
+            .keymap(KeymapFormat::XkbV1 as u32, f.as_fd(), km.len() as u32);
+        self.sync()?;
+        self.extra_chars = extra.to_vec();
+        Ok(())
     }
 
     fn ts(&self) -> u32 {
@@ -158,6 +172,58 @@ impl WaylandInput {
         }
     }
 
+    fn emit_chord(&mut self, keys: &[Key]) {
+        keys.iter()
+            .for_each(|k| self.key(u32::from(k.code()), true));
+        keys.iter()
+            .rev()
+            .for_each(|k| self.key(u32::from(k.code()), false));
+    }
+
+    fn encode_text(&mut self, text: &str) -> Result<Vec<(u32, bool)>> {
+        let mut extra = Vec::new();
+        for c in text.chars() {
+            if !c.is_ascii() {
+                ensure!(!c.is_control(), "unsupported control char");
+                if !extra.contains(&c) {
+                    ensure!(
+                        extra.len() < MAX_EXTRA_CHARS,
+                        "too many distinct non-ASCII chars"
+                    );
+                    extra.push(c);
+                }
+            }
+        }
+        if !extra.is_empty() && extra != self.extra_chars {
+            self.upload_keymap(&extra)?;
+        }
+        let mut seq = Vec::with_capacity(text.len());
+        for c in text.chars() {
+            if c.is_ascii() {
+                seq.push(ascii_to_evdev(c as u8)?);
+            } else {
+                let idx = extra.iter().position(|&x| x == c).unwrap() as u32;
+                seq.push((EXTRA_KEYCODE_BASE + idx, false));
+            }
+        }
+        Ok(seq)
+    }
+
+    fn emit_seq(&mut self, seq: &[(u32, bool)]) {
+        let mut shifted = false;
+        for &(c, need) in seq {
+            if need != shifted {
+                self.key(42, need);
+                shifted = need;
+            }
+            self.key(c, true);
+            self.key(c, false);
+        }
+        if shifted {
+            self.key(42, false);
+        }
+    }
+
     pub fn click(
         &mut self,
         x: i64,
@@ -167,12 +233,17 @@ impl WaylandInput {
         dbl: bool,
     ) -> Result<()> {
         self.mov(x, y, m)?;
-        let (code, t) = (btn as u32, self.ts());
-        for i in 0..u32::from(dbl) + 1 {
-            let b = t.wrapping_add(i * 2);
-            self.ptr.button(b, code, Bs::Pressed);
+        let code = btn as u32;
+        let count = if dbl { 2 } else { 1 };
+        for i in 0..count {
+            if i > 0 {
+                self.conn.flush()?;
+                sleep(Duration::from_millis(5));
+            }
+            let t = self.ts();
+            self.ptr.button(t, code, Bs::Pressed);
             self.ptr.frame();
-            self.ptr.button(b.wrapping_add(1), code, Bs::Released);
+            self.ptr.button(self.ts(), code, Bs::Released);
             self.ptr.frame();
         }
         self.sync()
@@ -188,12 +259,24 @@ impl WaylandInput {
     ) -> Result<()> {
         self.mov(x, y, m)?;
         let t = self.ts();
+        let steps = |d: f64| -> i32 {
+            let s = (d / 15.0).round() as i32;
+            if s != 0 {
+                s
+            } else if d > 0.0 {
+                1
+            } else {
+                -1
+            }
+        };
         self.ptr.axis_source(AxisSource::Wheel);
         if dy.abs() > f64::EPSILON {
-            self.ptr.axis(t, Axis::VerticalScroll, dy);
+            self.ptr
+                .axis_discrete(t, Axis::VerticalScroll, dy, steps(dy));
         }
         if dx.abs() > f64::EPSILON {
-            self.ptr.axis(t, Axis::HorizontalScroll, dx);
+            self.ptr
+                .axis_discrete(t, Axis::HorizontalScroll, dx, steps(dx));
         }
         self.ptr.frame();
         self.sync()
@@ -205,38 +288,25 @@ impl WaylandInput {
     }
 
     pub fn press_chord(&mut self, keys: &[Key]) -> Result<()> {
-        keys.iter()
-            .for_each(|k| self.key(u32::from(k.code()), true));
-        keys.iter()
-            .rev()
-            .for_each(|k| self.key(u32::from(k.code()), false));
+        self.emit_chord(keys);
         self.sync()
     }
 
     pub fn type_text(&mut self, text: &str) -> Result<()> {
-        let mut shifted = false;
-        for b in text.bytes() {
-            let (c, need) = ascii_to_evdev(b)?;
-            if need != shifted {
-                self.key(42, need);
-                shifted = need;
-            }
-            self.key(c, true);
-            self.key(c, false);
-        }
-        if shifted {
-            self.key(42, false);
-        }
+        let seq = self.encode_text(text)?;
+        self.emit_seq(&seq);
         self.sync()
     }
 
     pub fn replace_text(&mut self, text: &str) -> Result<()> {
-        self.press_chord(&[Key::Ctrl, Key::A])?;
-        if text.is_empty() {
-            self.press_chord(&[Key::Backspace])
+        let seq = self.encode_text(text)?;
+        self.emit_chord(&[Key::Ctrl, Key::A]);
+        if seq.is_empty() {
+            self.emit_chord(&[Key::Backspace]);
         } else {
-            self.type_text(text)
+            self.emit_seq(&seq);
         }
+        self.sync()
     }
 }
 
@@ -261,11 +331,17 @@ const PUNCT: &str = "!exclam \"quotedbl #numbersign $dollar %percent &ampersand 
 :colon ;semicolon <less =equal >greater ?question @at [bracketleft \\backslash \
 ]bracketright ^asciicircum _underscore `grave {braceleft |bar }braceright ~asciitilde";
 
-const SPECIALS: &str = "1:Escape 14:BackSpace 15:Tab 28:Return 29:Control_L 42:Shift_L \
+const SPECIALS: &str = "1:Escape 14:BackSpace 15:Tab,ISO_Left_Tab 28:Return 29:Control_L 42:Shift_L \
 56:Alt_L 59:F1 60:F2 61:F3 62:F4 63:F5 64:F6 65:F7 66:F8 67:F9 68:F10 87:F11 88:F12 \
 102:Home 103:Up 104:Prior 105:Left 106:Right 107:End 108:Down 109:Next 111:Delete 125:Super_L";
 
 pub(crate) fn ascii_to_evdev(byte: u8) -> Result<(u32, bool)> {
+    if byte == b'\n' {
+        return Ok((28, false));
+    }
+    if byte == b'\t' {
+        return Ok((15, false));
+    }
     for &(base, lo, hi) in ASCII_ROWS {
         if let Some(i) = lo.iter().position(|&c| c == byte) {
             return Ok((base + i as u32, false));
@@ -287,7 +363,7 @@ fn xkb_sym(b: u8) -> String {
         .map_or_else(|| (b as char).into(), |t| t[1..].into())
 }
 
-fn build_xkb_keymap() -> String {
+fn build_xkb_keymap(extra: &[char]) -> String {
     let (mut codes, mut syms) = (String::new(), String::new());
     let mut push = |c: u32, s: &str| {
         let _ = writeln!(codes, "<K{c:03}> = {};", c + 8);
@@ -302,7 +378,17 @@ fn build_xkb_keymap() -> String {
     }
     for tok in SPECIALS.split(' ') {
         let (c, n) = tok.split_once(':').unwrap();
-        push(c.parse().unwrap(), n);
+        let sym = n.replace(',', ", ");
+        push(c.parse().unwrap(), &sym);
+    }
+    for (i, &ch) in extra.iter().enumerate() {
+        let cp = ch as u32;
+        let sym = if cp <= 0xFFFF {
+            format!("U{cp:04X}")
+        } else {
+            format!("U{cp:06X}")
+        };
+        push(EXTRA_KEYCODE_BASE + i as u32, &sym);
     }
     format!(
         "xkb_keymap {{\nxkb_keycodes \"evdev_us\" {{ minimum = 8; maximum = 255;\n{codes}}};\n\
@@ -321,7 +407,7 @@ mod tests {
 
     #[test]
     fn ascii_to_evdev_covers_all_printable_ascii() {
-        let km = build_xkb_keymap();
+        let km = build_xkb_keymap(&['é', '🚀']);
         for b in 0x20_u8..=0x7E {
             assert!(
                 km.contains(&format!(
@@ -330,14 +416,16 @@ mod tests {
                 ))
             );
         }
-        assert!(
-            ascii_to_evdev(b'\n').is_err() && ascii_to_evdev(0x7F).is_err()
-        );
+        assert_eq!(ascii_to_evdev(b'\n').unwrap(), (28, false));
+        assert_eq!(ascii_to_evdev(b'\t').unwrap(), (15, false));
+        assert!(km.contains("Tab, ISO_Left_Tab"));
+        assert!(km.contains("U00E9") && km.contains("U01F680"));
+        assert!(ascii_to_evdev(0x07).is_err() && ascii_to_evdev(0x7F).is_err());
     }
 
     #[test]
     fn every_model_key_is_present_in_xkb_keymap() {
-        let km = build_xkb_keymap();
+        let km = build_xkb_keymap(&[]);
         for &k in Key::ALL {
             assert!(km.contains(&format!("= {};", u32::from(k.code()) + 8)));
         }
