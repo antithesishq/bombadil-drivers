@@ -3,10 +3,23 @@ use std::time::SystemTime;
 use anyhow::{Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
+#[derive(Debug)]
+pub struct NotApplied(pub String);
+
+impl std::fmt::Display for NotApplied {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NotApplied {}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Segment {
     pub role: String,
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index: Option<u32>,
 }
 
 pub type Selector = Vec<Segment>;
@@ -37,9 +50,17 @@ pub struct Node {
     pub focused: bool,
     pub selected: bool,
     pub editable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checked: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expanded: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pressed: Option<bool>,
     pub actions: Vec<String>,
     pub window_bounds: Option<[i32; 4]>,
     pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<f64>,
     #[serde(skip)]
     pub active: bool,
 }
@@ -170,11 +191,21 @@ fn check_chord(ks: &[Key]) -> Result<()> {
     Ok(())
 }
 
-fn check_ascii(s: &str) -> Result<()> {
-    ensure!(
-        s.len() <= 256 && s.bytes().all(|b| b.is_ascii_graphic() || b == b' '),
-        "invalid ASCII"
-    );
+fn check_text(s: &str) -> Result<()> {
+    ensure!(s.len() <= 4096, "text too long");
+    let mut non_ascii = Vec::new();
+    for c in s.chars() {
+        let ok = if c.is_ascii() {
+            c.is_ascii_graphic() || matches!(c, ' ' | '\n' | '\t')
+        } else {
+            !c.is_control()
+        };
+        ensure!(ok, "invalid text");
+        if !c.is_ascii() && !non_ascii.contains(&c) {
+            non_ascii.push(c);
+            ensure!(non_ascii.len() <= 64, "too many distinct non-ASCII chars");
+        }
+    }
     Ok(())
 }
 
@@ -199,12 +230,17 @@ impl WindowAction {
                 delta_x: dx,
                 delta_y: dy,
             } => {
-                ensure!(dx.is_finite() && dy.is_finite(), "finite deltas");
+                ensure!(
+                    dx.is_finite()
+                        && dy.is_finite()
+                        && (dx.abs() > f64::EPSILON || dy.abs() > f64::EPSILON),
+                    "non-zero finite deltas required"
+                );
                 check_coords(x, y, n)
             }
             Self::Wait | Self::Key { .. } => Ok(()),
             Self::Chord { ref keys } => check_chord(keys),
-            Self::TypeText { ref text } => check_ascii(text),
+            Self::TypeText { ref text } => check_text(text),
         }
     }
 }
@@ -277,9 +313,12 @@ impl Action {
             Input::Chord { keys } => {
                 check_chord(keys)?;
                 let r = self.target.last().unwrap().role.as_str();
-                ensure!(matches!(r, "Frame" | "Dialog"), "chords need window");
+                ensure!(
+                    matches!(r, "Frame" | "Dialog" | "Alert" | "Window"),
+                    "chords need window"
+                );
             }
-            Input::ReplaceText { text } => check_ascii(text)?,
+            Input::ReplaceText { text } => check_text(text)?,
             _ => {}
         }
         Ok(())

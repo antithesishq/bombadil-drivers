@@ -1,5 +1,5 @@
 use std::{
-    io::{BufReader, Write},
+    io::{BufRead, BufReader, Write},
     os::fd::AsRawFd,
     process::{Child, ChildStdin, ChildStdout, Command, Stdio},
     time::{Duration, Instant},
@@ -12,12 +12,13 @@ use serde_json::{Value, to_value};
 use crate::{
     backend::{Backend, DesktopBackend},
     journal::{LogBatch, LogOptions},
-    model::{Action, Lifecycle, Node, WindowAction, WindowInfo},
+    model::{Action, Lifecycle, Node, NotApplied, WindowAction, WindowInfo},
     processes::{ProcessInfo, SignalAction},
     session::read_jsonl,
 };
 
 const MAX_MSG: u64 = 32 * 1024 * 1024;
+const AGENT_TIMEOUT: Duration = Duration::from_secs(20);
 
 #[derive(Serialize, Deserialize)]
 pub(crate) enum Req {
@@ -37,6 +38,7 @@ pub(crate) enum Req {
 #[derive(Serialize, Deserialize)]
 enum Resp {
     Ok(Value),
+    NotApplied(String),
     Err(String),
 }
 
@@ -75,6 +77,9 @@ pub fn serve(
             let done = matches!(req, Req::Terminate);
             let resp = match handle(req, &mut f, &mut b) {
                 Ok(v) => Resp::Ok(v),
+                Err(e) if e.is::<NotApplied>() => {
+                    Resp::NotApplied(e.to_string())
+                }
                 Err(e) => Resp::Err(format!("{e:#}")),
             };
             let mut bytes = serde_json::to_vec(&resp)?;
@@ -216,40 +221,74 @@ impl RemoteBackend {
         Ok(r)
     }
 
+    fn read_line_timeout(&mut self, buf: &mut Vec<u8>) -> Result<bool> {
+        buf.clear();
+        let deadline = Instant::now() + AGENT_TIMEOUT;
+        let fd = self.out.get_ref().as_raw_fd();
+        loop {
+            if !self.out.buffer().is_empty() {
+                let avail = self.out.fill_buf()?;
+                if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
+                    let take = pos + 1;
+                    ensure!(
+                        (buf.len() + take) as u64 <= MAX_MSG,
+                        "invalid line"
+                    );
+                    buf.extend_from_slice(&avail[..take]);
+                    self.out.consume(take);
+                    return Ok(true);
+                }
+                let n = avail.len();
+                ensure!((buf.len() + n) as u64 <= MAX_MSG, "invalid line");
+                buf.extend_from_slice(avail);
+                self.out.consume(n);
+            }
+            let rem = deadline.saturating_duration_since(Instant::now());
+            ensure!(!rem.is_zero(), "agent timeout");
+            let mut pfd = libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let rc = unsafe {
+                libc::poll(
+                    &mut pfd,
+                    1,
+                    rem.as_millis().min(i32::MAX as u128) as i32,
+                )
+            };
+            ensure!(rc > 0, "agent timeout");
+            let avail = self.out.fill_buf()?;
+            if avail.is_empty() {
+                return Ok(false);
+            }
+        }
+    }
+
     pub(crate) fn call<T: DeserializeOwned>(&mut self, req: Req) -> Result<T> {
         ensure!(!self.failed, "guest agent failed earlier");
-        let res = (|| -> Result<T> {
+        let raw = (|| -> Result<Resp> {
             let mut bytes = serde_json::to_vec(&req)?;
             bytes.push(b'\n');
             ensure!(bytes.len() as u64 <= MAX_MSG, "request too large");
             self.inp.write_all(&bytes)?;
             self.inp.flush()?;
-            if self.out.buffer().is_empty() {
-                let fd = self.out.get_ref().as_raw_fd();
-                let mut pfd = libc::pollfd {
-                    fd,
-                    events: libc::POLLIN,
-                    revents: 0,
-                };
-                ensure!(
-                    unsafe { libc::poll(&mut pfd, 1, 20_000) } > 0,
-                    "agent timeout"
-                );
-            }
             let mut line = Vec::new();
-            ensure!(
-                read_jsonl(&mut self.out, MAX_MSG, &mut line)?,
-                "agent EOF"
-            );
-            match serde_json::from_slice::<Resp>(&line)? {
-                Resp::Ok(v) => Ok(serde_json::from_value(v)?),
-                Resp::Err(m) => bail!("guest agent: {m}"),
-            }
+            ensure!(self.read_line_timeout(&mut line)?, "agent EOF");
+            Ok(serde_json::from_slice::<Resp>(&line)?)
         })();
-        if res.is_err() {
-            self.failed = true;
+        let resp = match raw {
+            Ok(r) => r,
+            Err(e) => {
+                self.failed = true;
+                return Err(e);
+            }
+        };
+        match resp {
+            Resp::Ok(v) => Ok(serde_json::from_value(v)?),
+            Resp::NotApplied(m) => Err(NotApplied(m).into()),
+            Resp::Err(m) => bail!("guest agent: {m}"),
         }
-        res
     }
 }
 

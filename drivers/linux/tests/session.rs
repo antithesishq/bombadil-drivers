@@ -12,8 +12,8 @@ use bombadil_linux::{
     backend::Backend,
     journal::LogBatch,
     model::{
-        Action, Lifecycle, LifecycleAction, MachineState, Node, Operation,
-        PowerState, Segment, resolve,
+        Action, Lifecycle, LifecycleAction, MachineState, Node, NotApplied,
+        Operation, PowerState, Segment, resolve,
     },
     session::{self, Session},
 };
@@ -25,6 +25,7 @@ struct Fixture {
     delay: Duration,
     broken: bool,
     uncertain: bool,
+    refuse_pre_input: bool,
     machine: Option<MachineState>,
     terminated: Arc<AtomicBool>,
 }
@@ -36,21 +37,27 @@ impl Fixture {
                 selector: vec![Segment {
                     role: "Entry".into(),
                     name: "Test input".into(),
+                    index: None,
                 }],
                 enabled: true,
                 showing: true,
                 focused: true,
                 selected: false,
                 editable: true,
+                checked: None,
+                expanded: None,
+                pressed: None,
                 actions: vec![],
                 window_bounds: Some([40, 70, 180, 30]),
                 text: Some(String::new()),
+                value: None,
                 active: true,
             }],
             pending: None,
             delay: Duration::ZERO,
             broken: false,
             uncertain: false,
+            refuse_pre_input: false,
             machine: None,
             terminated: Arc::new(AtomicBool::new(false)),
         }
@@ -74,6 +81,9 @@ impl Backend for Fixture {
         Ok(self.machine.clone())
     }
     fn apply(&mut self, action: &Action) -> Result<()> {
+        if self.refuse_pre_input {
+            return Err(NotApplied("target disappeared".into()).into());
+        }
         action.resolve(&self.nodes)?;
         if self.uncertain {
             anyhow::bail!("input may have been delivered");
@@ -178,18 +188,41 @@ fn rejection_does_not_mutate_and_is_not_reused_for_the_next_action() {
     let (result, rows) = exchange(
         Fixture::new(),
         &[
-            json!({"type":"apply_action", "action":text("not\nprintable")}),
-            json!({"type":"apply_action", "action":text("valid")}),
+            json!({"type":"apply_action", "action":text("not\x07printable")}),
+            json!({"type":"apply_action", "action":text("valid\nline 2 café")}),
             json!({"type":"terminate"}),
         ],
         Duration::from_secs(1),
     );
     result.unwrap();
     assert!(rows[1].get("not_applied").is_none());
-    assert!(rows[2]["not_applied"].as_str().unwrap().contains("ASCII"));
+    assert!(
+        rows[2]["not_applied"]
+            .as_str()
+            .unwrap()
+            .contains("invalid text")
+    );
     assert_eq!(rows[2]["state"]["nodes"][0]["text"], "");
-    assert_eq!(rows[3]["state"]["nodes"][0]["text"], "valid");
+    assert_eq!(rows[3]["state"]["nodes"][0]["text"], "valid\nline 2 café");
     assert!(rows[3].get("not_applied").is_none());
+}
+
+#[test]
+fn pre_input_not_applied_does_not_kill_session() {
+    let mut fixture = Fixture::new();
+    fixture.refuse_pre_input = true;
+    let (result, rows) = exchange(
+        fixture,
+        &[
+            json!({"type":"apply_action", "action":text("first")}),
+            json!({"type":"terminate"}),
+        ],
+        Duration::from_secs(1),
+    );
+    result.unwrap();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[2]["type"], "state");
+    assert_eq!(rows[2]["not_applied"], "target disappeared");
 }
 
 #[test]
@@ -446,9 +479,13 @@ fn window_actions_deserialize_and_validate_camel_case() {
         let op: Operation = serde_json::from_value(raw).unwrap();
         op.validate().unwrap();
     }
-    let invalid = json!({"windowInput":"scroll","x":1.5,"y":0.5,"normalized":true,"deltaX":0,"deltaY":10});
-    let op: Operation = serde_json::from_value(invalid).unwrap();
-    assert!(op.validate().is_err());
+    for invalid in [
+        json!({"windowInput":"scroll","x":1.5,"y":0.5,"normalized":true,"deltaX":0,"deltaY":10}),
+        json!({"windowInput":"scroll","x":0.5,"y":0.5,"normalized":true,"deltaX":0,"deltaY":0}),
+    ] {
+        let op: Operation = serde_json::from_value(invalid).unwrap();
+        assert!(op.validate().is_err());
+    }
 }
 
 #[test]

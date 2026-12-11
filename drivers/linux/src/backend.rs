@@ -1,5 +1,6 @@
 use std::{
     collections::HashSet,
+    os::unix::process::CommandExt,
     process::{Child, Command, Stdio},
     thread::sleep,
     time::{Duration, Instant},
@@ -14,15 +15,22 @@ use crate::{
     journal::{Journal, LogBatch, LogOptions},
     model::{
         Action, Input, LifecycleAction, MachineState, MouseButton, Node,
-        WindowAction, WindowInfo, resolve,
+        NotApplied, WindowAction, WindowInfo, resolve,
     },
     processes::{self, ProcessInfo, SignalAction},
     screenshot::{ScreenshotBlob, WaylandScreencast},
 };
 
 const IO_TO: Duration = Duration::from_secs(3);
+const A11Y_STARTUP_MS: u64 = 1_500;
+const A11Y_RETRY_MS: u64 = 200;
+const MAX_A11Y_FAIL_STREAK: u8 = 5;
 pub const DEFAULT_DAMAGE_SETTLE_MS: u64 = 40;
 pub const DEFAULT_FIXED_SETTLE_MS: u64 = 16;
+
+fn not_applied(msg: impl Into<String>) -> anyhow::Error {
+    NotApplied(msg.into()).into()
+}
 
 pub struct DesktopConfig {
     pub screenshots: bool,
@@ -68,6 +76,7 @@ pub struct DesktopBackend {
     a11y: Option<Accessibility>,
     has_a11y: bool,
     a11y_retry: Instant,
+    a11y_fail_streak: u8,
     last_a11y_err: Option<String>,
     comp: Compositor,
     input: WaylandInput,
@@ -79,7 +88,6 @@ pub struct DesktopBackend {
     nodes: Vec<Node>,
     wins: Vec<WindowInfo>,
     last_win: Option<String>,
-    last_bounds: Option<[i32; 4]>,
     seen: HashSet<String>,
     pid: u32,
     child: Child,
@@ -104,12 +112,21 @@ impl DesktopBackend {
             .flatten();
         let fd = std::os::fd::AsFd::as_fd(&std::io::stderr())
             .try_clone_to_owned()?;
-        let child = Command::new(&args[0])
-            .args(&args[1..])
+        let mut cmd = Command::new(&args[0]);
+        cmd.args(&args[1..])
             .stdin(Stdio::null())
-            .stdout(Stdio::from(fd))
-            .spawn()
-            .context("launch application")?;
+            .stdout(Stdio::from(fd));
+        // Isolate the target app in its own process group so terminate() reaps
+        // spawned renderers/WebContent/wrapper children cleanly.
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setpgid(0, 0) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let child = cmd.spawn().context("launch application")?;
         let a11y = Accessibility::connect()
             .inspect_err(|e| eprintln!("[bombadil-linux] AT-SPI off ({e:#})"))
             .ok();
@@ -117,6 +134,7 @@ impl DesktopBackend {
             a11y,
             has_a11y: false,
             a11y_retry: Instant::now(),
+            a11y_fail_streak: 0,
             last_a11y_err: None,
             comp,
             input,
@@ -128,7 +146,6 @@ impl DesktopBackend {
             nodes: Vec::new(),
             wins: Vec::new(),
             last_win: None,
-            last_bounds: None,
             seen: HashSet::new(),
             pid: child.id(),
             child,
@@ -150,8 +167,27 @@ impl DesktopBackend {
             .collect())
     }
 
+    fn app_pids(&self) -> Vec<u32> {
+        let mut pids: Vec<u32> = self
+            .wins
+            .iter()
+            .filter(|w| w.is_visible())
+            .map(|w| w.pid)
+            .collect();
+        for w in &self.wins {
+            if !pids.contains(&w.pid) {
+                pids.push(w.pid);
+            }
+        }
+        if !pids.contains(&self.pid) {
+            pids.push(self.pid);
+        }
+        pids
+    }
+
     fn wait_ready(&mut self) -> Result<()> {
         let (start, mut mapped) = (Instant::now(), None);
+        let a11y_budget = Duration::from_millis(A11Y_STARTUP_MS);
         loop {
             if let Some(st) = self.child.try_wait()? {
                 bail!("app exited: {st}");
@@ -160,21 +196,18 @@ impl DesktopBackend {
             if !wins.is_empty() {
                 let first = *mapped.get_or_insert_with(Instant::now);
                 self.wins = wins;
+                let pids = self.app_pids();
                 if let Some(a) = &mut self.a11y {
-                    match a.nodes(self.wins[0].pid) {
+                    match a.nodes_for_pids(&pids) {
                         Ok(ns) if ns.iter().any(Node::interactable) => {
                             self.nodes = ns;
                             self.has_a11y = true;
                         }
-                        Ok(_)
-                            if first.elapsed() < Duration::from_millis(250) =>
-                        {
+                        Ok(_) if first.elapsed() < a11y_budget => {
                             sleep(Duration::from_millis(25));
                             continue;
                         }
-                        Err(e)
-                            if first.elapsed() < Duration::from_millis(250) =>
-                        {
+                        Err(e) if first.elapsed() < a11y_budget => {
                             self.last_a11y_err = Some(format!("{e:#}"));
                             sleep(Duration::from_millis(25));
                             continue;
@@ -185,12 +218,13 @@ impl DesktopBackend {
                                 "[bombadil-linux] AT-SPI not ready ({msg})"
                             );
                             self.last_a11y_err = Some(msg);
-                            self.a11y_retry =
-                                Instant::now() + Duration::from_millis(500);
+                            self.a11y_retry = Instant::now()
+                                + Duration::from_millis(A11Y_RETRY_MS);
                         }
-                        Ok(_) => {
-                            self.a11y_retry =
-                                Instant::now() + Duration::from_millis(500);
+                        Ok(ns) => {
+                            self.nodes = ns;
+                            self.a11y_retry = Instant::now()
+                                + Duration::from_millis(A11Y_RETRY_MS);
                         }
                     }
                 }
@@ -206,28 +240,40 @@ impl DesktopBackend {
     }
 
     fn snapshot(&mut self) -> Result<Vec<Node>> {
-        let pid = self.wins.first().map_or(self.pid, |w| w.pid);
-        let ns = self.a11y.as_mut().context("no AT-SPI")?.nodes(pid)?;
+        let pids = self.app_pids();
+        let ns = self
+            .a11y
+            .as_mut()
+            .context("no AT-SPI")?
+            .nodes_for_pids(&pids)?;
         self.nodes = ns.clone();
         Ok(ns)
     }
 
     fn find_win(&mut self, title: Option<&str>) -> Result<WindowInfo> {
-        if title.is_none()
-            && let Some(w) =
-                self.wins.iter().find(|w| w.focused && w.is_visible())
-        {
-            return Ok(w.clone());
-        }
         let dl = Instant::now() + Duration::from_millis(500);
         loop {
             let ws = self.app_wins(true)?;
+            self.wins = ws.clone();
             let win = match title {
                 Some(t) => {
                     let mut m: Vec<_> =
-                        ws.into_iter().filter(|w| w.title == t).collect();
-                    ensure!(m.len() <= 1, "ambiguous windows for {t:?}");
-                    m.pop()
+                        ws.iter().filter(|w| w.title == t).cloned().collect();
+                    if m.is_empty() && ws.len() == 1 {
+                        ws.into_iter().next()
+                    } else if m.len() > 1 {
+                        let foc: Vec<_> =
+                            m.into_iter().filter(|w| w.focused).collect();
+                        if foc.len() == 1 {
+                            foc.into_iter().next()
+                        } else {
+                            return Err(not_applied(format!(
+                                "ambiguous windows for {t:?}"
+                            )));
+                        }
+                    } else {
+                        m.pop()
+                    }
                 }
                 None => ws
                     .iter()
@@ -236,15 +282,11 @@ impl DesktopBackend {
                     .cloned(),
             };
             if let Some(w) = win {
-                if self.last_bounds.is_some_and(|p| p != w.bounds)
-                    && let Some(a) = &mut self.a11y
-                {
-                    a.invalidate_bounds();
-                }
-                self.last_bounds = Some(w.bounds);
                 return Ok(w);
             }
-            ensure!(title.is_some() && Instant::now() < dl, "no window");
+            if title.is_none() || Instant::now() >= dl {
+                return Err(not_applied("no window"));
+            }
             sleep(Duration::from_millis(5));
         }
     }
@@ -253,7 +295,9 @@ impl DesktopBackend {
         self.comp.focus_window(id)?;
         let dl = Instant::now() + IO_TO;
         while self.comp.active_window()?.as_deref() != Some(id) {
-            ensure!(Instant::now() < dl, "window did not acquire focus");
+            if Instant::now() >= dl {
+                return Err(not_applied("window did not acquire focus"));
+            }
             sleep(Duration::from_millis(5));
         }
         Ok(())
@@ -275,7 +319,9 @@ impl DesktopBackend {
         } else {
             (x.round() as i64, y.round() as i64)
         };
-        ensure!(lx >= 0 && ly >= 0 && lx < ww && ly < wh, "outside window");
+        if !(lx >= 0 && ly >= 0 && lx < ww && ly < wh) {
+            return Err(not_applied("outside window"));
+        }
         let (ax, ay) = (wx + lx, wy + ly);
         let fits = |m: &Monitor| {
             (0..i64::from(m.width)).contains(&ax)
@@ -283,9 +329,101 @@ impl DesktopBackend {
         };
         if !fits(&self.mon) {
             self.mon = Monitor::validate_single(&self.comp.monitors()?)?;
-            ensure!(fits(&self.mon), "target outside monitor");
+            if !fits(&self.mon) {
+                return Err(not_applied("target outside monitor"));
+            }
         }
         Ok((ax, ay))
+    }
+
+    fn settle_after_window_input(&mut self, action: &WindowAction, seq: u64) {
+        if self.settle.is_zero() {
+            return;
+        }
+        let started = Instant::now();
+        let has_watch = self.has_a11y
+            && self.a11y.as_ref().is_some_and(Accessibility::has_watcher);
+        match action {
+            WindowAction::Wait => {
+                if let Some(sc) = &self.shots {
+                    sc.wait_for_frame(seq, self.settle);
+                } else {
+                    sleep(self.settle);
+                }
+            }
+            WindowAction::Scroll { .. } => {
+                // Smooth scroll animations span multiple frames; wait for
+                // visual quiescence so AT-SPI extents are not cached mid-scroll.
+                let budget = self.settle.max(Duration::from_millis(80));
+                if let Some(sc) = &self.shots {
+                    let mut cur = seq;
+                    let mut quiet = Duration::from_millis(25);
+                    while started.elapsed() < budget {
+                        let rem = budget.saturating_sub(started.elapsed());
+                        let wait = rem.min(quiet);
+                        if !sc.wait_for_frame(cur, wait) {
+                            break;
+                        }
+                        cur = sc.visual_seq();
+                        quiet = Duration::from_millis(25);
+                    }
+                } else if has_watch {
+                    if let Some(a) = &self.a11y {
+                        a.wait_for_event(budget);
+                    }
+                } else {
+                    sleep(budget);
+                }
+            }
+            WindowAction::Click { double: true, .. }
+            | WindowAction::Hover { .. } => {
+                let budget = (self.settle * 2).min(Duration::from_millis(120));
+                if has_watch {
+                    if let Some(a) = &self.a11y {
+                        a.wait_for_event(budget);
+                    }
+                } else if let Some(sc) = &self.shots {
+                    sc.wait_for_frame(seq, self.settle);
+                } else {
+                    sleep(self.settle);
+                }
+            }
+            WindowAction::Click { .. } => {
+                if let Some(sc) = &self.shots {
+                    sc.wait_for_frame(seq, self.settle);
+                    // Avoid snapping AT-SPI immediately on a ~14ms hover/ripple
+                    // damage frame before Electron/Qt commits DOM/a11y updates.
+                    if has_watch {
+                        let rem = self
+                            .settle
+                            .saturating_sub(started.elapsed())
+                            .min(Duration::from_millis(16));
+                        if !rem.is_zero()
+                            && let Some(a) = &self.a11y
+                        {
+                            a.wait_for_event(rem);
+                        }
+                    }
+                } else if has_watch {
+                    if let Some(a) = &self.a11y {
+                        a.wait_for_event(self.settle);
+                    }
+                } else {
+                    sleep(self.settle);
+                }
+            }
+            _ => {
+                if let Some(sc) = &self.shots {
+                    sc.wait_for_frame(seq, self.settle);
+                } else if has_watch {
+                    if let Some(a) = &self.a11y {
+                        a.wait_for_event(self.settle);
+                    }
+                } else {
+                    sleep(self.settle);
+                }
+            }
+        }
     }
 }
 
@@ -308,15 +446,24 @@ impl Backend for DesktopBackend {
         self.procs.then(processes::snapshot).transpose()
     }
     fn screenshot(&mut self) -> Result<Option<ScreenshotBlob>> {
-        self.shots
-            .as_ref()
-            .map(WaylandScreencast::latest_blob)
-            .transpose()
+        let Some(sc) = &self.shots else {
+            return Ok(None);
+        };
+        match sc.latest_blob() {
+            Ok(b) => Ok(Some(b)),
+            Err(e) => {
+                eprintln!("[bombadil-linux] screencast stopped ({e:#})");
+                self.shots = None;
+                Ok(None)
+            }
+        }
     }
     fn wait_for_change(&mut self, d: Duration) -> Result<()> {
-        self.a11y
-            .as_ref()
-            .map_or_else(|| sleep(d), |a| a.wait_for_event(d));
+        if let Some(a) = &self.a11y {
+            a.wait_for_event(d);
+        } else {
+            sleep(d);
+        }
         Ok(())
     }
 
@@ -331,12 +478,39 @@ impl Backend for DesktopBackend {
             return Ok((true, Vec::new()));
         }
         if self.has_a11y {
-            return Ok((true, self.snapshot()?));
+            match self.snapshot() {
+                Ok(ns) => {
+                    self.a11y_fail_streak = 0;
+                    return Ok((true, ns));
+                }
+                Err(e) => {
+                    if self.child.try_wait()?.is_some() {
+                        self.nodes.clear();
+                        self.wins.clear();
+                        return Ok((false, Vec::new()));
+                    }
+                    self.a11y_fail_streak =
+                        self.a11y_fail_streak.saturating_add(1);
+                    let msg = format!("{e:#}");
+                    if self.last_a11y_err.as_deref() != Some(&msg) {
+                        eprintln!("[bombadil-linux] AT-SPI glitch ({msg})");
+                        self.last_a11y_err = Some(msg);
+                    }
+                    if let Some(a) = &mut self.a11y {
+                        a.invalidate_all();
+                    }
+                    if self.a11y_fail_streak >= MAX_A11Y_FAIL_STREAK {
+                        return Err(e);
+                    }
+                    return Ok((true, Vec::new()));
+                }
+            }
         }
         if Instant::now() >= self.a11y_retry {
             match self.snapshot() {
                 Ok(ns) if !ns.is_empty() => {
                     self.has_a11y = true;
+                    self.a11y_fail_streak = 0;
                     return Ok((true, ns));
                 }
                 Err(e) => {
@@ -348,25 +522,41 @@ impl Backend for DesktopBackend {
                 }
                 Ok(_) => {}
             }
-            self.a11y_retry = Instant::now() + Duration::from_millis(500);
+            self.a11y_retry =
+                Instant::now() + Duration::from_millis(A11Y_RETRY_MS);
         }
         Ok((true, Vec::new()))
     }
 
     fn apply(&mut self, action: &Action) -> Result<()> {
-        action.validate()?;
+        action
+            .validate()
+            .map_err(|e| not_applied(format!("{e:#}")))?;
         if let Some(a) = &mut self.a11y {
             a.drain_events();
         }
         let mut node = match action.resolve(&self.nodes) {
             Ok(n) => n.clone(),
-            Err(_) => action.resolve(&self.snapshot()?)?.clone(),
+            Err(_) => {
+                let snap = self
+                    .snapshot()
+                    .map_err(|e| not_applied(format!("{e:#}")))?;
+                action
+                    .resolve(&snap)
+                    .map_err(|e| not_applied(format!("{e:#}")))?
+                    .clone()
+            }
         };
         let pos = action
             .target
             .iter()
-            .position(|s| matches!(s.role.as_str(), "Frame" | "Dialog"))
-            .context("target has no window ancestor")?;
+            .position(|s| {
+                matches!(
+                    s.role.as_str(),
+                    "Frame" | "Dialog" | "Alert" | "Window"
+                )
+            })
+            .ok_or_else(|| not_applied("target has no window ancestor"))?;
         let name = action.target[pos].name.as_str();
         let mut win = self.find_win(Some(name))?;
         let switched = self.last_win.as_deref() != Some(win.id.as_str());
@@ -391,7 +581,12 @@ impl Backend for DesktopBackend {
         }
         if !win.focused || switched {
             win = self.find_win(Some(name))?;
-            node = action.resolve(&self.snapshot()?)?.clone();
+            let snap =
+                self.snapshot().map_err(|e| not_applied(format!("{e:#}")))?;
+            node = action
+                .resolve(&snap)
+                .map_err(|e| not_applied(format!("{e:#}")))?
+                .clone();
         }
         if let Input::Chord { keys } = &action.input {
             return self.input.press_chord(keys);
@@ -400,12 +595,24 @@ impl Backend for DesktopBackend {
             action.input,
             Input::Key { .. } | Input::ReplaceText { .. }
         );
-        if matches!(action.input, Input::ReplaceText { .. }) {
-            ensure!(node.editable && node.text.is_some(), "not editable");
+        if matches!(action.input, Input::ReplaceText { .. }) && !node.editable {
+            return Err(not_applied("not editable"));
         }
         if !kbd || !node.focused {
-            let [x, y, w, h] = node.window_bounds.context("no bounds")?;
-            let (cx, cy) = (f64::from(x + w / 2), f64::from(y + h / 2));
+            let [x, y, w, h] =
+                node.window_bounds.ok_or_else(|| not_applied("no bounds"))?;
+            let [_, _, ww, wh] = win.bounds;
+            // Clamp partially-clipped or GTK4 CSD negative-origin widgets to
+            // their visible intersection within the window before clicking.
+            let x0 = x.max(0);
+            let y0 = y.max(0);
+            let x1 = x.saturating_add(w).min(ww);
+            let y1 = y.saturating_add(h).min(wh);
+            if x1 <= x0 || y1 <= y0 {
+                return Err(not_applied("outside window"));
+            }
+            let (cx, cy) =
+                (f64::from(x0 + (x1 - x0) / 2), f64::from(y0 + (y1 - y0) / 2));
             let (ax, ay) = self.coords(&win, cx, cy, false)?;
             let dbl = matches!(action.input, Input::DoubleClick);
             self.input
@@ -413,7 +620,24 @@ impl Backend for DesktopBackend {
             if kbd {
                 let (dl, mut d) =
                     (Instant::now() + IO_TO, Duration::from_millis(2));
-                while !resolve(&self.snapshot()?, &action.target)?.focused {
+                loop {
+                    let snap = self.snapshot()?;
+                    let focused = resolve(&snap, &action.target)
+                        .is_ok_and(|n| n.focused)
+                        || snap.iter().any(|n| {
+                            n.focused
+                                && (n.selector.starts_with(&action.target)
+                                    || (matches!(
+                                        action.input,
+                                        Input::ReplaceText { .. }
+                                    ) && n.editable
+                                        && n.selector.starts_with(
+                                            &action.target[..=pos],
+                                        )))
+                        });
+                    if focused {
+                        break;
+                    }
                     let act = self.comp.active_window()?;
                     ensure!(
                         act.as_deref() == Some(win.id.as_str()),
@@ -433,7 +657,12 @@ impl Backend for DesktopBackend {
     }
 
     fn apply_window(&mut self, action: &WindowAction) -> Result<()> {
-        action.validate()?;
+        action
+            .validate()
+            .map_err(|e| not_applied(format!("{e:#}")))?;
+        if let Some(a) = &mut self.a11y {
+            a.drain_events();
+        }
         let seq = self.shots.as_ref().map_or(0, WaylandScreencast::visual_seq);
         if !matches!(action, WindowAction::Wait) {
             let win = self.find_win(None)?;
@@ -476,17 +705,14 @@ impl Backend for DesktopBackend {
                 W::Wait => {}
             }
         }
-        if !self.settle.is_zero() {
-            if let Some(sc) = &self.shots {
-                sc.wait_for_frame(seq, self.settle);
-            } else {
-                sleep(self.settle);
-            }
-        }
+        self.settle_after_window_input(action, seq);
         Ok(())
     }
 
     fn terminate(&mut self) -> Result<()> {
+        unsafe {
+            libc::kill(-(self.pid as libc::pid_t), libc::SIGKILL);
+        }
         if self.child.try_wait()?.is_none() {
             let _ = self.child.kill();
         }

@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 
 use crate::{
     backend::Backend,
-    model::{DesktopState, MachineState, Node, Operation},
+    model::{DesktopState, MachineState, Node, NotApplied, Operation},
     processes::ProcessInfo,
     screenshot::ScreenshotBlob,
 };
@@ -339,7 +339,13 @@ pub fn serve_with_timeout<B: Backend>(
                             Ok(a)
                         });
                     match parsed {
-                        Ok(a) => sess.apply(a, &state)?,
+                        Ok(a) => match sess.apply(a, &state) {
+                            Ok(()) => {}
+                            Err(e) if e.is::<NotApplied>() => {
+                                not_applied = Some(e.to_string());
+                            }
+                            Err(e) => return Err(e),
+                        },
                         Err(e) => not_applied = Some(e.to_string()),
                     }
                     (state, shot) = sess.observe_with_screenshot()?;
