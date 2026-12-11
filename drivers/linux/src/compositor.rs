@@ -122,6 +122,7 @@ impl Compositor {
     }
 
     fn hypr(&self, cmd: &str) -> Result<Vec<u8>> {
+        const MAX_HYPR: u64 = 16 << 20;
         let Self::Hyprland(p) = self else {
             unreachable!()
         };
@@ -129,7 +130,11 @@ impl Compositor {
         s.write_all(cmd.as_bytes())?;
         s.flush()?;
         let mut out = Vec::with_capacity(16 * 1024);
-        s.read_to_end(&mut out)?;
+        s.take(MAX_HYPR + 1).read_to_end(&mut out)?;
+        ensure!(
+            out.len() as u64 <= MAX_HYPR,
+            "Hyprland IPC payload too large"
+        );
         Ok(out)
     }
 
@@ -150,7 +155,7 @@ impl Compositor {
                     height: i32_at(r, "height"),
                     scale: o["scale"].as_f64().unwrap_or(1.0),
                     transform: i32::from(
-                        o["transform"].as_str() != Some("normal"),
+                        !o["transform"].as_str().is_none_or(|t| t == "normal"),
                     ),
                 }
             })
@@ -164,17 +169,11 @@ impl Compositor {
             return Ok(wins);
         }
         let raw: Vec<Value> = jparse(&self.hypr("j/clients")?)?;
-        let mut act = raw
-            .iter()
-            .find(|c| {
-                c["focusHistoryID"] == 0
-                    && c["mapped"] == true
-                    && c["hidden"] != true
-            })
-            .and_then(|c| c["address"].as_str().map(str::to_owned));
-        if act.is_none() && !raw.is_empty() {
-            act = self.active_window()?;
-        }
+        let act = if raw.is_empty() {
+            None
+        } else {
+            self.active_window()?
+        };
         let i = |v: &Value| v.as_i64().unwrap_or(0) as i32;
         Ok(raw
             .into_iter()
@@ -237,7 +236,8 @@ impl Compositor {
 }
 
 fn walk_sway(n: &Value, wins: &mut Vec<WindowInfo>) {
-    if let (Some(pid), Some(name)) = (n["pid"].as_u64(), n["name"].as_str()) {
+    if let Some(pid) = n["pid"].as_u64() {
+        let name = n["name"].as_str().unwrap_or("");
         let (r, w) = (&n["rect"], &n["window_rect"]);
         let (rx, ry) = (i32_at(r, "x"), i32_at(r, "y"));
         let (dx, dy, b) = if w.is_object() {
@@ -295,16 +295,26 @@ mod tests {
             "nodes": [{"id": 5, "pid": 1234, "name": "Main", "focused": false, "visible": true,
                 "rect": {"x": 0, "y": 25, "width": 1280, "height": 695},
                 "window_rect": {"x": 2, "y": 0, "width": 1276, "height": 693}}],
-            "floating_nodes": [{"id": 9, "pid": 1234, "name": "Dialog", "focused": true, "visible": true,
-                "rect": {"x": 400, "y": 200, "width": 300, "height": 150},
-                "window_rect": {"x": 2, "y": 2, "width": 296, "height": 146}}]
+            "floating_nodes": [
+                {"id": 9, "pid": 1234, "name": "Dialog", "focused": true, "visible": true,
+                 "rect": {"x": 400, "y": 200, "width": 300, "height": 150},
+                 "window_rect": {"x": 2, "y": 2, "width": 296, "height": 146}},
+                {"id": 10, "pid": 1234, "name": null, "focused": false, "visible": true,
+                 "rect": {"x": 10, "y": 10, "width": 100, "height": 50}}
+            ]
         });
         let mut wins = Vec::new();
         walk_sway(&tree, &mut wins);
         let act = wins.iter().find(|w| w.focused).map(|w| w.id.as_str());
         assert_eq!(
-            (act, wins.len(), wins[0].bounds, wins[1].bounds),
-            (Some("9"), 2, [2, 25, 1276, 693], [402, 202, 296, 146])
+            (
+                act,
+                wins.len(),
+                wins[0].bounds,
+                wins[1].bounds,
+                wins[2].title.as_str()
+            ),
+            (Some("9"), 3, [2, 25, 1276, 693], [402, 202, 296, 146], "")
         );
     }
 }

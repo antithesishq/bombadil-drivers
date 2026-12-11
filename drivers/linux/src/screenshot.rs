@@ -76,6 +76,7 @@ struct Wl {
     out: Option<WlOutput>,
     mgr: Option<(Mgr, u32)>,
     info: Option<(Fmt, u32, u32, u32)>,
+    buf_done: bool,
     flags: u32,
     ready: bool,
     failed: bool,
@@ -130,8 +131,18 @@ impl Dispatch<Frame, ()> for Wl {
                 height,
                 stride,
             } => {
-                s.info = Some((f, width, height, stride));
+                let supported = matches!(
+                    f,
+                    Fmt::Argb8888
+                        | Fmt::Xrgb8888
+                        | Fmt::Abgr8888
+                        | Fmt::Xbgr8888
+                );
+                if s.info.is_none() || supported {
+                    s.info = Some((f, width, height, stride));
+                }
             }
+            frame::Event::BufferDone => s.buf_done = true,
             frame::Event::Flags { flags } => {
                 s.flags = match flags {
                     WEnum::Value(f) => f.bits(),
@@ -181,19 +192,42 @@ impl Capturer {
     }
 
     fn capture(&mut self, dmg: bool) -> Result<Option<ScreenshotBlob>> {
-        (self.st.info, self.st.flags, self.st.ready, self.st.failed) =
-            (None, 0, false, false);
+        (
+            self.st.info,
+            self.st.buf_done,
+            self.st.flags,
+            self.st.ready,
+            self.st.failed,
+        ) = (None, false, 0, false, false);
         let qh = self.q.handle();
         let (mgr, ver) = self.st.mgr.as_ref().unwrap();
         let (ver, out) = (*ver, self.st.out.as_ref().unwrap());
         let fr = mgr.capture_output(0, out, &qh, ());
-        let mut ok = self.wait(|s| s.info.is_some() || s.failed)?;
+        let mut ok = if ver >= 3 {
+            self.wait(|s| s.buf_done || s.failed)?
+        } else {
+            self.wait(|s| s.info.is_some() || s.failed)?
+        };
         if ok && !self.st.failed {
-            let (fmt, w, h, st) = self.st.info.unwrap();
+            let Some((fmt, w, h, st)) = self.st.info else {
+                fr.destroy();
+                let _ = self.conn.flush();
+                bail!("Wayland screencopy reported no shm buffer");
+            };
             let dims = (w, h, st, fmt);
             let reused = self.shm.as_ref().is_some_and(|b| b.dims == dims);
             if !reused {
                 self.shm = None;
+                let row_bytes =
+                    w.checked_mul(4).context("row size overflow")?;
+                ensure!(
+                    w > 0
+                        && h > 0
+                        && w <= u32::from(u16::MAX)
+                        && h <= u32::from(u16::MAX)
+                        && st >= row_bytes,
+                    "invalid screencopy geometry {w}x{h} stride {st}"
+                );
                 let sz =
                     (st as usize).checked_mul(h as usize).context("size")?;
                 let f = create_memfd("bombadil-screencopy")?;
@@ -321,27 +355,33 @@ impl WaylandScreencast {
             Arc::new(Shared(Mutex::new((first, 1, None)), Condvar::new()));
         let sh = shared.clone();
         let worker = thread::spawn(move || {
+            let mut errs = 0u8;
             while !cap.stop.load(Ordering::Acquire) {
                 match cap.capture(true) {
                     Ok(None) if !cap.stop.load(Ordering::Acquire) => {
+                        errs = 0;
                         thread::sleep(Duration::from_millis(4));
                     }
                     Ok(None) => break,
-                    res => {
-                        let failed = res.is_err();
+                    Ok(Some(b)) => {
+                        errs = 0;
                         if let Ok(mut g) = sh.0.lock() {
-                            match res {
-                                Ok(Some(b)) => {
-                                    (g.0, g.1) = (b, g.1.wrapping_add(1))
-                                }
-                                Err(e) => g.2 = Some(format!("{e:#}")),
-                                Ok(None) => {}
-                            }
+                            (g.0, g.1) = (b, g.1.wrapping_add(1));
                             sh.1.notify_all();
                         }
-                        if failed {
-                            break;
+                    }
+                    Err(e) => {
+                        errs = errs.saturating_add(1);
+                        cap.shm = None;
+                        if errs < 5 && !cap.stop.load(Ordering::Acquire) {
+                            thread::sleep(Duration::from_millis(50));
+                            continue;
                         }
+                        if let Ok(mut g) = sh.0.lock() {
+                            g.2 = Some(format!("{e:#}"));
+                            sh.1.notify_all();
+                        }
+                        break;
                     }
                 }
             }
