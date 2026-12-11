@@ -1,255 +1,153 @@
 package me.uzaaft.bombadil.android
 
 import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import java.io.Closeable
 import java.io.File
 import java.io.InputStream
+import java.math.BigInteger
+import java.net.InetAddress
 import java.net.Socket
 import java.nio.file.Files
+import java.security.KeyPair
+import java.security.KeyPairGenerator
 import java.security.KeyStore
 import java.security.MessageDigest
+import java.security.PrivateKey
+import java.security.PublicKey
 import java.security.SecureRandom
+import java.security.Signature
 import java.security.cert.CertificateFactory
 import java.security.cert.X509Certificate
+import java.time.Instant
+import java.time.ZoneOffset
+import java.time.format.DateTimeFormatter
+import java.time.temporal.ChronoUnit
+import java.util.Base64
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicInteger
 import javax.net.ssl.KeyManagerFactory
 import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLSocket
 
-/**
- * Raw TLS ClientHello record peeked from a transparent TLS connection together
- * with the extracted SNI `host_name` (or `null` if absent/unparseable).
- */
-internal class TlsClientHello(
-    val record: ByteArray,
-    val sniHost: String?,
-)
+internal class TlsClientHello(val record: ByteArray, val sniHost: String?)
 
-/**
- * Ephemeral per-session root CA and cached per-host leaf certificate generator
- * backed exclusively by JDK `keytool` (zero external dependencies).
- *
- * Also provides pure-Kotlin TLS ClientHello peeking/SNI extraction and server-side
- * [SSLSocket] wrapping for both HTTP `CONNECT` and transparent TLS MITM handshakes.
- */
+/** Ephemeral root CA + fast in-memory per-host leaf certs (zero `keytool` forks), plus TLS ClientHello SNI peeking. */
 internal class MitmCertificateAuthority private constructor(
     private val tempDir: File,
-    private val keytoolPath: String,
-    private val storePassword: String,
-    private val caKeystore: File,
-    private val caPemFile: File,
+    private val caPrivateKey: PrivateKey,
+    private val caIssuerDer: ByteArray,
+    private val leafKeyPair: KeyPair,
+    private val storePassword: CharArray,
     val certificate: X509Certificate,
     val subjectHash: String,
     val androidCertFile: File,
     private val log: (String) -> Unit,
 ) : Closeable {
-
     private val leafContexts = ConcurrentHashMap<String, SSLContext>()
-    private val leafSeq = AtomicInteger(0)
-    private val signLock = Any()
+    private val rng = SecureRandom()
 
-    /** Returns a cached server-side [SSLContext] signed by this CA for [rawHost]. */
-    fun sslContextForHost(rawHost: String): SSLContext {
-        val host = sanitizeHost(rawHost)
-        return leafContexts.computeIfAbsent(host) { generateLeafContext(it) }
-    }
+    fun sslContextForHost(rawHost: String): SSLContext =
+        leafContexts.computeIfAbsent(sanitizeHost(rawHost), ::generateLeafContext)
 
-    /**
-     * Wraps an accepted transparent TLS [client] socket after [consumedRecord] was already
-     * read for SNI inspection, replaying those bytes into JSSE and completing the handshake.
-     */
-    fun wrapTransparentTlsSocket(
-        client: Socket,
-        consumedRecord: ByteArray,
-        sniHost: String,
-        soTimeoutMs: Int,
-    ): SSLSocket {
-        val sslSocket = sslContextForHost(sniHost).socketFactory.createSocket(
-            client,
-            ByteArrayInputStream(consumedRecord),
-            true,
-        ) as SSLSocket
-        sslSocket.soTimeout = soTimeoutMs
-        sslSocket.useClientMode = false
-        sslSocket.startHandshake()
-        return sslSocket
-    }
+    fun wrapTransparentTlsSocket(client: Socket, consumedRecord: ByteArray, sniHost: String, soTimeoutMs: Int): SSLSocket =
+        (sslContextForHost(sniHost).socketFactory.createSocket(client, ByteArrayInputStream(consumedRecord), true) as SSLSocket)
+            .apply { soTimeout = soTimeoutMs; useClientMode = false; startHandshake() }
 
-    /**
-     * Wraps an accepted HTTP `CONNECT` [client] socket with a server-side TLS handshake
-     * presenting a dynamically signed certificate for [host].
-     */
-    fun wrapConnectTlsSocket(
-        client: Socket,
-        host: String,
-        port: Int,
-        soTimeoutMs: Int,
-    ): SSLSocket {
-        val sslSocket = sslContextForHost(host).socketFactory.createSocket(
-            client,
-            host,
-            port,
-            true,
-        ) as SSLSocket
-        sslSocket.soTimeout = soTimeoutMs
-        sslSocket.useClientMode = false
-        sslSocket.startHandshake()
-        return sslSocket
-    }
+    fun wrapConnectTlsSocket(client: Socket, host: String, port: Int, soTimeoutMs: Int): SSLSocket =
+        (sslContextForHost(host).socketFactory.createSocket(client, host, port, true) as SSLSocket)
+            .apply { soTimeout = soTimeoutMs; useClientMode = false; startHandshake() }
 
     private fun generateLeafContext(host: String): SSLContext {
-        val id = leafSeq.incrementAndGet()
-        val leafP12 = File(tempDir, "leaf-$id.p12")
-        val leafCsr = File(tempDir, "leaf-$id.csr")
-        val leafPem = File(tempDir, "leaf-$id.pem")
-        val sanExt = if (isIpLiteral(host)) "san=ip:$host" else "san=dns:$host"
-
-        try {
-            runKeytool(
-                keytoolPath,
-                "-genkeypair",
-                "-alias", "leaf",
-                "-keyalg", "RSA",
-                "-keysize", "2048",
-                "-dname", "CN=$host",
-                "-startdate", "-1d",
-                "-validity", "3",
-                "-storetype", "PKCS12",
-                "-keystore", leafP12.absolutePath,
-                "-storepass", storePassword,
-                "-keypass", storePassword,
-            )
-            runKeytool(
-                keytoolPath,
-                "-importcert",
-                "-noprompt",
-                "-alias", "ca",
-                "-file", caPemFile.absolutePath,
-                "-keystore", leafP12.absolutePath,
-                "-storepass", storePassword,
-            )
-            runKeytool(
-                keytoolPath,
-                "-certreq",
-                "-alias", "leaf",
-                "-keystore", leafP12.absolutePath,
-                "-storepass", storePassword,
-                "-file", leafCsr.absolutePath,
-            )
-            synchronized(signLock) {
-                runKeytool(
-                    keytoolPath,
-                    "-gencert",
-                    "-alias", "ca",
-                    "-keystore", caKeystore.absolutePath,
-                    "-storepass", storePassword,
-                    "-infile", leafCsr.absolutePath,
-                    "-outfile", leafPem.absolutePath,
-                    "-startdate", "-1d",
-                    "-validity", "3",
-                    "-ext", sanExt,
-                    "-ext", "eku=serverAuth",
-                    "-ext", "bc:c=ca:false",
-                )
-            }
-            runKeytool(
-                keytoolPath,
-                "-importcert",
-                "-noprompt",
-                "-alias", "leaf",
-                "-file", leafPem.absolutePath,
-                "-keystore", leafP12.absolutePath,
-                "-storepass", storePassword,
-            )
-
-            val pwChars = storePassword.toCharArray()
-            val keyStore = KeyStore.getInstance("PKCS12")
-            leafP12.inputStream().use { keyStore.load(it, pwChars) }
-
-            val kmf = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm())
-            kmf.init(keyStore, pwChars)
-
-            return SSLContext.getInstance("TLS").apply {
-                init(kmf.keyManagers, null, SecureRandom())
-            }
-        } finally {
-            leafP12.delete()
-            leafCsr.delete()
-            leafPem.delete()
+        val now = Instant.now()
+        val subjectDer = derName(listOf(OID_CN to host))
+        val sanEntry = if (IPV4_REGEX.matches(host) || ':' in host) {
+            val ipBytes = runCatching { InetAddress.getByName(host).address }.getOrNull()
+            if (ipBytes != null) derTag(0x87, ipBytes) else derTag(0x82, host.toByteArray(Charsets.US_ASCII))
+        } else {
+            derTag(0x82, host.toByteArray(Charsets.US_ASCII))
         }
+        val extensions = listOf(
+            derExtension(OID_BASIC_CONSTRAINTS, critical = true, value = derSeq()),
+            derExtension(OID_KEY_USAGE, critical = true, value = derBitString(byteArrayOf(0xA0.toByte()), unusedBits = 5)),
+            derExtension(OID_EXT_KEY_USAGE, critical = false, value = derSeq(derOid(OID_SERVER_AUTH))),
+            derExtension(OID_SUBJECT_ALT_NAME, critical = false, value = derSeq(sanEntry)),
+        )
+        val leafCert = signCertificate(
+            serial = randomSerial(rng),
+            issuerDer = caIssuerDer,
+            subjectDer = subjectDer,
+            subjectPublicKey = leafKeyPair.public,
+            signerPrivateKey = caPrivateKey,
+            notBefore = now.minus(1, ChronoUnit.DAYS),
+            notAfter = now.plus(3, ChronoUnit.DAYS),
+            extensions = extensions,
+        )
+        val ks = KeyStore.getInstance("PKCS12").apply {
+            load(null, null)
+            setKeyEntry("leaf", leafKeyPair.private, storePassword, arrayOf(leafCert, certificate))
+        }
+        val kmf = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm()).apply { init(ks, storePassword) }
+        return SSLContext.getInstance("TLS").apply { init(kmf.keyManagers, null, rng) }
     }
 
     override fun close() {
         leafContexts.clear()
-        runCatching { tempDir.deleteRecursively() }
-            .onFailure { log("Failed to delete temp CA directory ${tempDir.path}: ${it.message}") }
+        runCatching { tempDir.deleteRecursively() }.onFailure { log("Failed to delete temp CA directory ${tempDir.path}: ${it.message}") }
     }
 
     companion object {
         const val TLS_HANDSHAKE_RECORD_TYPE = 0x16
         private const val MAX_TLS_RECORD_LEN = 16384
-
         private val IPV4_REGEX = Regex("""^\d{1,3}(\.\d{1,3}){3}$""")
         private val SAFE_HOST_REGEX = Regex("""^[a-zA-Z0-9._:-]+$""")
+        private val UTC_TIME_FMT = DateTimeFormatter.ofPattern("yyMMddHHmmss'Z'").withZone(ZoneOffset.UTC)
 
-        /** Generates a fresh ephemeral root CA and its Android `<subjectHash>.0` PEM file. */
+        private val OID_SHA256_WITH_RSA = intArrayOf(1, 2, 840, 113549, 1, 1, 11)
+        private val OID_CN = intArrayOf(2, 5, 4, 3)
+        private val OID_C = intArrayOf(2, 5, 4, 6)
+        private val OID_O = intArrayOf(2, 5, 4, 10)
+        private val OID_KEY_USAGE = intArrayOf(2, 5, 29, 15)
+        private val OID_SUBJECT_ALT_NAME = intArrayOf(2, 5, 29, 17)
+        private val OID_BASIC_CONSTRAINTS = intArrayOf(2, 5, 29, 19)
+        private val OID_EXT_KEY_USAGE = intArrayOf(2, 5, 29, 37)
+        private val OID_SERVER_AUTH = intArrayOf(1, 3, 6, 1, 5, 5, 7, 3, 1)
+
         fun create(log: (String) -> Unit = {}): MitmCertificateAuthority {
             val tempDir = Files.createTempDirectory("bombadil-mitm-ca-").toFile()
             try {
-                val keytoolPath = findKeytool()
-                val pwBytes = ByteArray(16).also { SecureRandom().nextBytes(it) }
-                val storePassword = pwBytes.joinToString("") { "%02x".format(it) }
-                val caKeystore = File(tempDir, "ca.p12")
-                val caPemFile = File(tempDir, "ca.pem")
-
-                runKeytool(
-                    keytoolPath,
-                    "-genkeypair",
-                    "-alias", "ca",
-                    "-keyalg", "RSA",
-                    "-keysize", "2048",
-                    "-dname", "CN=Bombadil Ephemeral CA,O=Bombadil,C=US",
-                    "-startdate", "-1d",
-                    "-validity", "3",
-                    "-storetype", "PKCS12",
-                    "-keystore", caKeystore.absolutePath,
-                    "-storepass", storePassword,
-                    "-keypass", storePassword,
-                    "-ext", "bc:c=ca:true",
-                    "-ext", "ku:c=keyCertSign,cRLSign",
+                val rng = SecureRandom()
+                val kpg = KeyPairGenerator.getInstance("RSA").apply { initialize(2048, rng) }
+                val caKeyPair = kpg.generateKeyPair()
+                val leafKeyPair = kpg.generateKeyPair()
+                val now = Instant.now()
+                val caNameDer = derName(
+                    listOf(
+                        OID_C to "US",
+                        OID_O to "Bombadil",
+                        OID_CN to "Bombadil Ephemeral CA",
+                    ),
                 )
-                runKeytool(
-                    keytoolPath,
-                    "-exportcert",
-                    "-rfc",
-                    "-alias", "ca",
-                    "-keystore", caKeystore.absolutePath,
-                    "-storepass", storePassword,
-                    "-file", caPemFile.absolutePath,
+                val caExtensions = listOf(
+                    derExtension(OID_BASIC_CONSTRAINTS, critical = true, value = derSeq(derTag(0x01, byteArrayOf(0xFF.toByte())))),
+                    derExtension(OID_KEY_USAGE, critical = true, value = derBitString(byteArrayOf(0x06), unusedBits = 1)),
                 )
-
-                val certFactory = CertificateFactory.getInstance("X.509")
-                val cert = caPemFile.inputStream().use {
-                    certFactory.generateCertificate(it) as X509Certificate
-                }
-                val subjectHash = computeAndroidSubjectHash(cert)
-                val androidCertFile = File(tempDir, "$subjectHash.0").apply {
-                    writeBytes(caPemFile.readBytes())
-                }
-
+                val caCert = signCertificate(
+                    serial = randomSerial(rng),
+                    issuerDer = caNameDer,
+                    subjectDer = caNameDer,
+                    subjectPublicKey = caKeyPair.public,
+                    signerPrivateKey = caKeyPair.private,
+                    notBefore = now.minus(1, ChronoUnit.DAYS),
+                    notAfter = now.plus(3, ChronoUnit.DAYS),
+                    extensions = caExtensions,
+                )
+                val hash = computeAndroidSubjectHash(caCert)
+                val pem = encodePem(caCert.encoded)
+                val androidCert = File(tempDir, "$hash.0").apply { writeText(pem, Charsets.US_ASCII) }
+                val pw = ByteArray(16).also(rng::nextBytes).joinToString("") { "%02x".format(it) }.toCharArray()
                 return MitmCertificateAuthority(
-                    tempDir = tempDir,
-                    keytoolPath = keytoolPath,
-                    storePassword = storePassword,
-                    caKeystore = caKeystore,
-                    caPemFile = caPemFile,
-                    certificate = cert,
-                    subjectHash = subjectHash,
-                    androidCertFile = androidCertFile,
-                    log = log,
+                    tempDir, caKeyPair.private, caNameDer, leafKeyPair, pw, caCert, hash, androidCert, log,
                 )
             } catch (e: Throwable) {
                 tempDir.deleteRecursively()
@@ -257,157 +155,159 @@ internal class MitmCertificateAuthority private constructor(
             }
         }
 
-        /**
-         * Computes Android/OpenSSL `X509_NAME_hash_old`: MD5 over the DER-encoded
-         * subject `X500Principal`, taking the first 4 bytes as an unsigned 32-bit
-         * little-endian integer formatted as 8 lowercase hex digits.
-         */
         fun computeAndroidSubjectHash(cert: X509Certificate): String {
             val md = MessageDigest.getInstance("MD5").digest(cert.subjectX500Principal.encoded)
-            val hash = (md[0].toLong() and 0xffL) or
-                ((md[1].toLong() and 0xffL) shl 8) or
-                ((md[2].toLong() and 0xffL) shl 16) or
-                ((md[3].toLong() and 0xffL) shl 24)
+            val hash = (md[0].toLong() and 0xffL) or ((md[1].toLong() and 0xffL) shl 8) or
+                ((md[2].toLong() and 0xffL) shl 16) or ((md[3].toLong() and 0xffL) shl 24)
             return "%08x".format(Locale.ROOT, hash)
         }
 
-        /**
-         * Reads the remainder of a TLS handshake record after [firstByte] (`0x16`) has
-         * already been consumed, returning the full raw record and parsed SNI host.
-         */
-        fun peekClientHello(
-            input: InputStream,
-            firstByte: Int,
-            log: (String) -> Unit = {},
-        ): TlsClientHello? {
-            val headerRest = input.readNBytes(4)
-            if (headerRest.size < 4) return null
-            val recordLen = readU16(headerRest, 2)
-            if (recordLen <= 0 || recordLen > MAX_TLS_RECORD_LEN) {
-                log("Rejecting invalid transparent TLS record length: $recordLen")
-                return null
+        fun peekClientHello(input: InputStream, firstByte: Int, log: (String) -> Unit = {}): TlsClientHello? {
+            val hdr = input.readNBytes(4)
+            if (hdr.size < 4) return null
+            val len = u16(hdr, 2)
+            if (len !in 1..MAX_TLS_RECORD_LEN) { log("Rejecting invalid transparent TLS record length: $len"); return null }
+            val payload = input.readNBytes(len)
+            if (payload.size < len) return null
+            val record = ByteArray(5 + len).also {
+                it[0] = firstByte.toByte(); System.arraycopy(hdr, 0, it, 1, 4); System.arraycopy(payload, 0, it, 5, len)
             }
-            val payload = input.readNBytes(recordLen)
-            if (payload.size < recordLen) return null
-
-            val record = ByteArray(5 + recordLen)
-            record[0] = firstByte.toByte()
-            System.arraycopy(headerRest, 0, record, 1, 4)
-            System.arraycopy(payload, 0, record, 5, recordLen)
-            return TlsClientHello(record = record, sniHost = parseClientHelloSni(record))
+            return TlsClientHello(record, parseClientHelloSni(record))
         }
 
-        /**
-         * Extracts the TLS SNI `host_name` from a complete TLS ClientHello record
-         * (starting with the 5-byte TLS record header `0x16 ...`), or returns `null`
-         * if no SNI extension is present or the record is malformed.
-         */
         fun parseClientHelloSni(record: ByteArray): String? {
-            if (record.size < 5) return null
-            if ((record[0].toInt() and 0xff) != TLS_HANDSHAKE_RECORD_TYPE) return null
-            val recordLen = readU16(record, 3)
+            if (record.size < 5 || (record[0].toInt() and 0xff) != TLS_HANDSHAKE_RECORD_TYPE) return null
+            val recordLen = u16(record, 3)
             val recordEnd = 5 + recordLen
-            if (recordEnd > record.size || recordLen < 4) return null
-
-            var pos = 5
-            if ((record[pos].toInt() and 0xff) != 0x01) return null // ClientHello
-            val handshakeLen = ((record[pos + 1].toInt() and 0xff) shl 16) or
-                ((record[pos + 2].toInt() and 0xff) shl 8) or
-                (record[pos + 3].toInt() and 0xff)
-            pos += 4
-            val handshakeEnd = minOf(recordEnd, pos + handshakeLen)
-
-            // ClientVersion (2) + Random (32)
-            pos += 2 + 32
-            if (pos + 1 > handshakeEnd) return null
-
-            // SessionID
-            pos += 1 + (record[pos].toInt() and 0xff)
-            if (pos + 2 > handshakeEnd) return null
-
-            // CipherSuites
-            pos += 2 + readU16(record, pos)
-            if (pos + 1 > handshakeEnd) return null
-
-            // CompressionMethods
-            pos += 1 + (record[pos].toInt() and 0xff)
-            if (pos + 2 > handshakeEnd) return null
-
-            // Extensions
-            val extensionsLen = readU16(record, pos)
+            if (recordEnd > record.size || recordLen < 4 || (record[5].toInt() and 0xff) != 0x01) return null
+            val hsLen = ((record[6].toInt() and 0xff) shl 16) or ((record[7].toInt() and 0xff) shl 8) or (record[8].toInt() and 0xff)
+            val hsEnd = minOf(recordEnd, 9 + hsLen)
+            var pos = 9 + 34 // ClientVersion(2) + Random(32)
+            if (pos + 1 > hsEnd) return null
+            pos += 1 + (record[pos].toInt() and 0xff) // SessionID
+            if (pos + 2 > hsEnd) return null
+            pos += 2 + u16(record, pos) // CipherSuites
+            if (pos + 1 > hsEnd) return null
+            pos += 1 + (record[pos].toInt() and 0xff) // CompressionMethods
+            if (pos + 2 > hsEnd) return null
+            val extEnd = minOf(hsEnd, pos + 2 + u16(record, pos))
             pos += 2
-            val extensionsEnd = minOf(handshakeEnd, pos + extensionsLen)
-
-            while (pos + 4 <= extensionsEnd) {
-                val extType = readU16(record, pos)
-                val extLen = readU16(record, pos + 2)
-                pos += 4
-                if (pos + extLen > extensionsEnd) return null
-
-                if (extType == 0x0000 && extLen >= 2) {
-                    val listLen = readU16(record, pos)
+            while (pos + 4 <= extEnd) {
+                val type = u16(record, pos); val len = u16(record, pos + 2); pos += 4
+                if (pos + len > extEnd) return null
+                if (type == 0x0000 && len >= 2) {
                     var p = pos + 2
-                    val listEnd = minOf(pos + extLen, p + listLen)
+                    val listEnd = minOf(pos + len, p + u16(record, pos))
                     while (p + 3 <= listEnd) {
-                        val nameType = record[p].toInt() and 0xff
-                        val nameLen = readU16(record, p + 1)
-                        p += 3
+                        val nameType = record[p].toInt() and 0xff; val nameLen = u16(record, p + 1); p += 3
                         if (p + nameLen > listEnd) return null
-                        if (nameType == 0x00) {
-                            return String(record, p, nameLen, Charsets.US_ASCII)
-                        }
+                        if (nameType == 0x00) return String(record, p, nameLen, Charsets.US_ASCII)
                         p += nameLen
                     }
                 }
-                pos += extLen
+                pos += len
             }
             return null
         }
 
-        private fun readU16(bytes: ByteArray, offset: Int): Int =
-            ((bytes[offset].toInt() and 0xff) shl 8) or (bytes[offset + 1].toInt() and 0xff)
-
-        private fun findKeytool(): String {
-            val javaHome = System.getProperty("java.home")
-            if (!javaHome.isNullOrBlank()) {
-                val bin = File(javaHome, "bin/keytool")
-                if (bin.isFile && bin.canExecute()) return bin.absolutePath
-                val exe = File(javaHome, "bin/keytool.exe")
-                if (exe.isFile && exe.canExecute()) return exe.absolutePath
-            }
-            return "keytool"
+        private fun signCertificate(
+            serial: BigInteger,
+            issuerDer: ByteArray,
+            subjectDer: ByteArray,
+            subjectPublicKey: PublicKey,
+            signerPrivateKey: PrivateKey,
+            notBefore: Instant,
+            notAfter: Instant,
+            extensions: List<ByteArray>,
+        ): X509Certificate {
+            val algId = derSeq(derOid(OID_SHA256_WITH_RSA), derTag(0x05, ByteArray(0)))
+            val version = derTag(0xA0, derInt(BigInteger.valueOf(2)))
+            val validity = derSeq(derUtcTime(notBefore), derUtcTime(notAfter))
+            val extBlock = derTag(0xA3, derSeq(*extensions.toTypedArray()))
+            val tbs = derSeq(version, derInt(serial), algId, issuerDer, validity, subjectDer, subjectPublicKey.encoded, extBlock)
+            val sigBytes = Signature.getInstance("SHA256withRSA").apply {
+                initSign(signerPrivateKey)
+                update(tbs)
+            }.sign()
+            val certDer = derSeq(tbs, algId, derBitString(sigBytes, unusedBits = 0))
+            return CertificateFactory.getInstance("X.509").generateCertificate(ByteArrayInputStream(certDer)) as X509Certificate
         }
 
-        private fun sanitizeHost(rawHost: String): String {
-            var h = rawHost.trim().lowercase(Locale.ROOT)
-            if (h.startsWith("[") && h.endsWith("]")) {
-                h = h.substring(1, h.length - 1)
-            }
-            h = h.trimEnd('.')
-            if (h.isEmpty() || !SAFE_HOST_REGEX.matches(h) || h.length > 253) {
-                return "localhost"
-            }
-            return h
+        private fun randomSerial(rng: SecureRandom): BigInteger = BigInteger(63, rng).max(BigInteger.ONE)
+
+        private fun encodePem(der: ByteArray): String = buildString {
+            append("-----BEGIN CERTIFICATE-----\n")
+            append(Base64.getMimeEncoder(64, "\n".toByteArray(Charsets.US_ASCII)).encodeToString(der))
+            append("\n-----END CERTIFICATE-----\n")
         }
 
-        private fun isIpLiteral(host: String): Boolean =
-            IPV4_REGEX.matches(host) || ':' in host
-
-        private fun runKeytool(keytoolPath: String, vararg args: String) {
-            val command = listOf(keytoolPath) + args
-            val process = ProcessBuilder(command)
-                .redirectErrorStream(true)
-                .start()
-            process.outputStream.close()
-            val output = process.inputStream.bufferedReader().readText()
-            val finished = process.waitFor(30, TimeUnit.SECONDS)
-            if (!finished) {
-                process.destroyForcibly()
-                error("keytool timed out: ${args.firstOrNull()}")
+        private fun derTag(tag: Int, content: ByteArray): ByteArray {
+            val out = ByteArrayOutputStream(content.size + 6)
+            out.write(tag)
+            val len = content.size
+            when {
+                len < 0x80 -> out.write(len)
+                len <= 0xFF -> { out.write(0x81); out.write(len) }
+                len <= 0xFFFF -> { out.write(0x82); out.write(len shr 8); out.write(len and 0xFF) }
+                else -> { out.write(0x83); out.write(len shr 16); out.write((len shr 8) and 0xFF); out.write(len and 0xFF) }
             }
-            check(process.exitValue() == 0) {
-                "keytool ${args.firstOrNull()} exited with ${process.exitValue()}: ${output.trim()}"
-            }
+            out.write(content)
+            return out.toByteArray()
         }
+
+        private fun derSeq(vararg items: ByteArray): ByteArray {
+            val out = ByteArrayOutputStream()
+            for (item in items) out.write(item)
+            return derTag(0x30, out.toByteArray())
+        }
+
+        private fun derSet(vararg items: ByteArray): ByteArray {
+            val out = ByteArrayOutputStream()
+            for (item in items) out.write(item)
+            return derTag(0x31, out.toByteArray())
+        }
+
+        private fun derInt(value: BigInteger): ByteArray = derTag(0x02, value.toByteArray())
+
+        private fun derBitString(bytes: ByteArray, unusedBits: Int): ByteArray =
+            derTag(0x03, ByteArray(bytes.size + 1).also { it[0] = unusedBits.toByte(); System.arraycopy(bytes, 0, it, 1, bytes.size) })
+
+        private fun derOid(arcs: IntArray): ByteArray {
+            val out = ByteArrayOutputStream()
+            out.write(arcs[0] * 40 + arcs[1])
+            for (i in 2 until arcs.size) {
+                var v = arcs[i]
+                val tmp = IntArray(5)
+                var n = 0
+                tmp[n++] = v and 0x7F
+                v = v ushr 7
+                while (v > 0) {
+                    tmp[n++] = (v and 0x7F) or 0x80
+                    v = v ushr 7
+                }
+                for (j in n - 1 downTo 0) out.write(tmp[j])
+            }
+            return derTag(0x06, out.toByteArray())
+        }
+
+        private fun derUtcTime(instant: Instant): ByteArray =
+            derTag(0x17, UTC_TIME_FMT.format(instant).toByteArray(Charsets.US_ASCII))
+
+        private fun derName(rdns: List<Pair<IntArray, String>>): ByteArray = derSeq(
+            *rdns.map { (oid, value) ->
+                val strTag = if (oid.contentEquals(OID_C)) 0x13 else 0x0C // PrintableString for C, UTF8String otherwise
+                derSet(derSeq(derOid(oid), derTag(strTag, value.toByteArray(Charsets.UTF_8))))
+            }.toTypedArray(),
+        )
+
+        private fun derExtension(oid: IntArray, critical: Boolean, value: ByteArray): ByteArray =
+            if (critical) derSeq(derOid(oid), derTag(0x01, byteArrayOf(0xFF.toByte())), derTag(0x04, value))
+            else derSeq(derOid(oid), derTag(0x04, value))
+
+        private fun u16(b: ByteArray, off: Int): Int = ((b[off].toInt() and 0xff) shl 8) or (b[off + 1].toInt() and 0xff)
+
+        private fun sanitizeHost(rawHost: String): String =
+            rawHost.trim().lowercase(Locale.ROOT).removeSurrounding("[", "]").trimEnd('.')
+                .takeIf { it.isNotEmpty() && SAFE_HOST_REGEX.matches(it) && it.length <= 253 } ?: "localhost"
     }
 }

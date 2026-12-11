@@ -170,8 +170,9 @@ Run from `drivers/flutter`:
 ## Kotlin: Android
 
 The [Android driver](https://github.com/antithesishq/bombadil-drivers/tree/main/drivers/android)
-uses ADB and UiAutomation. Its Compose agent is optional. The Now in Android
-example needs x86_64 Linux, access to KVM, and a dedicated emulator environment.
+uses ADB and UiAutomation, with an automatic JVMTI fast path on debuggable
+APKs. The Now in Android example needs x86_64 Linux, access to KVM, and a
+dedicated emulator environment.
 Install JDK 21, Gradle 8.14.x, Bash, Git, `jq`, and util-linux (`setsid`). The
 target app uses its own Gradle wrapper; the driver uses the installed `gradle`.
 
@@ -206,9 +207,8 @@ examples/nowinandroid/setup.sh
 ```
 
 The script prepares a pinned app checkout, builds the test components, and
-starts an emulator. Keep its clone separate from your own work. To use only
-external UiAutomation, set `NIA_NO_AGENT=1` for setup and the campaign. Keep
-variant and emulator settings consistent between both commands.
+starts an emulator. Keep its clone separate from your own work. Keep variant
+and emulator settings consistent between both commands.
 
 Run from `drivers/android`:
 

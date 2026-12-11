@@ -17,9 +17,10 @@ class ActivityControllerTest {
     @Test
     fun parsesAllProtocolEventsAndIgnoresMalformedLines() {
         val ready = assertIs<ActivityController.Event.Ready>(
-            ActivityController.parseEvent("""{"type":"ready","api":35}"""),
+            ActivityController.parseEvent("""{"type":"ready","api":35,"pid":4242}"""),
         )
         assertEquals(35, ready.api)
+        assertEquals(4242, ready.pid)
 
         val err = assertIs<ActivityController.Event.Error>(
             ActivityController.parseEvent("""{"type":"error","message":"permission denied"}"""),
@@ -37,19 +38,22 @@ class ActivityControllerTest {
         assertEquals("com.android.chrome/.Main", blocked.component)
         assertEquals(1234L, blocked.tsMs)
         val blockedJson = blocked.toStateJson()
-        assertEquals(setOf("action", "data", "package"), blockedJson.keys)
+        assertEquals(setOf("action", "data", "package", "component"), blockedJson.keys)
         assertEquals(JsonPrimitive("android.intent.action.VIEW"), blockedJson["action"])
         assertEquals(JsonPrimitive("https://example.com"), blockedJson["data"])
         assertEquals(JsonPrimitive("com.android.chrome"), blockedJson["package"])
+        assertEquals(JsonPrimitive("com.android.chrome/.Main"), blockedJson["component"])
 
         val blockedNulls = assertIs<ActivityController.Event.BlockedIntent>(
             ActivityController.parseEvent("""{"type":"blocked_intent","action":null,"data":null,"package":"com.other","tsMs":5}"""),
         )
         assertNull(blockedNulls.action)
         assertNull(blockedNulls.data)
+        assertNull(blockedNulls.component)
         assertEquals(JsonNull, blockedNulls.toStateJson()["action"])
         assertEquals(JsonNull, blockedNulls.toStateJson()["data"])
         assertEquals(JsonPrimitive("com.other"), blockedNulls.toStateJson()["package"])
+        assertEquals(JsonNull, blockedNulls.toStateJson()["component"])
 
         val resuming = assertIs<ActivityController.Event.ActivityResuming>(
             ActivityController.parseEvent("""{"type":"activity_resuming","package":"com.example.app","tsMs":42}"""),
@@ -249,5 +253,78 @@ class ActivityControllerTest {
         assertTrue(dex != null && dex.size > 100, "expected bundled bombadil-controller.dex on classpath")
         val header = dex.copyOfRange(0, 4).toString(Charsets.US_ASCII)
         assertEquals("dex\n", header, "expected valid DEX magic header")
+    }
+
+    @Test
+    fun matchesWebViewSandboxedRenderersAndPassesCustomAllowlists() {
+        val dir = Files.createTempDirectory("bombadil-controller-webview").toFile()
+        try {
+            val commands = File(dir, "commands")
+            val adbStub = File(dir, "adb").apply {
+                writeText(
+                    """
+                    |#!/bin/sh
+                    |printf '%s\n' "${'$'}*" >> '${commands.path}'
+                    |case "${'$'}*" in
+                    |  *"sha256sum"*) exit 1 ;;
+                    |  *"push "*) exit 0 ;;
+                    |  *"app_process"*)
+                    |    echo '{"type":"ready","api":35,"pid":7777}'
+                    |    echo '{"type":"crash","process":"com.google.android.webview:sandboxed_process0:org.chromium.content.app.SandboxedProcessService0:0","pid":888,"shortMsg":"SIGSEGV","longMsg":"renderer crash","timeMs":100,"stackTrace":"native"}'
+                    |    echo '{"type":"anr","process":"com.android.webview:sandboxed_process1","pid":889,"stats":"webview frozen","tsMs":101}'
+                    |    echo '{"type":"crash","process":"com.example.app.other","pid":890,"shortMsg":"unrelated","longMsg":"","timeMs":102,"stackTrace":""}'
+                    |    while IFS= read -r line; do
+                    |      case "${'$'}line" in
+                    |        *'"cmd":"stop"'*) exit 0 ;;
+                    |      esac
+                    |    done
+                    |    exit 0
+                    |    ;;
+                    |esac
+                    |exit 0
+                    """.trimMargin() + "\n",
+                )
+                setExecutable(true)
+            }
+            val latch = CountDownLatch(2)
+            val controller = ActivityController(
+                adb = Adb("test", adbStub.absolutePath),
+                packageName = "com.example.app",
+                allowlist = emptyList(),
+                allowedActions = listOf("android.intent.action.OPEN_DOCUMENT"),
+                readyTimeoutMs = 3_000,
+                onCrashOrAnr = { latch.countDown() },
+                dexProvider = { "dex".toByteArray() },
+            )
+            assertTrue(controller.matchesTargetProcess("com.example.app"))
+            assertTrue(controller.matchesTargetProcess("com.example.app:remote"))
+            assertTrue(controller.matchesTargetProcess("com.google.android.webview:sandboxed_process0:org.chromium.content.app.SandboxedProcessService0:0"))
+            assertFalse(controller.matchesTargetProcess("com.example.app.other"))
+            assertFalse(controller.matchesTargetProcess("com.google.android.gms"))
+            assertEquals(listOf("a", "b"), ActivityController.parseCsv(" a , , b "))
+            assertEquals(emptyList(), ActivityController.parseCsv(""))
+
+            try {
+                controller.killStaleDaemons()
+                assertTrue(controller.start())
+                assertEquals(7777, controller.daemonPid)
+                assertTrue(latch.await(3, TimeUnit.SECONDS))
+                val crashes = controller.drainCrashes()
+                assertEquals(1, crashes.size)
+                assertEquals(888, crashes[0].pid)
+                assertTrue(":sandboxed_process" in crashes[0].process)
+                val anrs = controller.drainAnrs()
+                assertEquals(1, anrs.size)
+                assertEquals(setOf(889), controller.reportedAnrPids())
+            } finally {
+                controller.close()
+            }
+            val ran = commands.readText()
+            assertTrue("pkill -f '[m]e.uzaaft.bombadil.controller.ControllerMain'" in ran)
+            assertTrue("--allow-packages ''" in ran, "explicit empty package allowlist must pass empty quoted arg: $ran")
+            assertTrue("--allow-actions 'android.intent.action.OPEN_DOCUMENT'" in ran, "custom allowed actions must be passed: $ran")
+        } finally {
+            dir.deleteRecursively()
+        }
     }
 }

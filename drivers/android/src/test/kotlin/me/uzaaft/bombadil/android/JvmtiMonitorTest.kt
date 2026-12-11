@@ -4,7 +4,6 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
-import me.uzaaft.bombadil.CoverageDelta
 import java.io.File
 import java.net.ServerSocket
 import java.nio.file.Files
@@ -33,23 +32,16 @@ class JvmtiMonitorTest {
         assertTrue(parsed.hasExternalSurface)
         assertEquals(1, parsed.exceptions.size)
         assertEquals(JsonPrimitive("java.lang.IllegalStateException"), parsed.exceptions[0].jsonObject["type"])
-        assertEquals(CoverageDelta(edges = listOf(101L, 202L), blocks = listOf(303L)), parsed.coverage)
 
         val emptyCov = JvmtiMonitor.parseIdleResponse(
-            Json.parseToJsonElement("""{"ok":true,"settled":true,"signal":"idle","waitMs":1,"frames":0,"renderFenceMs":0,"resumed":true,"exceptions":[],"coverage":{"edges":[],"blocks":[]}}""").jsonObject,
+            Json.parseToJsonElement("""{"ok":true,"settled":true,"signal":"idle","waitMs":1,"frames":0,"renderFenceMs":0,"resumed":true,"exceptions":[]}""").jsonObject,
         )
-        assertNull(emptyCov.coverage)
         assertFalse(emptyCov.hasExternalSurface)
 
         assertFalse(JvmtiMonitor.isDisabledByEnv(null))
         assertFalse(JvmtiMonitor.isDisabledByEnv("0"))
         assertTrue(JvmtiMonitor.isDisabledByEnv("1"))
         assertTrue(JvmtiMonitor.isDisabledByEnv("true"))
-
-        assertFalse(JvmtiMonitor.isCoverageEnabledByEnv(null))
-        assertFalse(JvmtiMonitor.isCoverageEnabledByEnv("0"))
-        assertTrue(JvmtiMonitor.isCoverageEnabledByEnv("1"))
-        assertTrue(JvmtiMonitor.isCoverageEnabledByEnv("true"))
     }
 
     @Test
@@ -151,29 +143,20 @@ class JvmtiMonitorTest {
                 assertTrue(monitor.connect(timeoutMs = 1_000))
                 assertTrue(monitor.isConnected)
                 assertEquals(4040, monitor.currentPid)
-                assertEquals(512, monitor.armedMethods)
 
-                // Standalone drain_coverage.
-                server1.reply = { req ->
-                    assertEquals("drain_coverage", req["cmd"]?.jsonPrimitive?.content)
-                    """{"ok":true,"coverage":{"edges":[11,22],"blocks":[33]}}"""
-                }
-                assertEquals(CoverageDelta(edges = listOf(11L, 22L), blocks = listOf(33L)), monitor.drainCoverage())
-
-                // Idle with exception + renderFence + coverage (minIdleWaitMs omitted when 0).
+                // Idle with exception + renderFence (minIdleWaitMs omitted when 0).
                 server1.reply = { req ->
                     assertEquals("idle", req["cmd"]?.jsonPrimitive?.content)
                     assertEquals(JsonPrimitive(true), req["renderFence"])
                     assertEquals(JsonPrimitive(3), req["maxFrames"])
                     assertNull(req["minIdleWaitMs"])
-                    """{"ok":true,"settled":true,"signal":"idle","waitMs":3,"frames":0,"renderFenceMs":1,"resumed":true,"exceptions":[{"type":"java.lang.RuntimeException","message":"oops","frame":"Main.kt:10","uncaught":false}],"coverage":{"edges":[44],"blocks":[55]}}"""
+                    """{"ok":true,"settled":true,"signal":"idle","waitMs":3,"frames":0,"renderFenceMs":1,"resumed":true,"exceptions":[{"type":"java.lang.RuntimeException","message":"oops","frame":"Main.kt:10","uncaught":false}]}"""
                 }
                 val r1 = monitor.awaitIdle(timeoutMs = 500, renderFence = true, maxFrames = 3)
                 assertNotNull(r1)
                 assertTrue(r1.settled)
                 assertEquals("idle", r1.signal)
                 assertEquals(1, r1.exceptions.size)
-                assertEquals(CoverageDelta(edges = listOf(44L), blocks = listOf(55L)), r1.coverage)
 
                 // Async action passes minIdleWaitMs > 0 in idle request.
                 server1.reply = { req ->
@@ -211,20 +194,6 @@ class JvmtiMonitorTest {
                 assertTrue(monitor.ensureConnected())
                 assertTrue(monitor.isConnected)
                 assertEquals(5050, monitor.currentPid)
-
-                // Verify opt-in coverageEnabled = true appends |cov to --attach-agent
-                // (while default coverageEnabled = false omits |cov above).
-                val covMonitor = JvmtiMonitor(
-                    adb = Adb("test", adbStub.absolutePath),
-                    packageName = "com.example.debug",
-                    coverageEnabled = true,
-                    soProvider = { "fake-so".toByteArray() },
-                    dexProvider = { "fake-dex".toByteArray() },
-                )
-                assertEquals(
-                    "--attach-agent '/data/data/com.example.debug/code_cache/libbombadil_jvmti.so=/data/data/com.example.debug/code_cache/bombadil-jvmti-helper.dex|com.example.debug|cov'",
-                    covMonitor.prepare(),
-                )
             } finally {
                 monitor.close()
             }

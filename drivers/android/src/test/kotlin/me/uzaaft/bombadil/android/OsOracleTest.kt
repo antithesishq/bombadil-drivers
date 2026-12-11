@@ -213,4 +213,49 @@ class OsOracleTest {
             dir.deleteRecursively()
         }
     }
+
+    @Test
+    fun filtersLogcatByTargetPidPackageTombstonesAndRuntimeFatalProcess() {
+        val oracle = OsOracle(adb = Adb("test", "/bin/true"), packageName = "com.example.app")
+        oracle.updateTargetPids(setOf(5000))
+
+        // Unrelated GMS / prefix-colliding package errors must NOT pollute logcatErrors or trip fatal signal.
+        oracle.processLogcatLine("W/System.err(9999): java.io.IOException: com.google.android.gms network fail")
+        oracle.processLogcatLine("W/System.err(9998): com.example.app.other warning should not match")
+        oracle.processLogcatLine("F/libc    (9999): Fatal signal 11 (SIGSEGV) in unrelated process")
+        oracle.processLogcatLine("E/AndroidRuntime(9999): FATAL EXCEPTION: gms-worker")
+        oracle.processLogcatLine("E/AndroidRuntime(9999): Process: com.google.android.gms, PID: 9999")
+        oracle.processLogcatLine("E/AndroidRuntime(9999): java.lang.NullPointerException: gms crash")
+        oracle.processLogcatLine("F/DEBUG   (9990): *** *** *** *** *** *** *** ***")
+        oracle.processLogcatLine("F/DEBUG   (9990): pid: 9999, tid: 9999, name: gms  >>> com.google.android.gms <<<")
+        oracle.processLogcatLine("F/DEBUG   (9990): signal 11 (SIGSEGV)")
+        assertTrue(oracle.drainLogcatErrors().isEmpty(), "unrelated process logcat must be filtered out")
+        assertFalse(oracle.consumeFatalLogcatSignal(), "unrelated process fatals must not trip fatalLogcatObserved")
+
+        // Target PID non-fatal warning is kept without setting fatal signal.
+        oracle.processLogcatLine("W/System.err(5000): java.io.IOException: app warning")
+        assertEquals(1, oracle.drainLogcatErrors().size)
+        assertFalse(oracle.consumeFatalLogcatSignal())
+
+        // Target process AndroidRuntime crash (even on a newly spawned PID 5001) flushes buffered FATAL header.
+        oracle.processLogcatLine("E/AndroidRuntime(5001): FATAL EXCEPTION: main")
+        oracle.processLogcatLine("E/AndroidRuntime(5001): Process: com.example.app, PID: 5001")
+        oracle.processLogcatLine("E/AndroidRuntime(5001): java.lang.IllegalStateException: boom")
+        val runtimeLines = oracle.drainLogcatErrors()
+        assertEquals(3, runtimeLines.size)
+        assertTrue(runtimeLines[0].contains("FATAL EXCEPTION"))
+        assertTrue(runtimeLines[1].contains("Process: com.example.app"))
+        assertTrue(oracle.consumeFatalLogcatSignal())
+
+        // WebView sandboxed renderer native tombstone is buffered and emitted once `>>> ... <<<` matches.
+        oracle.processLogcatLine("F/DEBUG   (6000): *** *** *** *** *** *** *** ***")
+        oracle.processLogcatLine("F/DEBUG   (6000): Build fingerprint: 'google/sdk_gphone/emulator'")
+        oracle.processLogcatLine("F/DEBUG   (6000): pid: 6001, tid: 6001, name: CrRendererMain  >>> com.google.android.webview:sandboxed_process0 <<<")
+        oracle.processLogcatLine("F/DEBUG   (6000): signal 11 (SIGSEGV), code 1")
+        val tombstone = oracle.drainLogcatErrors()
+        assertEquals(4, tombstone.size)
+        assertTrue(tombstone[0].contains("*** *** ***"))
+        assertTrue(tombstone[2].contains(":sandboxed_process0"))
+        assertTrue(oracle.consumeFatalLogcatSignal())
+    }
 }

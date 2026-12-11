@@ -16,8 +16,14 @@ type Node = {
   text: string;
   desc: string;
   label: string;
+  hint?: string;
+  error?: string;
+  stateDesc?: string;
+  password?: boolean;
   clickable: boolean;
   scrollable: boolean;
+  scrollDirs?: string[];
+  range?: { min: number; max: number; current: number };
   enabled: boolean;
   checked: boolean;
   selected: boolean;
@@ -32,6 +38,8 @@ type Window = {
   package: string;
   title: string;
   active: boolean;
+  focused?: boolean;
+  occluded?: boolean;
   nodes: Node[];
 };
 
@@ -40,6 +48,7 @@ type BlockedIntent = {
   action: string | null;
   data: string | null;
   package: string | null;
+  component?: string | null;
 };
 
 type State = {
@@ -49,6 +58,12 @@ type State = {
   lastAction: JSON;
   /** Hand-offs to other apps the agent blocked during the last action. */
   blockedIntents: BlockedIntent[];
+  crashes?: unknown[];
+  anrs?: unknown[];
+  exceptions?: unknown[];
+  logcatErrors?: string[];
+  httpErrors?: unknown[];
+  blockedRequests?: unknown[];
   windows: Window[];
 };
 
@@ -61,7 +76,13 @@ const isApp = (p: string | null) => p !== null && APPS.includes(p);
 // The system dialog for the permissions the app asks for (notifications,
 // unless the driver grants it): part of the app's flow, so the driver lets
 // it through.
-const PERMISSION_DIALOG = "com.android.permissioncontroller";
+const PERMISSION_DIALOGS = [
+  "com.google.android.permissioncontroller",
+  "com.android.permissioncontroller",
+];
+const isPermissionDialog = (p: string | null) =>
+  p !== null && PERMISSION_DIALOGS.includes(p);
+const ALLOW_PERMISSION = /allow|while using/i;
 const TOP_LEVEL = ["For you", "Saved", "Interests"];
 const CRASH_OR_ANR = /keeps stopping|has stopped|isn.t responding/;
 
@@ -75,13 +96,21 @@ function flatten(nodes: Node[], into: Flat[] = []): Flat[] {
   return into;
 }
 
-/** Nodes of the app's own windows (not the status bar, keyboard, ...). */
-const appNodes = (s: State) =>
-  flatten(
-    s.windows
-      .filter((w) => w.type === "application" && isApp(w.package))
-      .flatMap((w) => w.nodes),
+/** Focused/topmost non-occluded application windows belonging to the target app. */
+const activeAppWindows = (s: State): Window[] => {
+  const appWindows = s.windows.filter(
+    (w) => w.type === "application" && isApp(w.package) && !w.occluded,
   );
+  const focused = appWindows.filter((w) => w.focused);
+  if (focused.length > 0) return focused;
+  const active = appWindows.filter((w) => w.active);
+  if (active.length > 0) return active;
+  return appWindows.slice(0, 1);
+};
+
+/** Nodes of the app's focused/topmost window (not occluded background windows, status bar, keyboard, ...). */
+const appNodes = (s: State) =>
+  flatten(activeAppWindows(s).flatMap((w) => w.nodes));
 
 const pkg = extract((s: State) => s.package);
 /** Whether the keyboard is shown (Back then closes it instead of going back). */
@@ -95,7 +124,22 @@ const tapped = extract(
     (s.lastAction as { Tap?: { node?: string } } | null)?.Tap?.node ?? null,
 );
 const blocked = extract((s: State) => s.blockedIntents ?? []);
+const crashes = extract((s: State) => s.crashes ?? []);
+const anrs = extract((s: State) => s.anrs ?? []);
+const exceptions = extract((s: State) => s.exceptions ?? []);
 const nodes = extract(appNodes);
+const permissionNodes = extract((s: State) =>
+  flatten(
+    s.windows
+      .filter(
+        (w) =>
+          w.type === "application" &&
+          isPermissionDialog(w.package) &&
+          !w.occluded,
+      )
+      .flatMap((w) => w.nodes),
+  ),
+);
 /** Window titles and labels anywhere on screen that read like a crash or ANR dialog. */
 const crashOrAnr = extract((s: State) =>
   s.windows.flatMap((w) =>
@@ -112,6 +156,7 @@ const topic = extract(
 );
 
 const inApp = () => isApp(pkg.current);
+const inPermissionDialog = () => isPermissionDialog(pkg.current);
 const has = (label: string) => nodes.current.some((n) => n.label === label);
 const onTopLevelScreen = () =>
   inApp() && nodes.current.some((n) => n.resourceId === "niaTopAppBar");
@@ -131,7 +176,7 @@ const atStartDestination = () =>
  * browser), so nothing else should get there.
  */
 export const appInForeground = always(
-  () => inApp() || pkg.current === PERMISSION_DIALOG,
+  () => inApp() || inPermissionDialog(),
 );
 
 const isWebLink = (i: BlockedIntent) =>
@@ -160,6 +205,15 @@ export const articleTapOpensItsLink = always(() => {
 
 /** No "keeps stopping" or "isn't responding" dialog ever shows. */
 export const noCrashOrAnrDialog = always(() => crashOrAnr.current.length === 0);
+
+/** No app crashes reported by ActivityController / exit-info / dropbox. */
+export const noCrashes = always(() => crashes.current.length === 0);
+
+/** No ANRs reported by ActivityController / exit-info / dropbox. */
+export const noAnrs = always(() => anrs.current.length === 0);
+
+/** No uncaught exceptions observed by the in-process JVMTI agent. */
+export const noExceptions = always(() => exceptions.current.length === 0);
 
 /**
  * Every top-level screen shows the whole bottom navigation, at the latest
@@ -197,32 +251,70 @@ const tap = actions(() =>
     : [],
 );
 
-/** Scrolls one of the app's scrollable nodes a step. */
+/** Accepts runtime permission dialogs when shown. */
+const acceptPermission = actions(() => {
+  if (!inPermissionDialog()) return [];
+  const clickable = permissionNodes.current.filter(
+    (n) => n.clickable && n.enabled,
+  );
+  const preferred = clickable.filter(
+    (n) =>
+      ALLOW_PERMISSION.test(n.label) ||
+      n.resourceId.includes("permission_allow"),
+  );
+  const targets = preferred.length > 0 ? preferred : clickable;
+  return targets.map((n) => ({ Tap: { node: n.id, label: short(n.label) } }));
+});
+
+/** Scrolls one of the app's scrollable nodes in its supported directions (including horizontal). */
 const scroll = actions(() =>
   inApp()
     ? nodes.current
         .filter((n) => n.scrollable)
-        .flatMap((n) =>
-          ["down", "up"].map((direction) => ({
+        .flatMap((n) => {
+          const dirs =
+            n.scrollDirs && n.scrollDirs.length > 0
+              ? n.scrollDirs
+              : ["down", "up", "left", "right"];
+          return dirs.map((direction) => ({
             Scroll: { node: n.id, direction, label: short(n.label) },
-          })),
-        )
+          }));
+        })
     : [],
 );
 
-/** Types into the search field when it's focused. */
-const typeText = actions(() =>
-  inApp() && nodes.current.some((n) => n.focused && n.editable)
-    ? [{ TypeText: { text: string({ Regexp: "[a-z]{1,8}( [a-z]{1,8})?" }) } }]
-    : [],
-);
+/** Types into the search field when it's focused (replacing previous text) or submits via IME. */
+const typeText = actions(() => {
+  if (!inApp() || !nodes.current.some((n) => n.focused && n.editable)) {
+    return [];
+  }
+  return [
+    {
+      TypeText: {
+        text: string({ Regexp: "[a-z]{1,8}( [a-z]{1,8})?" }),
+        replace: true,
+      },
+    },
+    "ImeAction",
+    "Enter",
+  ];
+});
 
 /** Back, except where it would close the app. */
-const back = actions(() => (atStartDestination() ? [] : ["Back"]));
+const back = actions(() =>
+  !inApp() || atStartDestination() ? [] : ["Back"],
+);
+
+/** Recovers back into the target app if we ever leave it. */
+const recoverApp = actions(() =>
+  !inApp() && !inPermissionDialog() ? ["LaunchApp"] : [],
+);
 
 export const nowInAndroid = weighted([
   [10, tap],
+  [10, acceptPermission],
+  [10, recoverApp],
   [3, scroll],
-  [1, typeText],
+  [2, typeText],
   [3, back],
 ]);
