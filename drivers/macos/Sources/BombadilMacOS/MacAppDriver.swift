@@ -4,18 +4,78 @@ import ApplicationServices
 import BombadilDriver
 import CoreMedia
 import CoreVideo
+import Darwin
 import Foundation
 import ImageIO
 import ScreenCaptureKit
 import UniformTypeIdentifiers
 
-public struct MacAppDriverError: Error, CustomStringConvertible {
+public struct MacAppDriverError: Error, CustomStringConvertible, Sendable {
     public let description: String
     public init(_ description: String) { self.description = description }
 }
 
+public enum MacAppScreenshotFormat: String, Equatable, Sendable {
+    case jpeg
+    case png
+}
+
+public enum MacAppCLIParseError: Error, Equatable, CustomStringConvertible, Sendable {
+    case helpRequested
+    case checkAccessRequested
+    case invalid(String)
+
+    public var description: String {
+        switch self {
+        case .helpRequested: return "help requested"
+        case .checkAccessRequested: return "check-access requested"
+        case .invalid(let message): return message
+        }
+    }
+}
+
+/// Thread-safe box for bridging completion handlers with bounded waits under Swift 6 concurrency.
+private final class LockedBox<Value>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _value: Value
+
+    init(_ value: Value) {
+        self._value = value
+    }
+
+    func get() -> Value {
+        lock.lock()
+        defer { lock.unlock() }
+        return _value
+    }
+
+    func set(_ value: Value) {
+        lock.lock()
+        _value = value
+        lock.unlock()
+    }
+}
+
+/// Safe POSIX write to stderr that never raises Obj-C `NSFileHandleOperationException`.
+private func writeStderrPOSIX(_ string: String) {
+    let bytes = Array(string.utf8)
+    bytes.withUnsafeBytes { raw in
+        guard let base = raw.baseAddress else { return }
+        var offset = 0
+        while offset < raw.count {
+            let written = Darwin.write(STDERR_FILENO, base.advanced(by: offset), raw.count - offset)
+            if written < 0 {
+                if errno == EINTR { continue }
+                return
+            }
+            if written == 0 { return }
+            offset += written
+        }
+    }
+}
+
 /// How `MacAppDriver` launches and observes an app.
-public struct MacAppConfiguration {
+public struct MacAppConfiguration: Equatable, Sendable {
     /// Executable to launch: the app's `Contents/MacOS/...` binary, or a
     /// wrapper such as `/usr/bin/sandbox-exec` that execs it in place, so
     /// that the launched process is the app.
@@ -28,17 +88,23 @@ public struct MacAppConfiguration {
     /// How long to wait for the app to show a window or a menu bar extra.
     public var launchTimeout: TimeInterval = 30
     /// The state is settled once two reads `settleInterval` apart are
-    /// equal and responsive. `settleTimeout == 0` takes one snapshot and
-    /// reports `settled: false`. A timeout also reports `settled: false`.
+    /// equal and responsive (or quiet under AXObserver). `settleTimeout == 0`
+    /// takes one snapshot and reports `settled: false`.
     public var settleTimeout: TimeInterval = 3
     public var settleInterval: TimeInterval = 0.016
     /// Bounds on the size of the reported tree.
     public var maxNodes = 3000
     public var maxDepth = 40
+    /// Wall-clock AX latency threshold in milliseconds for hang detection.
+    public var hangThresholdMs = 3000
+    /// Global Accessibility IPC messaging timeout in seconds.
+    public var axTimeout: TimeInterval = 3.0
     /// Report the app's main menu bar (`menuBar`) too.
     public var includeMainMenu = false
     /// Capture window screenshots via ScreenCaptureKit.
     public var screenshots = true
+    /// Screenshot encoding format (`jpeg` or `png`).
+    public var screenshotFormat: MacAppScreenshotFormat = .jpeg
     /// Subscribe to AXObserver notifications to avoid redundant mid-animation
     /// tree reads while settling.
     public var useAXObserver = true
@@ -46,6 +112,11 @@ public struct MacAppConfiguration {
     /// mouse clicks instead of `AXPress` (avoids synchronous AppKit button
     /// highlight animation stalls).
     public var useCGEventClicks = false
+    /// Set `AXManualAccessibility = true` on the launched app so Electron /
+    /// Chromium / WebView apps expose their DOM accessibility trees.
+    public var enableWebAccessibility = false
+    /// Stream unified `os_log` faults/errors for the target app PID.
+    public var enableOSLog = true
     /// Log phase timings to stderr without adding volatile values to the state.
     public var profile = false
     /// Announced to Bombadil; launching and settling can take a while.
@@ -56,49 +127,141 @@ public struct MacAppConfiguration {
         self.arguments = arguments
         self.environment = environment
     }
+
+    public static let cliUsage = """
+        usage: bombadil-macos [options] -- <executable> [arguments...]
+               bombadil-macos --check-access
+
+        Launches <executable> (an app's Contents/MacOS binary, or a wrapper that
+        execs it) and drives it for Bombadil over stdin and stdout.
+
+        options:
+          --arg VALUE                  pass an argument to the app (repeatable)
+          --env NAME=VALUE             set an environment variable for the app (repeatable)
+          --app-log PATH               write the app's stdout and stderr to PATH
+          --launch-timeout-ms N        wait N ms for a window or menu bar extra (30000)
+          --settle-timeout-ms N        wait at most N ms for the state to settle (3000; 0 = one snapshot)
+          --settle-interval-ms N       interval / quiet window in ms (16)
+          --max-nodes N                maximum accessibility nodes per state (3000)
+          --max-depth N                maximum accessibility tree depth (40)
+          --hang-threshold-ms N        wall-clock AX threshold in ms to flag a hang (3000)
+          --ax-timeout-ms N            AX messaging timeout in ms (3000)
+          --stall-timeout-ms N         stall timeout announced to Bombadil (90000)
+          --include-main-menu          report the app's main menu bar as `menuBar`
+          --no-ax-observer             disable AXObserver event-driven settling
+          --cgevent-clicks             dispatch Press via real CGEvent mouse clicks when frame is known
+          --enable-web-accessibility   set AXManualAccessibility=true for Electron/Chromium/WebView apps
+          --no-os-log                  disable unified os_log fault/error streaming
+          --no-screenshots             omit window screenshots
+          --screenshot-format jpeg|png screenshot encoding format (jpeg)
+          --profile                    log capture and action timings to stderr
+          --check-access               check Accessibility and Screen Recording permissions
+        """
+
+    /// Parses CLI arguments (excluding `argv[0]`). Only treats `-h`/`--help`
+    /// and `--check-access` as driver flags when in option position (before `--`
+    /// and not as an option's value).
+    public static func parseCLIArguments(_ rawArgs: [String]) throws -> MacAppConfiguration {
+        var configuration = MacAppConfiguration(executable: "")
+        var arguments = ArraySlice(rawArgs)
+        var extraArgs: [String] = []
+        var checkAccess = false
+
+        func requireValue(_ option: String) throws -> String {
+            guard let value = arguments.popFirst() else {
+                throw MacAppCLIParseError.invalid("\(option) needs a value")
+            }
+            return value
+        }
+        func requirePositiveInt(_ option: String, allowZero: Bool = false) throws -> Int {
+            let raw = try requireValue(option)
+            guard let value = Int(raw), value >= (allowZero ? 0 : 1) else {
+                throw MacAppCLIParseError.invalid(
+                    "\(option) needs a \(allowZero ? "nonnegative" : "positive") integer")
+            }
+            return value
+        }
+
+        parsing: while let argument = arguments.popFirst() {
+            switch argument {
+            case "--":
+                break parsing
+            case "--arg":
+                extraArgs.append(try requireValue(argument))
+            case "--env":
+                let pair = try requireValue(argument)
+                guard let equals = pair.firstIndex(of: "=") else {
+                    throw MacAppCLIParseError.invalid("--env needs NAME=VALUE, not \(pair)")
+                }
+                configuration.environment[String(pair[..<equals])] = String(pair[pair.index(after: equals)...])
+            case "--app-log":
+                configuration.appLogPath = try requireValue(argument)
+            case "--launch-timeout-ms":
+                configuration.launchTimeout = Double(try requirePositiveInt(argument)) / 1000
+            case "--settle-timeout-ms":
+                configuration.settleTimeout = Double(try requirePositiveInt(argument, allowZero: true)) / 1000
+            case "--settle-interval-ms":
+                configuration.settleInterval = Double(try requirePositiveInt(argument)) / 1000
+            case "--max-nodes":
+                configuration.maxNodes = try requirePositiveInt(argument)
+            case "--max-depth":
+                configuration.maxDepth = try requirePositiveInt(argument)
+            case "--hang-threshold-ms":
+                configuration.hangThresholdMs = try requirePositiveInt(argument)
+            case "--ax-timeout-ms":
+                configuration.axTimeout = Double(try requirePositiveInt(argument)) / 1000
+            case "--stall-timeout-ms":
+                configuration.stallTimeoutMs = try requirePositiveInt(argument)
+            case "--include-main-menu":
+                configuration.includeMainMenu = true
+            case "--no-ax-observer":
+                configuration.useAXObserver = false
+            case "--cgevent-clicks":
+                configuration.useCGEventClicks = true
+            case "--enable-web-accessibility":
+                configuration.enableWebAccessibility = true
+            case "--no-os-log":
+                configuration.enableOSLog = false
+            case "--no-screenshots":
+                configuration.screenshots = false
+            case "--screenshot-format":
+                let raw = try requireValue(argument).lowercased()
+                guard let fmt = MacAppScreenshotFormat(rawValue: raw) else {
+                    throw MacAppCLIParseError.invalid("--screenshot-format must be `jpeg` or `png`, not \(raw)")
+                }
+                configuration.screenshotFormat = fmt
+            case "--profile":
+                configuration.profile = true
+            case "--check-access":
+                checkAccess = true
+            case "-h", "--help":
+                throw MacAppCLIParseError.helpRequested
+            default:
+                throw MacAppCLIParseError.invalid("unknown option \(argument)")
+            }
+        }
+
+        if checkAccess {
+            throw MacAppCLIParseError.checkAccessRequested
+        }
+
+        guard let executable = arguments.popFirst() else {
+            throw MacAppCLIParseError.invalid("missing the app's executable")
+        }
+        configuration.executable = executable
+        configuration.arguments = extraArgs + Array(arguments)
+        return configuration
+    }
 }
 
 /// A `BombadilDriver` for any macOS app, built on the Accessibility API.
-///
-/// It launches the app, and reports as its state the accessibility trees
-/// of the app's menu bar extras (`statusItems`, with any open menu below
-/// its item), its windows, popovers and other top-level elements
-/// (`windows`), and optionally its main menu (`menuBar`):
-///
-/// ```json
-/// {"running": true, "pid": 123, "exit": null, "responsive": true,
-///  "actionError": null, "truncated": false,
-///  "statusItems": [<node>], "windows": [<node>], "menuBar": []}
-/// ```
-///
-/// where a node is
-///
-/// ```json
-/// {"path": "windows/0/2", "role": "AXButton", "subrole": null,
-///  "title": "OK", "value": null, "identifier": null, "description": null,
-///  "enabled": true, "focused": false, "selected": null, "checked": null,
-///  "frame": {"x": 0, "y": 0, "width": 80, "height": 24}, "children": []}
-/// ```
-///
-/// `exit` has the app's exit `status` and whether a signal killed it
-/// (`signaled`) once it stopped. `responsive` is false if the app didn't
-/// answer a read within 3 seconds, and then the rest of the tree is
-/// missing. Closed menus of menu bar extras are in the tree too, with a
-/// zero size.
-///
-/// It performs `MacAppAction`s. Actions that fail (an element that is
-/// gone, an AX error) don't end the run: the next state has
-/// `actionError` set instead.
-///
-/// The process that calls the Accessibility API needs the Accessibility
-/// permission, which macOS only grants to processes in the user's GUI
-/// session, so run this driver from a terminal in the GUI session or as a
-/// LaunchAgent (see `scripts/run-in-gui-session.sh`).
 public final class MacAppDriver: BombadilDriver {
     public let name = "bombadil-macos"
     public var stallTimeoutMs: Int? { configuration.stallTimeoutMs }
     public var profilingEnabled: Bool { configuration.profile }
     public private(set) var stateMetadata = StateMetadata()
+
+    static let maxValueStringChars = 4096
 
     struct RootsProfile {
         var totalNs: UInt64 = 0
@@ -174,6 +337,17 @@ public final class MacAppDriver: BombadilDriver {
         var wastedPrefetches: Int = 0
     }
 
+    private enum InternalActionError: Error, CustomStringConvertible {
+        case staleCachedElement
+
+        var description: String {
+            switch self {
+            case .staleCachedElement:
+                return "element is no longer valid (stale accessibility handle)"
+            }
+        }
+    }
+
     var stepCounter: Int = 0
     var lastRootsProfile = RootsProfile()
     var currentTreeProfile = TreeProfile()
@@ -183,6 +357,7 @@ public final class MacAppDriver: BombadilDriver {
     let configuration: MacAppConfiguration
     var process: Process?
     var app: AXUIElement?
+    var oracles: MacOSOracles?
     var actionError: String?
     var screenshotDiagnostic: String?
     /// Last settled state and screenshot bytes for fast-path reuse strictly
@@ -198,12 +373,14 @@ public final class MacAppDriver: BombadilDriver {
     var canFastReusePreviousState = false
     /// Cached once after `CGPreflightScreenCaptureAccess()` succeeds (process-lifetime permission).
     var screenCapturePermitted = false
-    /// Open menu element detected during the most recent `readState()` (avoids full AX walk on Escape).
+    /// Open menu element detected during the most recent `readState()`.
     var lastOpenMenuElement: AXUIElement?
     /// Primary window element and even-rounded dimensions observed during the latest `readState()`.
     var lastPrimaryWindowElement: AXUIElement?
     var lastPrimaryWindowCount: Int = 0
     var lastPrimaryWindowSize: (width: Int, height: Int)?
+    var lastPrimaryWindowMinimized: Bool = false
+    var lastStateHasOverlay: Bool = false
     var streamPrimaryWindowElement: AXUIElement?
     /// Stream frame sequence captured immediately before `perform()`, for pixel-fresh screenshot waits.
     var preActionFrameSeq: UInt64 = 0
@@ -213,78 +390,179 @@ public final class MacAppDriver: BombadilDriver {
     var screencastStorage: AnyObject?
     /// Event-driven Accessibility observer for settling.
     var axObserver: AXMutationObserver?
-    /// Cached live AX elements from the most recent `readState()`, keyed by path,
-    /// avoiding redundant root+path IPC walks in `find(_:)`.
+    /// Cached live AX elements from the most recent `readState()`, keyed by path.
     var elementsByPath: [String: AXUIElement] = [:]
+    /// Private CGEventSource isolated from physical keyboard/mouse modifier state.
+    private lazy var privateEventSource: CGEventSource? = CGEventSource(stateID: .privateState)
+    /// Per-step hang events and sample guard.
+    var stepHangs: [MacOSHangEvent] = []
+    var sampledThisStep = false
+    /// Per-read truncation and in-app alert detection.
+    var depthTruncated = false
+    var detectedAppAlert: MacOSAlertInfo?
 
-    /// The launched app's process ID, for signal handlers that need to
-    /// stop it when the driver is killed.
-    public private(set) static var launchedPID: pid_t = 0
+    /// Thread-safe launched PID and active oracles handle for signal handlers.
+    private static let launchedPIDLock = NSLock()
+    private static var _launchedPID: pid_t = 0
+    private static weak var _activeOracles: MacOSOracles?
+    public static var launchedPID: pid_t {
+        launchedPIDLock.lock()
+        defer { launchedPIDLock.unlock() }
+        return _launchedPID
+    }
+
+    private static func setLaunchedPID(_ pid: pid_t) {
+        launchedPIDLock.lock()
+        _launchedPID = pid
+        launchedPIDLock.unlock()
+    }
+
+    private static func setActiveOracles(_ oracles: MacOSOracles?) {
+        launchedPIDLock.lock()
+        _activeOracles = oracles
+        launchedPIDLock.unlock()
+    }
+
+    /// Cancels active host oracles (`log stream`, `sample`) and terminates any
+    /// currently tracked launched app process cleanly with `SIGTERM`, escalating
+    /// to `SIGKILL` after `graceMs` if it does not exit.
+    public static func terminateLaunchedProcess(graceMs: Int = 1500) {
+        launchedPIDLock.lock()
+        let pid = _launchedPID
+        let oraclesToCancel = _activeOracles
+        _launchedPID = 0
+        _activeOracles = nil
+        launchedPIDLock.unlock()
+
+        oraclesToCancel?.cancel()
+
+        guard pid > 0 else { return }
+        _ = kill(pid, SIGTERM)
+        let deadline = Date().addingTimeInterval(Double(max(graceMs, 50)) / 1000)
+        while Date() < deadline {
+            if kill(pid, 0) != 0 && errno == ESRCH { return }
+            Thread.sleep(forTimeInterval: 0.025)
+        }
+        if kill(pid, 0) == 0 {
+            _ = kill(pid, SIGKILL)
+        }
+    }
 
     public init(_ configuration: MacAppConfiguration) {
         self.configuration = configuration
     }
 
+    deinit {
+        stop()
+    }
+
     // MARK: Session
 
-    public func start() throws -> JSONValue {
+    private func resetSessionState() {
         stepCounter = 0
         stateMetadata = StateMetadata()
         actionError = nil
+        screenshotDiagnostic = nil
+        lastSettledState = nil
+        lastSettled = false
+        canReuseCachedScreenshot = false
+        cachedScreenshotData = nil
+        cachedScreenshotFormat = nil
+        actionAttempted = false
+        canFastReusePreviousState = false
         lastOpenMenuElement = nil
+        lastPrimaryWindowElement = nil
+        lastPrimaryWindowCount = 0
+        lastPrimaryWindowSize = nil
+        lastPrimaryWindowMinimized = false
+        lastStateHasOverlay = false
+        streamPrimaryWindowElement = nil
+        preActionFrameSeq = 0
+        lastStepMutated = false
+        elementsByPath.removeAll(keepingCapacity: false)
+        unresponsive = false
+        depthTruncated = false
+        detectedAppAlert = nil
+        stepHangs.removeAll(keepingCapacity: false)
+        sampledThisStep = false
+    }
+
+    public func start() throws -> JSONValue {
+        stop()
+        resetSessionState()
         try Self.requireAccessibility()
         // Bound every read, so that a hung app can't stall the driver.
-        AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), 3.0)
+        AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), Float(configuration.axTimeout))
+
+        let oracleManager = MacOSOracles(
+            executablePath: configuration.executable,
+            enableOSLog: configuration.enableOSLog
+        )
+        oracleManager.baselineDiagnosticReports()
+        let outputPipe = oracleManager.prepareOutputPipe(appLogPath: configuration.appLogPath)
+        self.oracles = oracleManager
+        Self.setActiveOracles(oracleManager)
 
         let process = Process()
         process.executableURL = URL(fileURLWithPath: configuration.executable)
         process.arguments = configuration.arguments
         process.environment = ProcessInfo.processInfo.environment.merging(configuration.environment) { $1 }
-        let appLog: FileHandle
-        if let path = configuration.appLogPath {
-            FileManager.default.createFile(atPath: path, contents: nil)
-            guard let handle = FileHandle(forWritingAtPath: path) else {
-                throw MacAppDriverError("can't write the app log \(path)")
-            }
-            appLog = handle
-        } else {
-            appLog = FileHandle.standardError
-        }
         process.standardInput = FileHandle.nullDevice
-        process.standardOutput = appLog
-        process.standardError = appLog
-        try process.run()
+        process.standardOutput = outputPipe
+        process.standardError = outputPipe
+        do {
+            try process.run()
+        } catch {
+            try? outputPipe.fileHandleForWriting.close()
+            Self.setActiveOracles(nil)
+            oracleManager.stop()
+            self.oracles = nil
+            throw error
+        }
+        try? outputPipe.fileHandleForWriting.close()
         self.process = process
-        Self.launchedPID = process.processIdentifier
-        let app = AXUIElementCreateApplication(process.processIdentifier)
+        let pid = process.processIdentifier
+        Self.setLaunchedPID(pid)
+        oracleManager.startMonitoring(pid: pid)
+        let app = AXUIElementCreateApplication(pid)
         self.app = app
-        log("launched \(configuration.executable) as pid \(process.processIdentifier)")
+        if configuration.enableWebAccessibility {
+            _ = AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+        }
+        log("launched \(configuration.executable) as pid \(pid)")
 
         let deadline = Date().addingTimeInterval(configuration.launchTimeout)
         while true {
             guard process.isRunning else {
-                throw MacAppDriverError(
-                    "the app exited with status \(process.terminationStatus) while launching")
+                let signaled = process.terminationReason == .uncaughtSignal
+                let sigLabel = signaled ? (macOSSignalName(for: process.terminationStatus) ?? "signal \(process.terminationStatus)") : "status \(process.terminationStatus)"
+                let crashes = oracleManager.collectNewCrashes(pid: pid, waitBriefly: true)
+                let crashSuffix = crashes.first.map { " (\($0.summary))" } ?? ""
+                stop()
+                throw MacAppDriverError("the app exited with \(sigLabel) while launching\(crashSuffix)")
             }
             if !statusItemElements(app).isEmpty || !topLevelElements(app).isEmpty { break }
             guard Date() < deadline else {
+                stop()
                 throw MacAppDriverError(
                     "the app showed no window or menu bar extra within \(Int(configuration.launchTimeout))s")
             }
             Thread.sleep(forTimeInterval: 0.2)
         }
-        // Register AXObserver after the app has created its WindowServer / AX
-        // connection; registering immediately after `process.run()` fails on launch.
+        if configuration.enableWebAccessibility {
+            _ = AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+        }
+        // Register AXObserver after the app has created its WindowServer / AX connection.
         if configuration.useAXObserver {
-            axObserver = AXMutationObserver(pid: process.processIdentifier)
+            axObserver = AXMutationObserver(pid: pid)
             if axObserver != nil && configuration.profile {
-                log("profile phase=ax_observer_init pid=\(process.processIdentifier)")
+                log("profile phase=ax_observer_init pid=\(pid)")
             }
         }
         // Start persistent SCStream in the background so it is already streaming
         // by the time the initial state finishes settling.
         if configuration.screenshots, #available(macOS 14.0, *), hasScreenCaptureAccess() {
-            activeWindowScreencast().startStreamAsync(for: process.processIdentifier)
+            activeWindowScreencast().startStreamAsync(for: pid)
         }
         let state = settledState(preActionMutationCount: nil, isInitial: true)
         if configuration.profile {
@@ -307,6 +585,8 @@ public final class MacAppDriver: BombadilDriver {
         canFastReusePreviousState = false
         canReuseCachedScreenshot = false
         lastStepMutated = false
+        stepHangs.removeAll(keepingCapacity: true)
+        sampledThisStep = false
         stateMetadata = StateMetadata()
         let preActionMut = axObserver?.mutationCount
         if #available(macOS 14.0, *), let sc = screencastStorage as? WindowScreencast {
@@ -339,13 +619,20 @@ public final class MacAppDriver: BombadilDriver {
             if !actionAttempted { stateMetadata.notApplied = actionError }
             log("action \(actionJSON) failed: \(error)")
         }
+        let noAsyncMutation = (preActionMut == nil) || (axObserver?.mutationCount == preActionMut)
         if !actionAttempted,
            canFastReusePreviousState,
+           noAsyncMutation,
+           stepHangs.isEmpty,
+           !(oracles?.hasPendingFatalOrLogErrors() ?? false),
            let actionError,
            process?.isRunning == true,
            case .object(var previousFields)? = lastSettledState
         {
             previousFields["actionError"] = .string(actionError)
+            previousFields["crashes"] = .array([])
+            previousFields["hangs"] = .array([])
+            previousFields["logErrors"] = .array([])
             canReuseCachedScreenshot = true
             stateMetadata.settled = lastSettled
             if prof {
@@ -364,6 +651,9 @@ public final class MacAppDriver: BombadilDriver {
     public func stop() {
         axObserver?.stop()
         axObserver = nil
+        Self.setActiveOracles(nil)
+        oracles?.stop()
+        oracles = nil
         if #available(macOS 14.0, *), let screencast = screencastStorage as? WindowScreencast {
             screencast.stop()
             screencastStorage = nil
@@ -373,19 +663,28 @@ public final class MacAppDriver: BombadilDriver {
         lastPrimaryWindowElement = nil
         lastPrimaryWindowCount = 0
         lastPrimaryWindowSize = nil
+        lastPrimaryWindowMinimized = false
+        lastStateHasOverlay = false
         streamPrimaryWindowElement = nil
         lastSettledState = nil
         lastSettled = false
         canReuseCachedScreenshot = false
         cachedScreenshotData = nil
         cachedScreenshotFormat = nil
-        guard let process, process.isRunning else { return }
-        process.terminate()
-        let deadline = Date().addingTimeInterval(3)
-        while process.isRunning && Date() < deadline { Thread.sleep(forTimeInterval: 0.05) }
-        if process.isRunning { kill(process.processIdentifier, SIGKILL) }
-        process.waitUntilExit()
-        log("stopped the app")
+        elementsByPath.removeAll()
+        app = nil
+        let proc = process
+        process = nil
+        Self.setLaunchedPID(0)
+        guard let proc else { return }
+        if proc.isRunning {
+            proc.terminate()
+            let deadline = Date().addingTimeInterval(3)
+            while proc.isRunning && Date() < deadline { Thread.sleep(forTimeInterval: 0.05) }
+            if proc.isRunning { _ = kill(proc.processIdentifier, SIGKILL) }
+            proc.waitUntilExit()
+            log("stopped the app")
+        }
     }
 
     /// Throws, and asks macOS to prompt the user, if this process may not
@@ -402,6 +701,58 @@ public final class MacAppDriver: BombadilDriver {
             """)
     }
 
+    /// Returns whether Screen Recording permission is currently granted.
+    public static func hasScreenCapturePermission() -> Bool {
+        CGPreflightScreenCaptureAccess()
+    }
+
+    // MARK: Responsiveness & Hang Tracking
+
+    private func isAppAXResponsive() -> Bool {
+        guard let app, process?.isRunning == true else { return false }
+        AXUIElementSetMessagingTimeout(app, 0.5)
+        defer { AXUIElementSetMessagingTimeout(app, 0) }
+        var roleRef: CFTypeRef?
+        let err = AXUIElementCopyAttributeValue(app, kAXRoleAttribute as CFString, &roleRef)
+        return err == .success
+    }
+
+    private func recordHangIfNeeded(source: String, elapsedNs: UInt64, timedOut: Bool) {
+        let elapsedMs = Int(elapsedNs / 1_000_000)
+        guard timedOut || elapsedMs >= configuration.hangThresholdMs else { return }
+        guard let process else { return }
+        // Distinguish ReportCrash-suspended exit from a genuine hang.
+        if timedOut, oracles?.waitForBriefExit(process: process, timeoutSeconds: 0.25) == true || !process.isRunning {
+            return
+        }
+        guard process.isRunning else { return }
+        let sample: String?
+        if !sampledThisStep {
+            sampledThisStep = true
+            sample = oracles?.sampleProcess(pid: process.processIdentifier)
+        } else {
+            sample = nil
+        }
+        stepHangs.append(MacOSHangEvent(
+            source: source,
+            durationMs: elapsedMs,
+            recovered: !timedOut,
+            sample: sample
+        ))
+    }
+
+    /// Handles `kAXErrorCannotComplete` on an element read without falsely
+    /// flagging a single dead/transient/XPC element as an app-wide hang.
+    private func handleCannotComplete(source: String, elapsedNs: UInt64, isAppLevel: Bool) {
+        let elapsedMs = Int(elapsedNs / 1_000_000)
+        if !isAppLevel && elapsedMs < min(configuration.hangThresholdMs, 500) {
+            // Fast failure on a single element — probe app before marking unresponsive.
+            if isAppAXResponsive() { return }
+        }
+        unresponsive = true
+        recordHangIfNeeded(source: source, elapsedNs: elapsedNs, timedOut: true)
+    }
+
     // MARK: State
 
     struct Root {
@@ -411,6 +762,7 @@ public final class MacAppDriver: BombadilDriver {
 
     private static let appRootAttributesCF: CFArray = [
         "AXExtrasMenuBar", kAXWindowsAttribute, kAXChildrenAttribute, kAXMenuBarAttribute,
+        kAXFocusedWindowAttribute, kAXMainWindowAttribute,
     ] as [String] as CFArray
 
     func roots() -> [Root] {
@@ -419,14 +771,21 @@ public final class MacAppDriver: BombadilDriver {
         var rp = RootsProfile()
         let tRoots0 = prof ? DispatchTime.now().uptimeNanoseconds : 0
         var values: CFArray?
-        let tApp0 = prof ? DispatchTime.now().uptimeNanoseconds : 0
+        let tApp0 = DispatchTime.now().uptimeNanoseconds
         let status = AXUIElementCopyMultipleAttributeValues(
             app, Self.appRootAttributesCF, AXCopyMultipleAttributeOptions(rawValue: 0), &values)
+        let appElapsedNs = DispatchTime.now().uptimeNanoseconds &- tApp0
         if prof {
-            rp.appIpcNs = DispatchTime.now().uptimeNanoseconds &- tApp0
+            rp.appIpcNs = appElapsedNs
             rp.ipcCalls += 1
         }
-        if status == .cannotComplete { unresponsive = true }
+        if status == .cannotComplete {
+            handleCannotComplete(source: "ax_roots", elapsedNs: appElapsedNs, isAppLevel: true)
+            return []
+        } else {
+            recordHangIfNeeded(source: "ax_roots_slow", elapsedNs: appElapsedNs, timedOut: false)
+        }
+
         let raw = (values as [AnyObject]?) ?? []
         func valid(_ index: Int) -> AnyObject? {
             guard index < raw.count else { return nil }
@@ -438,7 +797,7 @@ public final class MacAppDriver: BombadilDriver {
         }
 
         let extrasElements: [AXUIElement] = {
-            guard let extras = valid(0), CFGetTypeID(extras) == AXUIElementGetTypeID() else { return [] }
+            guard !unresponsive, let extras = valid(0), CFGetTypeID(extras) == AXUIElementGetTypeID() else { return [] }
             let t0 = prof ? DispatchTime.now().uptimeNanoseconds : 0
             let elems = children(extras as! AXUIElement)
             if prof {
@@ -447,22 +806,25 @@ public final class MacAppDriver: BombadilDriver {
             }
             return elems
         }()
+
         let windows = (valid(1) as? [AXUIElement]) ?? []
         let appChildren = (valid(2) as? [AXUIElement]) ?? []
-        var topLevel: [AXUIElement] = []
-        topLevel.reserveCapacity(windows.count + appChildren.count)
-        for element in windows {
-            if CFEqual(element, app) { continue }
-            if topLevel.contains(where: { CFEqual($0, element) }) { continue }
-            topLevel.append(element)
-        }
         let extrasObj = valid(0)
         let menuBarObj = valid(3)
+        let focusedWindow = (valid(4) != nil && CFGetTypeID(valid(4)!) == AXUIElementGetTypeID())
+            ? (valid(4) as! AXUIElement) : nil
+        let mainWindow = (valid(5) != nil && CFGetTypeID(valid(5)!) == AXUIElementGetTypeID())
+            ? (valid(5) as! AXUIElement) : nil
+
+        // Prioritize focused window, popovers/detached menus/overlays from appChildren,
+        // main window, then remaining windows so active surfaces are never starved.
+        var overlays: [AXUIElement] = []
         for element in appChildren {
+            if unresponsive { break }
             if CFEqual(element, app) { continue }
             if let extrasObj, CFEqual(element, extrasObj) { continue }
             if let menuBarObj, CFEqual(element, menuBarObj) { continue }
-            if topLevel.contains(where: { CFEqual($0, element) }) { continue }
+            if windows.contains(where: { CFEqual($0, element) }) { continue }
             let t0 = prof ? DispatchTime.now().uptimeNanoseconds : 0
             let role: String? = attribute(element, kAXRoleAttribute)
             if prof {
@@ -470,13 +832,29 @@ public final class MacAppDriver: BombadilDriver {
                 rp.ipcCalls += 1
             }
             if role == kAXMenuBarRole as String || role == kAXApplicationRole as String { continue }
+            if !overlays.contains(where: { CFEqual($0, element) }) {
+                overlays.append(element)
+            }
+        }
+
+        var topLevel: [AXUIElement] = []
+        topLevel.reserveCapacity(windows.count + overlays.count + 2)
+        func appendUnique(_ element: AXUIElement) {
+            if CFEqual(element, app) { return }
+            if topLevel.contains(where: { CFEqual($0, element) }) { return }
             topLevel.append(element)
         }
+        // Detached overlays (popovers/open menus) and focused/main windows come first.
+        for overlay in overlays { appendUnique(overlay) }
+        if let focusedWindow { appendUnique(focusedWindow) }
+        if let mainWindow { appendUnique(mainWindow) }
+        for element in windows { appendUnique(element) }
+
         var result = [
             Root(name: "statusItems", elements: extrasElements),
             Root(name: "windows", elements: topLevel),
         ]
-        if configuration.includeMainMenu {
+        if configuration.includeMainMenu, !unresponsive {
             let menuElements: [AXUIElement] = {
                 guard let bar = valid(3), CFGetTypeID(bar) == AXUIElementGetTypeID() else { return [] }
                 let t0 = prof ? DispatchTime.now().uptimeNanoseconds : 0
@@ -520,68 +898,299 @@ public final class MacAppDriver: BombadilDriver {
     /// rest of the tree.
     var unresponsive = false
 
-    func readState() -> JSONValue {
+    func readState(collectOracles: Bool = true) -> JSONValue {
         let prof = configuration.profile
         let started = prof ? DispatchTime.now().uptimeNanoseconds : 0
         if prof {
             currentTreeProfile = TreeProfile()
             lastRootsProfile = RootsProfile()
         }
-        var budget = configuration.maxNodes
+        var totalBudget = configuration.maxNodes
         unresponsive = false
+        depthTruncated = false
+        detectedAppAlert = nil
         lastOpenMenuElement = nil
         lastPrimaryWindowElement = nil
         lastPrimaryWindowCount = 0
         lastPrimaryWindowSize = nil
+        lastPrimaryWindowMinimized = false
+        lastStateHasOverlay = false
         elementsByPath.removeAll(keepingCapacity: true)
-        var exit: JSONValue = .null
-        if let process, !process.isRunning {
-            exit = [
-                "status": .int(Int(process.terminationStatus)),
-                "signaled": .bool(process.terminationReason == .uncaughtSignal),
-            ]
-        }
+
         var state: [String: JSONValue] = [
             "running": .bool(process?.isRunning ?? false),
             "pid": .int(Int(process?.processIdentifier ?? 0)),
-            "exit": exit,
+            "exit": .null,
             "actionError": actionError.map { .string($0) } ?? .null,
             "statusItems": [],
             "windows": [],
             "menuBar": [],
         ]
+
         if process?.isRunning ?? false {
             let rootList = roots()
             if prof { currentTreeProfile.roots = lastRootsProfile }
-            for root in rootList where !unresponsive {
+            for root in rootList {
+                if unresponsive { break }
                 if root.name == "windows" {
                     lastPrimaryWindowCount = root.elements.count
                     lastPrimaryWindowElement = root.elements.first
                 }
-                state[root.name] = .array(root.elements.enumerated().map { index, element in
-                    node(element, path: "\(root.name)/\(index)", depth: 0, budget: &budget)
-                })
+                let count = root.elements.count
+                var rendered: [JSONValue] = []
+                rendered.reserveCapacity(count)
+                for (index, element) in root.elements.enumerated() {
+                    if unresponsive || totalBudget <= 0 { break }
+                    // Fair-share node budget across top-level elements so one huge
+                    // window/table never starves sheets, popovers, or secondary windows.
+                    let remainingSiblings = count - index
+                    let reservedForRest = max(0, remainingSiblings - 1) * min(64, max(1, totalBudget / max(1, remainingSiblings)))
+                    var elementBudget = max(1, totalBudget - reservedForRest)
+                    let startingBudget = elementBudget
+                    let renderedNode = node(
+                        element,
+                        path: "\(root.name)/\(index)",
+                        depth: 0,
+                        budget: &elementBudget,
+                        clipRect: nil
+                    )
+                    let consumed = startingBudget - elementBudget
+                    totalBudget = max(0, totalBudget - consumed)
+                    if !unresponsive {
+                        rendered.append(renderedNode)
+                    }
+                }
+                state[root.name] = .array(rendered)
             }
             if let windowsArr = state["windows"], case .array(let winNodes) = windowsArr,
-               case .object(let firstWin)? = winNodes.first,
-               case .object(let frameObj)? = firstWin["frame"],
-               case .int(let w)? = frameObj["width"],
-               case .int(let h)? = frameObj["height"],
-               w >= 40, h >= 40
+               case .object(let firstWin)? = winNodes.first
             {
-                let evenW = max(2, w + (w & 1))
-                let evenH = max(2, h + (h & 1))
-                lastPrimaryWindowSize = (evenW, evenH)
+                if case .bool(true)? = firstWin["minimized"] {
+                    lastPrimaryWindowMinimized = true
+                }
+                if case .object(let frameObj)? = firstWin["frame"],
+                   case .int(let w)? = frameObj["width"],
+                   case .int(let h)? = frameObj["height"],
+                   w >= 40, h >= 40
+                {
+                    let evenW = max(2, w + (w & 1))
+                    let evenH = max(2, h + (h & 1))
+                    lastPrimaryWindowSize = (evenW, evenH)
+                }
+            }
+            if detectedAppAlert != nil || lastOpenMenuElement != nil || lastPrimaryWindowCount > 1 {
+                lastStateHasOverlay = true
             }
         }
-        state["truncated"] = .bool(budget <= 0)
+
+        // Re-check process liveness AFTER the AX walk (and wait briefly on `.cannotComplete`
+        // so `ReportCrash`-suspended mid-walk crashes are classified as crashes, not hangs).
+        if let process {
+            if unresponsive && process.isRunning {
+                _ = oracles?.waitForBriefExit(process: process, timeoutSeconds: 0.25)
+            }
+            if !process.isRunning {
+                unresponsive = false
+                let signaled = process.terminationReason == .uncaughtSignal
+                let sigName = signaled ? macOSSignalName(for: process.terminationStatus) : nil
+                state["running"] = .bool(false)
+                state["exit"] = [
+                    "status": .int(Int(process.terminationStatus)),
+                    "signaled": .bool(signaled),
+                    "signal": sigName.map(JSONValue.string) ?? .null,
+                ]
+                state["statusItems"] = .array([])
+                state["windows"] = .array([])
+                state["menuBar"] = .array([])
+            } else {
+                state["running"] = .bool(true)
+            }
+        }
+
+        let isRunningNow = (state["running"] == .bool(true))
+        let pid = process?.processIdentifier
+        let fgApp = queryForegroundApp(targetPID: pid)
+        let sysAlerts = isRunningNow ? querySystemAlerts(targetPID: pid, foregroundApp: fgApp) : []
+        let primaryAlert = detectedAppAlert ?? sysAlerts.first
+
+        state["truncated"] = .bool(totalBudget <= 0 || depthTruncated)
+        state["depthTruncated"] = .bool(depthTruncated)
         state["responsive"] = .bool(!unresponsive)
+        state["hangs"] = .array(stepHangs.map { $0.toJSON() })
+        state["foregroundApp"] = fgApp?.toJSON() ?? .null
+        state["alert"] = primaryAlert?.toJSON() ?? .null
+        state["systemAlerts"] = .array(sysAlerts.map { $0.toJSON() })
+
+        if collectOracles {
+            let fatalLogSeen = oracles?.consumeFatalLogFlag() ?? false
+            let shouldWaitForIps = !isRunningNow && process != nil
+            let crashes = oracles?.collectNewCrashes(
+                pid: pid,
+                waitBriefly: shouldWaitForIps || fatalLogSeen
+            ) ?? []
+            let logErrors = oracles?.drainLogErrors() ?? []
+            state["crashes"] = .array(crashes.map { $0.toJSON() })
+            state["logErrors"] = .array(logErrors.map { $0.toJSON() })
+        } else {
+            state["crashes"] = .array([])
+            state["logErrors"] = .array([])
+        }
+
         if prof {
             currentTreeProfile.totalNs = DispatchTime.now().uptimeNanoseconds &- started
-            currentTreeProfile.nodes = configuration.maxNodes - budget
+            currentTreeProfile.nodes = configuration.maxNodes - totalBudget
             currentTreeProfile.responsive = !unresponsive
         }
         return .object(state)
+    }
+
+    /// Attaches one-shot per-step oracle results (`crashes`, `logErrors`, `hangs`)
+    /// exactly once to the final settled state so intermediate settle reads never
+    /// drain or drop crashes/logs.
+    private func finalizeSettledState(_ state: JSONValue) -> JSONValue {
+        guard case .object(var fields) = state else {
+            recordVisualState(state)
+            return state
+        }
+        let isRunningNow = (fields["running"] == .bool(true))
+        let pid = process?.processIdentifier
+        let fatalLogSeen = oracles?.consumeFatalLogFlag() ?? false
+        let shouldWaitForIps = !isRunningNow && process != nil
+        let crashes = oracles?.collectNewCrashes(
+            pid: pid,
+            waitBriefly: shouldWaitForIps || fatalLogSeen
+        ) ?? []
+        let logErrors = oracles?.drainLogErrors() ?? []
+        fields["crashes"] = .array(crashes.map { $0.toJSON() })
+        fields["hangs"] = .array(stepHangs.map { $0.toJSON() })
+        fields["logErrors"] = .array(logErrors.map { $0.toJSON() })
+        let finalized = JSONValue.object(fields)
+        recordVisualState(finalized)
+        return finalized
+    }
+
+    /// Queries the live foreground application via Accessibility (`kAXFocusedApplicationAttribute`)
+    /// rather than `NSWorkspace.shared.frontmostApplication` (which goes stale without a pumping main RunLoop).
+    func queryForegroundApp(targetPID: pid_t?) -> MacOSForegroundApp? {
+        let sysWide = AXUIElementCreateSystemWide()
+        var focusedRef: CFTypeRef?
+        let err = AXUIElementCopyAttributeValue(sysWide, kAXFocusedApplicationAttribute as CFString, &focusedRef)
+        var frontPid: pid_t = 0
+        if err == .success, let focusedRef, CFGetTypeID(focusedRef) == AXUIElementGetTypeID() {
+            AXUIElementGetPid(focusedRef as! AXUIElement, &frontPid)
+        }
+        if frontPid <= 0 {
+            // Fallback: check frontmost normal window from WindowServer.
+            let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
+                as? [[String: Any]] ?? []
+            for info in windows {
+                let layer = (info[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0
+                guard layer == 0,
+                      let ownerPid = (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
+                      ownerPid > 0
+                else { continue }
+                frontPid = ownerPid
+                break
+            }
+        }
+        guard frontPid > 0 else { return nil }
+        let runningApp = NSRunningApplication(processIdentifier: frontPid)
+        return MacOSForegroundApp(
+            name: runningApp?.localizedName,
+            bundleId: runningApp?.bundleIdentifier,
+            pid: Int(frontPid),
+            isTarget: targetPID != nil && frontPid == targetPID
+        )
+    }
+
+    private static let systemAlertBundlePrefixes: [(prefix: String, source: String)] = [
+        ("com.apple.UserNotificationCenter", "tcc_prompt"),
+        ("com.apple.CoreServicesUIAgent", "system_alert"),
+        ("com.apple.ProblemReporter", "problem_reporter"),
+        ("com.apple.SecurityAgent", "system_alert"),
+        ("com.apple.UniversalAccessAuthWarn", "tcc_prompt"),
+    ]
+
+    private func querySystemAlerts(targetPID: pid_t?, foregroundApp: MacOSForegroundApp?) -> [MacOSAlertInfo] {
+        guard let fg = foregroundApp, !fg.isTarget else { return [] }
+        let bundle = fg.bundleId ?? ""
+        let matched = Self.systemAlertBundlePrefixes.first { bundle.hasPrefix($0.prefix) }
+        guard let matched else { return [] }
+        let alertApp = AXUIElementCreateApplication(pid_t(fg.pid))
+        AXUIElementSetMessagingTimeout(alertApp, 0.5)
+        defer { AXUIElementSetMessagingTimeout(alertApp, 0) }
+        var winRef: CFTypeRef?
+        let winErr = AXUIElementCopyAttributeValue(alertApp, kAXFocusedWindowAttribute as CFString, &winRef)
+        var title: String?
+        var message: String?
+        var buttons: [String] = []
+        if winErr == .success, let winRef, CFGetTypeID(winRef) == AXUIElementGetTypeID() {
+            let winEl = winRef as! AXUIElement
+            var titleRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(winEl, kAXTitleAttribute as CFString, &titleRef) == .success {
+                title = extractString(titleRef)
+            }
+            var childBudget = 60
+            collectAlertTextAndButtons(winEl, depth: 0, budget: &childBudget, texts: &message, buttons: &buttons)
+        }
+        return [
+            MacOSAlertInfo(
+                source: matched.source,
+                ownerName: fg.name,
+                ownerBundleId: fg.bundleId,
+                ownerPid: fg.pid,
+                title: title,
+                message: message,
+                buttons: buttons
+            ),
+        ]
+    }
+
+    private func collectAlertTextAndButtons(
+        _ element: AXUIElement,
+        depth: Int,
+        budget: inout Int,
+        texts: inout String?,
+        buttons: inout [String]
+    ) {
+        guard depth < 6, budget > 0 else { return }
+        budget -= 1
+        var values: CFArray?
+        let attrs: CFArray = [kAXRoleAttribute, kAXTitleAttribute, kAXValueAttribute, kAXChildrenAttribute] as [String] as CFArray
+        guard AXUIElementCopyMultipleAttributeValues(element, attrs, AXCopyMultipleAttributeOptions(rawValue: 0), &values) == .success,
+              let raw = values as? [AnyObject], raw.count == 4
+        else { return }
+        let role = extractString(raw[0])
+        if role == kAXButtonRole as String, let btnTitle = extractString(raw[1]), !btnTitle.isEmpty {
+            if !buttons.contains(btnTitle) { buttons.append(btnTitle) }
+        } else if role == kAXStaticTextRole as String {
+            let txt = extractString(raw[2]) ?? extractString(raw[1])
+            if let txt, !txt.isEmpty {
+                if let existing = texts {
+                    if existing.count < 512 { texts = "\(existing)\n\(txt)" }
+                } else {
+                    texts = txt
+                }
+            }
+        }
+        if let kids = raw[3] as? [AXUIElement] {
+            for kid in kids where budget > 0 {
+                if CFEqual(kid, element) { continue }
+                collectAlertTextAndButtons(kid, depth: depth + 1, budget: &budget, texts: &texts, buttons: &buttons)
+            }
+        }
+    }
+
+    /// Compares the UI-tree portions of two states (ignoring volatile per-step
+    /// metadata like `actionError`, `logErrors`, `crashes`, `hangs`).
+    static func statesHaveSameUITree(_ lhs: JSONValue, _ rhs: JSONValue) -> Bool {
+        guard case .object(let a) = lhs, case .object(let b) = rhs else { return lhs == rhs }
+        return a["running"] == b["running"]
+            && a["responsive"] == b["responsive"]
+            && a["windows"] == b["windows"]
+            && a["statusItems"] == b["statusItems"]
+            && a["menuBar"] == b["menuBar"]
+            && a["alert"] == b["alert"]
     }
 
     func settledState(preActionMutationCount: UInt64? = nil, isInitial: Bool = false) -> JSONValue {
@@ -604,29 +1213,45 @@ public final class MacAppDriver: BombadilDriver {
             }
             return false
         }()
-        guard configuration.settleTimeout > 0 else {
-            reads = 1
-            if !streaming {
-                let tPre0 = prof ? DispatchTime.now().uptimeNanoseconds : 0
-                prefetchScreenshot(format: .jpeg)
-                if prof { sp.prefetchStartNs &+= DispatchTime.now().uptimeNanoseconds &- tPre0 }
+        let shouldPrefetch: () -> Bool = { [self] in
+            if !streaming { return true }
+            // If window switched away from the streamed window, prefetch so capture() avoids sync stall.
+            if let cur = self.lastPrimaryWindowElement, let prev = self.streamPrimaryWindowElement {
+                return !CFEqual(cur, prev)
             }
-            let state = readState()
-            if prof { sp.tree1 = currentTreeProfile }
-            stateMetadata.settled = false
-            recordVisualState(state)
-            return state
+            return false
         }
 
-        // Event-driven single-read post-action settling when AXObserver is active
-        // (matching bombadil-browser's quiescence model: wait for OS event / short
-        // quiet gap, read tree once, and re-read only if AX mutated mid-walk).
+        guard configuration.settleTimeout > 0 else {
+            reads = 1
+            if shouldPrefetch() {
+                let tPre0 = prof ? DispatchTime.now().uptimeNanoseconds : 0
+                prefetchScreenshot(format: activeScreenshotFormat())
+                if prof { sp.prefetchStartNs &+= DispatchTime.now().uptimeNanoseconds &- tPre0 }
+            }
+            let state = readState(collectOracles: false)
+            if prof { sp.tree1 = currentTreeProfile }
+            stateMetadata.settled = false
+            return finalizeSettledState(state)
+        }
+
+        // Fast exit if the process already terminated.
+        if let process, !process.isRunning {
+            reads = 1
+            let state = readState(collectOracles: false)
+            if prof { sp.tree1 = currentTreeProfile }
+            stateMetadata.settled = true
+            return finalizeSettledState(state)
+        }
+
+        // Event-driven post-action settling when AXObserver is active.
+        // Respects `configuration.settleInterval` (never clamping below 16ms) and
+        // confirms with a second read when an unwatched tree change occurred.
         if !isInitial, let observer = axObserver {
             let baseMut = preActionMutationCount ?? observer.mutationCount
-            let quietWindow = min(configuration.settleInterval, 0.008)
+            let quietWindow = max(configuration.settleInterval, 0.016)
+            var observedAXMutation = false
             if observer.mutationCount == baseMut {
-                // Async action (e.g. CGEvent click / key) or no-op: wake immediately
-                // on first AX mutation, bounded by `settleInterval`.
                 let tW0 = prof ? DispatchTime.now().uptimeNanoseconds : 0
                 let mutated = observer.waitForMutation(
                     since: baseMut,
@@ -639,6 +1264,7 @@ public final class MacAppDriver: BombadilDriver {
                     if mutated { sp.waitMutations += 1 }
                 }
                 if mutated {
+                    observedAXMutation = true
                     lastStepMutated = true
                     let tPost0 = prof ? DispatchTime.now().uptimeNanoseconds : 0
                     _ = observer.waitForQuiet(window: quietWindow, deadline: deadline)
@@ -648,11 +1274,10 @@ public final class MacAppDriver: BombadilDriver {
                     }
                 }
             } else {
-                // Synchronous action (e.g. AXPress) already mutated during perform():
-                // wait only any remaining fraction of a short quiet window since last mutation.
+                observedAXMutation = true
                 lastStepMutated = true
                 let tPost0 = prof ? DispatchTime.now().uptimeNanoseconds : 0
-                _ = observer.waitForQuiet(window: min(quietWindow, 0.004), deadline: deadline)
+                _ = observer.waitForQuiet(window: quietWindow, deadline: deadline)
                 if prof {
                     sp.postQuietNs &+= DispatchTime.now().uptimeNanoseconds &- tPost0
                     sp.postQuietCount += 1
@@ -662,13 +1287,13 @@ public final class MacAppDriver: BombadilDriver {
             var previous: JSONValue? = nil
             var previousResponsive = false
             while true {
-                if !streaming {
+                if shouldPrefetch() {
                     let tPre0 = prof ? DispatchTime.now().uptimeNanoseconds : 0
-                    prefetchScreenshot(format: .jpeg)
+                    prefetchScreenshot(format: activeScreenshotFormat())
                     if prof { sp.prefetchStartNs &+= DispatchTime.now().uptimeNanoseconds &- tPre0 }
                 }
                 let mutBeforeRead = observer.mutationCount
-                let current = readState()
+                let current = readState(collectOracles: false)
                 reads += 1
                 if prof {
                     if reads == 1 {
@@ -684,54 +1309,84 @@ public final class MacAppDriver: BombadilDriver {
                         sp.extraTreesIpcCalls += currentTreeProfile.roots.ipcCalls + currentTreeProfile.nodeAxIpcCalls
                     }
                 }
-                let mutatedDuringRead = observer.mutationCount != mutBeforeRead
-                if mutatedDuringRead { lastStepMutated = true }
-                if !unresponsive && !mutatedDuringRead {
+                // Short-circuit immediately if app died or hung (don't hammer a hung app).
+                if let process, !process.isRunning {
                     stateMetadata.settled = true
-                    recordVisualState(current)
-                    return current
+                    return finalizeSettledState(current)
                 }
-                if let prev = previous, !unresponsive && previousResponsive {
+                if unresponsive {
+                    if !streaming { invalidatePrefetchedScreenshot() }
+                    stateMetadata.settled = false
+                    return finalizeSettledState(current)
+                }
+                let mutatedDuringRead = observer.mutationCount != mutBeforeRead
+                if mutatedDuringRead {
+                    observedAXMutation = true
+                    lastStepMutated = true
+                }
+                // Detect unwatched mutations (tree changed without any AXObserver notification).
+                let unwatchedChange: Bool = {
+                    guard reads == 1, !observedAXMutation, let prior = lastSettledState else { return false }
+                    return !Self.statesHaveSameUITree(current, prior)
+                }()
+                if unwatchedChange {
+                    lastStepMutated = true
+                }
+                if !mutatedDuringRead && !unwatchedChange {
+                    stateMetadata.settled = true
+                    return finalizeSettledState(current)
+                }
+                if let prev = previous, previousResponsive {
                     let tEq0 = prof ? DispatchTime.now().uptimeNanoseconds : 0
-                    let isEqual = (current == prev)
+                    let isEqual = Self.statesHaveSameUITree(current, prev)
                     if prof {
                         sp.eqNs &+= DispatchTime.now().uptimeNanoseconds &- tEq0
                         sp.eqChecks += 1
                     }
                     if isEqual {
                         stateMetadata.settled = true
-                        recordVisualState(current)
-                        return current
+                        return finalizeSettledState(current)
                     }
                 }
-                if !streaming {
+                if shouldPrefetch() {
                     if prof { sp.wastedPrefetches += 1 }
                     invalidatePrefetchedScreenshot()
                 }
                 previous = current
                 previousResponsive = !unresponsive
                 guard Date() < deadline else { break }
-                let tPost0 = prof ? DispatchTime.now().uptimeNanoseconds : 0
-                _ = observer.waitForQuiet(window: quietWindow, deadline: deadline)
-                if prof {
-                    sp.postQuietNs &+= DispatchTime.now().uptimeNanoseconds &- tPost0
-                    sp.postQuietCount += 1
+                if unwatchedChange && !observedAXMutation {
+                    Thread.sleep(forTimeInterval: min(configuration.settleInterval, max(0, deadline.timeIntervalSinceNow)))
+                } else {
+                    let tPost0 = prof ? DispatchTime.now().uptimeNanoseconds : 0
+                    _ = observer.waitForQuiet(window: quietWindow, deadline: deadline)
+                    if prof {
+                        sp.postQuietNs &+= DispatchTime.now().uptimeNanoseconds &- tPost0
+                        sp.postQuietCount += 1
+                    }
                 }
             }
             if !streaming { invalidatePrefetchedScreenshot() }
             stateMetadata.settled = false
             log("state didn't settle within \(configuration.settleTimeout)s")
-            let fallback = previous ?? readState()
-            recordVisualState(fallback)
-            return fallback
+            let fallback = previous ?? readState(collectOracles: false)
+            return finalizeSettledState(fallback)
         }
 
         // Initial state or `--no-ax-observer`: confirm two equal responsive trees.
         reads += 1
-        var previous = readState()
+        var previous = readState(collectOracles: false)
         if prof { sp.tree1 = currentTreeProfile }
+        if unresponsive {
+            stateMetadata.settled = false
+            return finalizeSettledState(previous)
+        }
         var previousResponsive = !unresponsive
         while Date() < deadline {
+            if let process, !process.isRunning {
+                stateMetadata.settled = true
+                return finalizeSettledState(previous)
+            }
             if let observer = axObserver {
                 let beforeCount = observer.mutationCount
                 let tW0 = prof ? DispatchTime.now().uptimeNanoseconds : 0
@@ -747,7 +1402,7 @@ public final class MacAppDriver: BombadilDriver {
                 }
                 if mutated {
                     let tPost0 = prof ? DispatchTime.now().uptimeNanoseconds : 0
-                    _ = observer.waitForQuiet(window: min(configuration.settleInterval, 0.008), deadline: deadline)
+                    _ = observer.waitForQuiet(window: max(configuration.settleInterval, 0.016), deadline: deadline)
                     if prof {
                         sp.postQuietNs &+= DispatchTime.now().uptimeNanoseconds &- tPost0
                         sp.postQuietCount += 1
@@ -762,12 +1417,12 @@ public final class MacAppDriver: BombadilDriver {
                 }
             }
             guard Date() < deadline else { break }
-            if !streaming {
+            if shouldPrefetch() {
                 let tPre0 = prof ? DispatchTime.now().uptimeNanoseconds : 0
-                prefetchScreenshot(format: .jpeg)
+                prefetchScreenshot(format: activeScreenshotFormat())
                 if prof { sp.prefetchStartNs &+= DispatchTime.now().uptimeNanoseconds &- tPre0 }
             }
-            let current = readState()
+            let current = readState(collectOracles: false)
             reads += 1
             if prof {
                 if reads == 2 {
@@ -781,18 +1436,22 @@ public final class MacAppDriver: BombadilDriver {
                     sp.extraTreesIpcCalls += currentTreeProfile.roots.ipcCalls + currentTreeProfile.nodeAxIpcCalls
                 }
             }
+            if unresponsive {
+                if !streaming { invalidatePrefetchedScreenshot() }
+                stateMetadata.settled = false
+                return finalizeSettledState(current)
+            }
             let tEq0 = prof ? DispatchTime.now().uptimeNanoseconds : 0
-            let isEqual = (current == previous)
+            let isEqual = Self.statesHaveSameUITree(current, previous)
             if prof {
                 sp.eqNs &+= DispatchTime.now().uptimeNanoseconds &- tEq0
                 sp.eqChecks += 1
             }
-            if isEqual && previousResponsive && !unresponsive {
+            if isEqual && previousResponsive {
                 stateMetadata.settled = true
-                recordVisualState(current)
-                return current
+                return finalizeSettledState(current)
             }
-            if !streaming {
+            if shouldPrefetch() {
                 if prof { sp.wastedPrefetches += 1 }
                 invalidatePrefetchedScreenshot()
             }
@@ -802,15 +1461,15 @@ public final class MacAppDriver: BombadilDriver {
         if !streaming { invalidatePrefetchedScreenshot() }
         stateMetadata.settled = false
         log("state didn't settle within \(configuration.settleTimeout)s")
-        recordVisualState(previous)
-        return previous
+        return finalizeSettledState(previous)
     }
 
     static let nodeAttributes = [
         kAXRoleAttribute, kAXSubroleAttribute, kAXTitleAttribute, kAXValueAttribute,
         kAXIdentifierAttribute, kAXDescriptionAttribute, kAXEnabledAttribute, kAXFocusedAttribute,
         kAXSelectedAttribute, kAXMenuItemMarkCharAttribute, kAXPositionAttribute, kAXSizeAttribute,
-        kAXChildrenAttribute,
+        kAXChildrenAttribute, kAXHelpAttribute, kAXPlaceholderValueAttribute,
+        kAXModalAttribute, kAXMainAttribute, kAXMinimizedAttribute,
     ] as [String]
     static let nodeAttributesCF: CFArray = nodeAttributes as CFArray
 
@@ -827,22 +1486,36 @@ public final class MacAppDriver: BombadilDriver {
     private static let idxPosition = 10
     private static let idxSize = 11
     private static let idxChildren = 12
+    private static let idxHelp = 13
+    private static let idxPlaceholder = 14
+    private static let idxModal = 15
+    private static let idxMain = 16
+    private static let idxMinimized = 17
 
-    func node(_ element: AXUIElement, path: String, depth: Int, budget: inout Int) -> JSONValue {
+    func node(
+        _ element: AXUIElement,
+        path: String,
+        depth: Int,
+        budget: inout Int,
+        clipRect: CGRect?
+    ) -> JSONValue {
         budget -= 1
         elementsByPath[path] = element
         var values: CFArray?
         if !unresponsive {
             let prof = configuration.profile
-            let t0 = prof ? DispatchTime.now().uptimeNanoseconds : 0
+            let t0 = DispatchTime.now().uptimeNanoseconds
             let status = AXUIElementCopyMultipleAttributeValues(
                 element, Self.nodeAttributesCF, AXCopyMultipleAttributeOptions(rawValue: 0), &values)
+            let elapsedNs = DispatchTime.now().uptimeNanoseconds &- t0
             if prof {
-                currentTreeProfile.nodeAxIpcNs &+= DispatchTime.now().uptimeNanoseconds &- t0
+                currentTreeProfile.nodeAxIpcNs &+= elapsedNs
                 currentTreeProfile.nodeAxIpcCalls += 1
             }
             if status == .cannotComplete {
-                unresponsive = true
+                handleCannotComplete(source: "ax_node", elapsedNs: elapsedNs, isAppLevel: false)
+            } else {
+                recordHangIfNeeded(source: "ax_node_slow", elapsedNs: elapsedNs, timedOut: false)
             }
         }
         let raw = (values as [AnyObject]?) ?? []
@@ -857,58 +1530,144 @@ public final class MacAppDriver: BombadilDriver {
             return value
         }
         func string(_ index: Int) -> JSONValue {
-            switch value(index) {
-            case let string as String: return .string(string)
-            case let string as NSAttributedString: return .string(string.string)
-            default: return .null
-            }
+            guard let s = extractString(value(index)) else { return .null }
+            return .string(Self.capString(s, maxChars: Self.maxValueStringChars))
         }
         func bool(_ index: Int) -> JSONValue {
             (value(index) as? Bool).map { .bool($0) } ?? .null
         }
 
-        let roleJSON = string(Self.idxRole)
+        let roleStr = extractString(value(Self.idxRole))
+        let subroleStr = extractString(value(Self.idxSubrole))
+        let roleJSON: JSONValue = roleStr.map(JSONValue.string) ?? .null
         var frame: JSONValue = .null
+        var nodeRect: CGRect?
+        var isClosedMenu = false
         if let position = value(Self.idxPosition).flatMap(point),
-            let size = value(Self.idxSize).flatMap(size)
+           let sz = value(Self.idxSize).flatMap(size)
         {
-            if lastOpenMenuElement == nil, roleJSON == .string(kAXMenuRole as String), size.width > 0 {
-                lastOpenMenuElement = element
+            if roleStr == kAXMenuRole as String {
+                if sz.width > 0 && sz.height > 0 {
+                    if lastOpenMenuElement == nil { lastOpenMenuElement = element }
+                } else {
+                    isClosedMenu = true
+                }
             }
+            let rect = CGRect(origin: position, size: sz)
+            nodeRect = rect
             frame = [
                 "x": .int(Int(position.x.rounded())), "y": .int(Int(position.y.rounded())),
-                "width": .int(Int(size.width.rounded())), "height": .int(Int(size.height.rounded())),
+                "width": .int(Int(sz.width.rounded(.up))), "height": .int(Int(sz.height.rounded(.up))),
             ]
         }
-        let mark = string(Self.idxMarkChar)
-        var children: [JSONValue] = []
-        if depth < configuration.maxDepth, let elements = value(Self.idxChildren) as? [AXUIElement] {
-            for (index, child) in elements.enumerated() where budget > 0 {
-                if CFEqual(child, element) { continue }
-                children.append(node(child, path: "\(path)/\(index)", depth: depth + 1, budget: &budget))
+
+        let onScreen: Bool = {
+            guard let rect = nodeRect, rect.width > 0, rect.height > 0 else { return false }
+            if let clipRect { return clipRect.intersects(rect) }
+            return true
+        }()
+
+        // Compute child clip rect (intersecting window and scroll area bounds).
+        var childClip = clipRect
+        if let rect = nodeRect, rect.width > 0, rect.height > 0 {
+            if roleStr == kAXWindowRole as String || roleStr == kAXSheetRole as String || roleStr == kAXPopoverRole as String {
+                childClip = rect
+            } else if roleStr == kAXScrollAreaRole as String {
+                childClip = clipRect.map { $0.intersection(rect) } ?? rect
             }
         }
-        return [
+
+        let modalJSON = bool(Self.idxModal)
+        let isModal = (modalJSON == .bool(true))
+        if detectedAppAlert == nil,
+           (roleStr == kAXSheetRole as String || subroleStr == kAXDialogSubrole as String || subroleStr == kAXSystemDialogSubrole as String || isModal)
+        {
+            let titleStr = extractString(value(Self.idxTitle))
+            let descStr = extractString(value(Self.idxDescription))
+            var alertMsg: String? = descStr
+            var alertBtns: [String] = []
+            var alertBudget = 40
+            collectAlertTextAndButtons(element, depth: 0, budget: &alertBudget, texts: &alertMsg, buttons: &alertBtns)
+            detectedAppAlert = MacOSAlertInfo(
+                source: roleStr == kAXSheetRole as String ? "app_sheet" : "app_dialog",
+                ownerName: process.flatMap { NSRunningApplication(processIdentifier: $0.processIdentifier)?.localizedName },
+                ownerBundleId: process.flatMap { NSRunningApplication(processIdentifier: $0.processIdentifier)?.bundleIdentifier },
+                ownerPid: process.map { Int($0.processIdentifier) },
+                title: titleStr,
+                message: alertMsg,
+                buttons: alertBtns
+            )
+        }
+
+        let mark = string(Self.idxMarkChar)
+        var childNodes: [JSONValue] = []
+        // Prune children of zero-size closed menus to save Mach IPCs and node budget.
+        if !isClosedMenu, !unresponsive, let elements = value(Self.idxChildren) as? [AXUIElement], !elements.isEmpty {
+            if depth < configuration.maxDepth {
+                for (index, child) in elements.enumerated() {
+                    if budget <= 0 || unresponsive { break }
+                    if CFEqual(child, element) { continue }
+                    let renderedChild = node(
+                        child,
+                        path: "\(path)/\(index)",
+                        depth: depth + 1,
+                        budget: &budget,
+                        clipRect: childClip
+                    )
+                    if !unresponsive {
+                        childNodes.append(renderedChild)
+                    }
+                }
+            } else {
+                depthTruncated = true
+            }
+        }
+
+        var dict: [String: JSONValue] = [
             "path": .string(path),
             "role": roleJSON,
-            "subrole": string(Self.idxSubrole),
+            "subrole": subroleStr.map(JSONValue.string) ?? .null,
             "title": string(Self.idxTitle),
             "value": json(value(Self.idxValue)),
             "identifier": string(Self.idxIdentifier),
             "description": string(Self.idxDescription),
+            "help": string(Self.idxHelp),
+            "placeholder": string(Self.idxPlaceholder),
             "enabled": bool(Self.idxEnabled),
             "focused": bool(Self.idxFocused),
             "selected": bool(Self.idxSelected),
             "checked": mark == .null ? .null : .bool(mark != ""),
+            "onScreen": .bool(onScreen),
             "frame": frame,
-            "children": .array(children),
+            "children": .array(childNodes),
         ]
+        if roleStr == kAXWindowRole as String || roleStr == kAXSheetRole as String || roleStr == kAXPopoverRole as String || isModal {
+            dict["modal"] = modalJSON
+            dict["main"] = bool(Self.idxMain)
+            dict["minimized"] = bool(Self.idxMinimized)
+        }
+        return .object(dict)
+    }
+
+    static func capString(_ s: String, maxChars: Int) -> String {
+        guard s.count > maxChars else { return s }
+        return String(s.prefix(maxChars)) + "…"
+    }
+
+    func extractString(_ value: AnyObject?) -> String? {
+        switch value {
+        case let string as String: return string
+        case let string as NSAttributedString: return string.string
+        default: return nil
+        }
     }
 
     func json(_ value: AnyObject?) -> JSONValue {
         switch value {
-        case let string as String: return .string(string)
-        case let string as NSAttributedString: return .string(string.string)
+        case let string as String:
+            return .string(Self.capString(string, maxChars: Self.maxValueStringChars))
+        case let string as NSAttributedString:
+            return .string(Self.capString(string.string, maxChars: Self.maxValueStringChars))
         case let number as NSNumber:
             if CFGetTypeID(number) == CFBooleanGetTypeID() { return .bool(number.boolValue) }
             if CFNumberIsFloatType(number) {
@@ -916,12 +1675,44 @@ public final class MacAppDriver: BombadilDriver {
                 return double.isFinite ? .double(double) : .null
             }
             return .int(number.intValue)
-        case let url as URL: return .string(url.absoluteString)
-        default: return .null
+        case let url as URL:
+            return .string(Self.capString(url.absoluteString, maxChars: Self.maxValueStringChars))
+        default:
+            return .null
         }
     }
 
     // MARK: Actions
+
+    private func resolveModifierFlags(_ modifiers: [String]) throws -> CGEventFlags {
+        var flags: CGEventFlags = []
+        for modifier in modifiers {
+            guard let flag = Self.modifierFlags[modifier.lowercased()] else {
+                canFastReusePreviousState = true
+                throw MacAppDriverError("unknown modifier `\(modifier)`")
+            }
+            flags.insert(flag)
+        }
+        return flags
+    }
+
+    private func resolveTargetPoint(_ target: ActionTarget) throws -> CGPoint {
+        switch target {
+        case .point(let x, let y):
+            return CGPoint(x: x, y: y)
+        case .element(let query):
+            let (element, center) = try findWithCenter(query)
+            if let center {
+                return center
+            }
+            // Attempt scrolling element into view once before failing.
+            _ = AXUIElementPerformAction(element, "AXScrollToVisible" as CFString)
+            if let updatedCenter = elementCenter(element) {
+                return updatedCenter
+            }
+            throw MacAppDriverError("element matching \(query) has no visible on-screen frame")
+        }
+    }
 
     func perform(_ action: MacAppAction) throws {
         let prof = configuration.profile
@@ -930,31 +1721,77 @@ public final class MacAppDriver: BombadilDriver {
             if configuration.useCGEventClicks {
                 if prof { currentPerformProfile.actionKind = "CGEventClick" }
                 let (element, center) = try findWithCenter(query)
-                if let center {
+                if let center, isElementEnabled(element), isPointWithinAppWindows(center) {
                     try clickAt(center)
                 } else {
                     if prof { currentPerformProfile.actionKind = "AXPress" }
-                    try press(element)
+                    try pressWithRetry(query: query, initialElement: element)
                 }
             } else {
                 if prof { currentPerformProfile.actionKind = "AXPress" }
                 let element = try find(query)
-                try press(element)
+                try pressWithRetry(query: query, initialElement: element)
             }
         case .click(let x, let y):
             if prof { currentPerformProfile.actionKind = "CGEventClick" }
             try clickAt(CGPoint(x: x, y: y))
+        case .modifiedClick(let x, let y, let modifiers):
+            if prof { currentPerformProfile.actionKind = "CGEventClick" }
+            let flags = try resolveModifierFlags(modifiers)
+            try clickAt(CGPoint(x: x, y: y), flags: flags)
+        case .doubleClick(let target):
+            if prof { currentPerformProfile.actionKind = "DoubleClick" }
+            let point = try resolveTargetPoint(target)
+            try clickAt(point, clickCount: 2)
+        case .rightClick(let target):
+            if prof { currentPerformProfile.actionKind = "RightClick" }
+            let point = try resolveTargetPoint(target)
+            try clickAt(point, button: .right)
+        case .hover(let target):
+            if prof { currentPerformProfile.actionKind = "Hover" }
+            let point = try resolveTargetPoint(target)
+            try hoverAt(point)
+        case .scroll(let x, let y, let deltaX, let deltaY, let query):
+            if prof { currentPerformProfile.actionKind = "Scroll" }
+            let point: CGPoint
+            if let x, let y {
+                point = CGPoint(x: x, y: y)
+            } else if let query {
+                point = try resolveTargetPoint(.element(query))
+            } else if let winCenter = primaryAppWindowCenter() {
+                point = winCenter
+            } else {
+                throw MacAppDriverError("no visible app window to scroll")
+            }
+            try scrollAt(point, deltaX: deltaX, deltaY: deltaY)
+        case .drag(let fromX, let fromY, let toX, let toY, let durationMs):
+            if prof { currentPerformProfile.actionKind = "Drag" }
+            try drag(
+                from: CGPoint(x: fromX, y: fromY),
+                to: CGPoint(x: toX, y: toY),
+                durationMs: durationMs
+            )
+        case .setValue(let value, let query):
+            if prof { currentPerformProfile.actionKind = "SetValue" }
+            let element = try find(query)
+            try setValue(value, on: element)
         case .showMenu(let query):
             if prof { currentPerformProfile.actionKind = "ShowMenu" }
             let element = try find(query)
-            actionAttempted = true
-            let t0 = prof ? DispatchTime.now().uptimeNanoseconds : 0
+            AXUIElementSetMessagingTimeout(element, 1.0)
+            defer { AXUIElementSetMessagingTimeout(element, 0) }
+            let t0 = DispatchTime.now().uptimeNanoseconds
             let err = AXUIElementPerformAction(element, kAXShowMenuAction as CFString)
+            let elapsedNs = DispatchTime.now().uptimeNanoseconds &- t0
             if prof {
-                currentPerformProfile.axPerformActionNs &+= DispatchTime.now().uptimeNanoseconds &- t0
+                currentPerformProfile.axPerformActionNs &+= elapsedNs
                 currentPerformProfile.ipcCalls += 1
             }
-            try check(err, "AXShowMenu")
+            if err == .invalidUIElement || err == .actionUnsupported || err == .notImplemented {
+                throw MacAppDriverError("AXShowMenu failed with AXError \(err.rawValue)")
+            }
+            actionAttempted = true
+            try checkActionError(err, "AXShowMenu", elapsedNs: elapsedNs)
         case .openStatusItem(let index):
             if prof { currentPerformProfile.actionKind = "OpenStatusItem" }
             let items = app.map(statusItemElements) ?? []
@@ -967,19 +1804,32 @@ public final class MacAppDriver: BombadilDriver {
                 currentPerformProfile.actionKind = "TypeText"
                 currentPerformProfile.textLen = text.count
             }
-            actionAttempted = true
+            // Resolve query BEFORE setting `actionAttempted = true` so missing targets report `notApplied`.
+            let targetElement: AXUIElement? = try query.map { try find($0) }
             let tAct0 = prof ? DispatchTime.now().uptimeNanoseconds : 0
             activateIfNeeded()
             if prof { currentPerformProfile.activateNs &+= DispatchTime.now().uptimeNanoseconds &- tAct0 }
-            if let query {
-                let element = try find(query)
+            if let element = targetElement {
                 let tFoc0 = prof ? DispatchTime.now().uptimeNanoseconds : 0
-                AXUIElementSetAttributeValue(element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+                let focusErr = AXUIElementSetAttributeValue(element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
                 if prof {
                     currentPerformProfile.focusIpcNs &+= DispatchTime.now().uptimeNanoseconds &- tFoc0
                     currentPerformProfile.ipcCalls += 1
                 }
+                if focusErr != .success {
+                    // Fallback 1: click element center (WebViews / SwiftUI fields that reject AXFocused).
+                    if let center = elementCenter(element), isPointWithinAppWindows(center) {
+                        try clickAt(center)
+                    } else {
+                        // Fallback 2: direct AXValue assignment if writable.
+                        actionAttempted = true
+                        let valErr = AXUIElementSetAttributeValue(element, kAXValueAttribute as CFString, text as CFString)
+                        if valErr == .success { return }
+                        throw MacAppDriverError("failed to focus element for TypeText (AXError \(focusErr.rawValue))")
+                    }
+                }
             }
+            actionAttempted = true
             let tType0 = prof ? DispatchTime.now().uptimeNanoseconds : 0
             try type(text)
             if prof { currentPerformProfile.cgeventPostNs &+= DispatchTime.now().uptimeNanoseconds &- tType0 }
@@ -989,14 +1839,10 @@ public final class MacAppDriver: BombadilDriver {
                 canFastReusePreviousState = true
                 throw MacAppDriverError("unknown key `\(name)`; known keys: \(Self.keyCodes.keys.sorted())")
             }
-            var flags: CGEventFlags = []
-            for modifier in modifiers {
-                guard let flag = Self.modifierFlags[modifier.lowercased()] else {
-                    canFastReusePreviousState = true
-                    throw MacAppDriverError("unknown modifier `\(modifier)`")
-                }
-                flags.insert(flag)
-            }
+            let flags = try resolveModifierFlags(modifiers)
+            let tAct0 = prof ? DispatchTime.now().uptimeNanoseconds : 0
+            activateIfNeeded()
+            if prof { currentPerformProfile.activateNs &+= DispatchTime.now().uptimeNanoseconds &- tAct0 }
             let tKey0 = prof ? DispatchTime.now().uptimeNanoseconds : 0
             try postKey(code, flags: flags)
             if prof { currentPerformProfile.cgeventPostNs &+= DispatchTime.now().uptimeNanoseconds &- tKey0 }
@@ -1007,24 +1853,37 @@ public final class MacAppDriver: BombadilDriver {
             if prof { currentPerformProfile.openMenuWalkNs &+= DispatchTime.now().uptimeNanoseconds &- tMenu0 }
             if let menu {
                 actionAttempted = true
-                let t0 = prof ? DispatchTime.now().uptimeNanoseconds : 0
+                let t0 = DispatchTime.now().uptimeNanoseconds
                 let err = AXUIElementPerformAction(menu, kAXCancelAction as CFString)
+                let elapsedNs = DispatchTime.now().uptimeNanoseconds &- t0
                 if prof {
-                    currentPerformProfile.axPerformActionNs &+= DispatchTime.now().uptimeNanoseconds &- t0
+                    currentPerformProfile.axPerformActionNs &+= elapsedNs
                     currentPerformProfile.ipcCalls += 1
                 }
-                try check(err, "AXCancel")
+                try checkActionError(err, "AXCancel", elapsedNs: elapsedNs)
             } else {
+                activateIfNeeded()
                 let tKey0 = prof ? DispatchTime.now().uptimeNanoseconds : 0
                 try postKey(Self.keyCodes["escape"]!, flags: [])
                 if prof { currentPerformProfile.cgeventPostNs &+= DispatchTime.now().uptimeNanoseconds &- tKey0 }
             }
+        case .activate:
+            if prof { currentPerformProfile.actionKind = "Activate" }
+            actionAttempted = true
+            activateIfNeeded(force: true)
+        case .raiseWindow(let query):
+            if prof { currentPerformProfile.actionKind = "RaiseWindow" }
+            let element = try find(query)
+            let window = try resolveContainingWindow(of: element)
+            actionAttempted = true
+            let err = AXUIElementPerformAction(window, kAXRaiseAction as CFString)
+            _ = AXUIElementSetAttributeValue(window, kAXMainAttribute as CFString, kCFBooleanTrue)
+            activateIfNeeded()
+            try checkActionError(err, "AXRaise", elapsedNs: 0)
         case .closeWindow(let query):
             if prof { currentPerformProfile.actionKind = "CloseWindow" }
             let element = try find(query)
-            let role: String? = attribute(element, kAXRoleAttribute)
-            let window = role == kAXWindowRole as String ? element : attribute(element, kAXWindowAttribute)
-            guard let window else { throw MacAppDriverError("the element isn't in a window") }
+            let window = try resolveContainingWindow(of: element)
             guard let close: AXUIElement = attribute(window, kAXCloseButtonAttribute) else {
                 throw MacAppDriverError("the window has no close button")
             }
@@ -1034,6 +1893,56 @@ public final class MacAppDriver: BombadilDriver {
             actionAttempted = true
             Thread.sleep(forTimeInterval: Double(milliseconds) / 1000)
         }
+    }
+
+    private func resolveContainingWindow(of element: AXUIElement) throws -> AXUIElement {
+        var values: CFArray?
+        let attrs: CFArray = [kAXRoleAttribute, kAXWindowAttribute] as [String] as CFArray
+        let status = AXUIElementCopyMultipleAttributeValues(
+            element, attrs, AXCopyMultipleAttributeOptions(rawValue: 0), &values)
+        if status == .success, let raw = values as? [AnyObject], raw.count == 2 {
+            let role = extractString(raw[0])
+            if role == kAXWindowRole as String { return element }
+            if CFGetTypeID(raw[1]) == AXUIElementGetTypeID() {
+                return (raw[1] as! AXUIElement)
+            }
+        }
+        throw MacAppDriverError("the element isn't in a window")
+    }
+
+    private func pressWithRetry(query: ElementQuery, initialElement: AXUIElement) throws {
+        do {
+            try press(initialElement)
+        } catch InternalActionError.staleCachedElement {
+            // Re-resolve without element cache once if the cached AXUIElement died.
+            elementsByPath.removeAll(keepingCapacity: true)
+            let refreshed = try find(query)
+            try press(refreshed)
+        }
+    }
+
+    private func isElementEnabled(_ element: AXUIElement) -> Bool {
+        let enabled: Bool? = attribute(element, kAXEnabledAttribute)
+        return enabled ?? true
+    }
+
+    private func setValue(_ value: JSONValue, on element: AXUIElement) throws {
+        let cfValue: CFTypeRef
+        switch value {
+        case .string(let s): cfValue = s as CFString
+        case .int(let i): cfValue = NSNumber(value: i)
+        case .double(let d): cfValue = NSNumber(value: d)
+        case .bool(let b): cfValue = b ? kCFBooleanTrue : kCFBooleanFalse
+        default:
+            canFastReusePreviousState = true
+            throw MacAppDriverError("unsupported value type for SetValue")
+        }
+        let err = AXUIElementSetAttributeValue(element, kAXValueAttribute as CFString, cfValue)
+        if err == .invalidUIElement || err == .attributeUnsupported || err == .notImplemented {
+            throw MacAppDriverError("AXSetValue failed with AXError \(err.rawValue)")
+        }
+        actionAttempted = true
+        try checkActionError(err, "AXSetValue", elapsedNs: 0)
     }
 
     private static let centerAttributesCF: CFArray = [kAXPositionAttribute, kAXSizeAttribute] as [String] as CFArray
@@ -1050,87 +1959,300 @@ public final class MacAppDriver: BombadilDriver {
         return CGPoint(x: origin.x + dims.width / 2, y: origin.y + dims.height / 2)
     }
 
-    func clickAt(_ point: CGPoint) throws {
+    /// Returns visible on-screen `CGRect` bounds for all windows owned by the target PID.
+    func appVisibleWindowRects() -> [CGRect] {
+        guard let pid = process?.processIdentifier else { return [] }
+        let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
+            as? [[String: Any]] ?? []
+        var rects: [CGRect] = []
+        for info in windows {
+            guard (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == pid,
+                  let boundsDict = info[kCGWindowBounds as String] as? NSDictionary,
+                  let rect = CGRect(dictionaryRepresentation: boundsDict),
+                  rect.width > 1, rect.height > 1
+            else { continue }
+            rects.append(rect)
+        }
+        return rects
+    }
+
+    private func primaryAppWindowCenter() -> CGPoint? {
+        let rects = appVisibleWindowRects()
+        guard let rect = rects.first(where: { $0.width >= 40 && $0.height >= 40 }) ?? rects.first else {
+            return nil
+        }
+        return CGPoint(x: rect.midX, y: rect.midY)
+    }
+
+    private func isPointWithinAppWindows(_ point: CGPoint) -> Bool {
+        let rects = appVisibleWindowRects()
+        return rects.contains { $0.contains(point) }
+    }
+
+    /// Ensures `(point)` lies inside one of the target app's visible windows and
+    /// is not occluded by an unrelated application's window.
+    private func validatePointerTarget(_ point: CGPoint) throws {
+        guard let pid = process?.processIdentifier else {
+            throw MacAppDriverError("the app is not running")
+        }
+        guard isPointWithinAppWindows(point) else {
+            throw MacAppDriverError("point (\(Int(point.x)), \(Int(point.y))) is outside the app's visible windows")
+        }
+        activateIfNeeded()
+        // Verify hit-test ownership so we never click into an occluding foreign app.
+        var hitRef: AXUIElement?
+        let err = AXUIElementCopyElementAtPosition(
+            AXUIElementCreateSystemWide(), Float(point.x), Float(point.y), &hitRef)
+        if err == .success, let hitRef {
+            var hitPid: pid_t = 0
+            AXUIElementGetPid(hitRef, &hitPid)
+            if hitPid > 0 && hitPid != pid {
+                // Allow macOS menu bar / out-of-process open/save panels bridged to the app.
+                let hitBundle = NSRunningApplication(processIdentifier: hitPid)?.bundleIdentifier ?? ""
+                let allowedForeign = hitBundle == "com.apple.systemuiserver"
+                    || hitBundle == "com.apple.controlcenter"
+                    || hitBundle.hasPrefix("com.apple.appkit.xpc.")
+                if !allowedForeign {
+                    throw MacAppDriverError(
+                        "point (\(Int(point.x)), \(Int(point.y))) is occluded by pid \(hitPid) (\(hitBundle))")
+                }
+            }
+        }
+    }
+
+    func clickAt(
+        _ point: CGPoint,
+        button: CGMouseButton = .left,
+        clickCount: Int64 = 1,
+        flags: CGEventFlags = []
+    ) throws {
         let prof = configuration.profile
         let tAct0 = prof ? DispatchTime.now().uptimeNanoseconds : 0
-        activateIfNeeded()
+        try validatePointerTarget(point)
         if prof { currentPerformProfile.activateNs &+= DispatchTime.now().uptimeNanoseconds &- tAct0 }
+
         let tPost0 = prof ? DispatchTime.now().uptimeNanoseconds : 0
-        guard let move = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: point, mouseButton: .left),
-              let down = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: point, mouseButton: .left),
-              let up = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: point, mouseButton: .left)
-        else {
-            throw MacAppDriverError("can't create mouse CGEvent")
+        let source = privateEventSource
+        let downType: CGEventType = (button == .right) ? .rightMouseDown : .leftMouseDown
+        let upType: CGEventType = (button == .right) ? .rightMouseUp : .leftMouseUp
+        guard let move = CGEvent(mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: point, mouseButton: button) else {
+            throw MacAppDriverError("can't create mouse move CGEvent")
         }
+        move.flags = flags
         actionAttempted = true
         move.post(tap: .cghidEventTap)
-        down.post(tap: .cghidEventTap)
-        Thread.sleep(forTimeInterval: 0.001)
-        up.post(tap: .cghidEventTap)
+        Thread.sleep(forTimeInterval: 0.005)
+        for count in 1...max(1, clickCount) {
+            guard let down = CGEvent(mouseEventSource: source, mouseType: downType, mouseCursorPosition: point, mouseButton: button),
+                  let up = CGEvent(mouseEventSource: source, mouseType: upType, mouseCursorPosition: point, mouseButton: button)
+            else {
+                throw MacAppDriverError("can't create mouse click CGEvent")
+            }
+            down.flags = flags
+            up.flags = flags
+            down.setIntegerValueField(.mouseEventClickState, value: count)
+            up.setIntegerValueField(.mouseEventClickState, value: count)
+            down.post(tap: .cghidEventTap)
+            Thread.sleep(forTimeInterval: 0.030)
+            up.post(tap: .cghidEventTap)
+            if count < clickCount {
+                Thread.sleep(forTimeInterval: 0.025)
+            }
+        }
         if prof { currentPerformProfile.cgeventPostNs &+= DispatchTime.now().uptimeNanoseconds &- tPost0 }
     }
 
-    private func activateIfNeeded() {
-        guard let pid = process?.processIdentifier else { return }
-        if NSWorkspace.shared.frontmostApplication?.processIdentifier == pid { return }
+    private func hoverAt(_ point: CGPoint) throws {
+        try validatePointerTarget(point)
+        guard let move = CGEvent(mouseEventSource: privateEventSource, mouseType: .mouseMoved, mouseCursorPosition: point, mouseButton: .left) else {
+            throw MacAppDriverError("can't create mouse hover CGEvent")
+        }
+        move.flags = []
+        actionAttempted = true
+        move.post(tap: .cghidEventTap)
+        Thread.sleep(forTimeInterval: 0.010)
+    }
+
+    private func scrollAt(_ point: CGPoint, deltaX: Int, deltaY: Int) throws {
+        try validatePointerTarget(point)
+        let source = privateEventSource
+        if let move = CGEvent(mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: point, mouseButton: .left) {
+            move.flags = []
+            move.post(tap: .cghidEventTap)
+            Thread.sleep(forTimeInterval: 0.005)
+        }
+        guard let scroll = CGEvent(
+            scrollWheelEvent2Source: source,
+            units: .pixel,
+            wheelCount: 2,
+            wheel1: Int32(clamping: deltaY),
+            wheel2: Int32(clamping: deltaX),
+            wheel3: 0
+        ) else {
+            throw MacAppDriverError("can't create scroll CGEvent")
+        }
+        scroll.flags = []
+        actionAttempted = true
+        scroll.post(tap: .cghidEventTap)
+    }
+
+    private func drag(from: CGPoint, to: CGPoint, durationMs: Int) throws {
+        try validatePointerTarget(from)
+        let source = privateEventSource
+        guard let move = CGEvent(mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: from, mouseButton: .left),
+              let down = CGEvent(mouseEventSource: source, mouseType: .leftMouseDown, mouseCursorPosition: from, mouseButton: .left),
+              let up = CGEvent(mouseEventSource: source, mouseType: .leftMouseUp, mouseCursorPosition: to, mouseButton: .left)
+        else {
+            throw MacAppDriverError("can't create drag CGEvent")
+        }
+        move.flags = []
+        down.flags = []
+        up.flags = []
+        actionAttempted = true
+        move.post(tap: .cghidEventTap)
+        Thread.sleep(forTimeInterval: 0.005)
+        down.post(tap: .cghidEventTap)
+        let steps = max(4, min(30, durationMs / 16))
+        let stepSleep = Double(durationMs) / 1000.0 / Double(steps)
+        for i in 1...steps {
+            let t = Double(i) / Double(steps)
+            let p = CGPoint(x: from.x + (to.x - from.x) * t, y: from.y + (to.y - from.y) * t)
+            if let dragged = CGEvent(mouseEventSource: source, mouseType: .leftMouseDragged, mouseCursorPosition: p, mouseButton: .left) {
+                dragged.flags = []
+                dragged.post(tap: .cghidEventTap)
+            }
+            Thread.sleep(forTimeInterval: stepSleep)
+        }
+        up.post(tap: .cghidEventTap)
+    }
+
+    private func isAppFrontmost() -> Bool {
+        guard let pid = process?.processIdentifier else { return false }
+        if let app {
+            var frontRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(app, kAXFrontmostAttribute as CFString, &frontRef) == .success,
+               let isFront = frontRef as? Bool
+            {
+                return isFront
+            }
+        }
+        return queryForegroundApp(targetPID: pid)?.isTarget ?? false
+    }
+
+    private func activateIfNeeded(force: Bool = false) {
+        guard process != nil else { return }
+        if !force && isAppFrontmost() { return }
         activate()
+        let deadline = Date().addingTimeInterval(0.20)
+        while Date() < deadline {
+            if isAppFrontmost() { return }
+            Thread.sleep(forTimeInterval: 0.010)
+        }
     }
 
     func press(_ element: AXUIElement) throws {
         let prof = configuration.profile
-        // Pressing a status item blocks the app's reply until its menu
-        // closes, so don't wait long; `check` takes the timeout as success.
-        // Try `AXPress` directly to save an `AXUIElementCopyActionNames` IPC
-        // on every press; fall back to querying actions only if unsupported.
+        // Temporarily bound AXPress to 1.0s (menus block AX reply) and always restore
+        // element messaging timeout to 0 (inherit global) before returning.
         AXUIElementSetMessagingTimeout(element, 1.0)
-        let tPerf0 = prof ? DispatchTime.now().uptimeNanoseconds : 0
+        defer { AXUIElementSetMessagingTimeout(element, 0) }
+        let tPerf0 = DispatchTime.now().uptimeNanoseconds
         let directErr = AXUIElementPerformAction(element, kAXPressAction as CFString)
+        let directElapsedNs = DispatchTime.now().uptimeNanoseconds &- tPerf0
         if prof {
-            currentPerformProfile.axPerformActionNs &+= DispatchTime.now().uptimeNanoseconds &- tPerf0
+            currentPerformProfile.axPerformActionNs &+= directElapsedNs
             currentPerformProfile.ipcCalls += 1
         }
         switch directErr {
-        case .success, .cannotComplete:
+        case .success:
             actionAttempted = true
+            recordHangIfNeeded(source: "press_slow", elapsedNs: directElapsedNs, timedOut: false)
             return
+        case .cannotComplete:
+            actionAttempted = true
+            try checkActionError(directErr, kAXPressAction as String, elapsedNs: directElapsedNs)
+            return
+        case .invalidUIElement:
+            throw InternalActionError.staleCachedElement
         case .actionUnsupported, .attributeUnsupported, .notImplemented:
             break
         default:
             actionAttempted = true
-            try check(directErr, kAXPressAction as String)
+            try checkActionError(directErr, kAXPressAction as String, elapsedNs: directElapsedNs)
             return
         }
 
         var names: CFArray?
         let tNames0 = prof ? DispatchTime.now().uptimeNanoseconds : 0
-        AXUIElementCopyActionNames(element, &names)
+        let namesErr = AXUIElementCopyActionNames(element, &names)
         if prof {
             currentPerformProfile.axCopyActionNamesNs &+= DispatchTime.now().uptimeNanoseconds &- tNames0
             currentPerformProfile.ipcCalls += 1
         }
+        if namesErr == .invalidUIElement {
+            throw InternalActionError.staleCachedElement
+        }
         let actions = (names as? [String]) ?? []
-        guard let action = [kAXPickAction, kAXConfirmAction]
+        if let action = [kAXPickAction, kAXConfirmAction, kAXRaiseAction, kAXIncrementAction]
             .map({ $0 as String }).first(where: actions.contains)
-        else {
-            canFastReusePreviousState = true
-            throw MacAppDriverError("the element has no press action, only \(actions)")
+        {
+            let tAlt0 = DispatchTime.now().uptimeNanoseconds
+            actionAttempted = true
+            let err = AXUIElementPerformAction(element, action as CFString)
+            let altElapsedNs = DispatchTime.now().uptimeNanoseconds &- tAlt0
+            if prof {
+                currentPerformProfile.axPerformActionNs &+= altElapsedNs
+                currentPerformProfile.ipcCalls += 1
+            }
+            try checkActionError(err, action, elapsedNs: altElapsedNs)
+            return
         }
-        let tAlt0 = prof ? DispatchTime.now().uptimeNanoseconds : 0
-        actionAttempted = true
-        let err = AXUIElementPerformAction(element, action as CFString)
-        if prof {
-            currentPerformProfile.axPerformActionNs &+= DispatchTime.now().uptimeNanoseconds &- tAlt0
-            currentPerformProfile.ipcCalls += 1
+
+        // Sidebar / List / NSTableView / NSOutlineView `AXRow` fallback:
+        // select the row directly so NavigationSplitView/List exploration works!
+        let role: String? = attribute(element, kAXRoleAttribute)
+        if role == kAXRowRole as String {
+            let selErr = AXUIElementSetAttributeValue(element, kAXSelectedAttribute as CFString, kCFBooleanTrue)
+            if selErr == .success {
+                actionAttempted = true
+                return
+            }
         }
-        try check(err, action)
+
+        // Safe bounds-checked CGEvent click fallback for elements without AXPress
+        // (e.g., SwiftUI sidebar cells, custom views, clickable static text).
+        if isElementEnabled(element) {
+            if actions.contains("AXScrollToVisible") {
+                _ = AXUIElementPerformAction(element, "AXScrollToVisible" as CFString)
+            }
+            if let center = elementCenter(element), isPointWithinAppWindows(center) {
+                try clickAt(center)
+                return
+            }
+        }
+
+        throw MacAppDriverError("the element has no press action, only \(actions)")
     }
 
-    func check(_ error: AXError, _ what: String) throws {
+    private func checkActionError(_ error: AXError, _ what: String, elapsedNs: UInt64) throws {
         switch error {
-        // Opening a menu blocks the app until the menu closes, so the
-        // action times out although it was performed.
-        case .success, .cannotComplete: return
-        default: throw MacAppDriverError("\(what) failed with AXError \(error.rawValue)")
+        case .success:
+            return
+        case .cannotComplete:
+            // Opening a menu legitimately blocks the app's AX reply until it closes.
+            // Distinguish a live open menu from an app crash or real main-thread hang.
+            if let process {
+                if oracles?.waitForBriefExit(process: process, timeoutSeconds: 0.15) == true || !process.isRunning {
+                    throw MacAppDriverError("\(what) failed: the app exited")
+                }
+            }
+            if findLiveOpenMenu() != nil {
+                return
+            }
+            recordHangIfNeeded(source: "\(what)_timeout", elapsedNs: elapsedNs, timedOut: true)
+            return
+        default:
+            throw MacAppDriverError("\(what) failed with AXError \(error.rawValue)")
         }
     }
 
@@ -1148,13 +2270,18 @@ public final class MacAppDriver: BombadilDriver {
         let prof = configuration.profile
         let tFind0 = prof ? DispatchTime.now().uptimeNanoseconds : 0
         if prof { currentPerformProfile.find.called = true }
-        // Prepare the batched selector once, not for every visited node.
         let attributes = [
             (kAXRoleAttribute as String, query.role),
             (kAXTitleAttribute as String, query.title),
             (kAXIdentifierAttribute as String, query.identifier),
         ].compactMap { name, expected in expected.map { (name, $0) } }
         var nameStrings = attributes.map { $0.0 }
+        // Always fetch at least `kAXRoleAttribute` on cached path-only lookups to
+        // verify the handle is still alive (detecting recreated SwiftUI elements).
+        let verifyLivenessOnly = nameStrings.isEmpty && !fetchCenter
+        if verifyLivenessOnly {
+            nameStrings.append(kAXRoleAttribute as String)
+        }
         if fetchCenter {
             nameStrings.append(kAXPositionAttribute as String)
             nameStrings.append(kAXSizeAttribute as String)
@@ -1163,24 +2290,29 @@ public final class MacAppDriver: BombadilDriver {
         let attrCount = attributes.count
 
         func matches(_ element: AXUIElement) -> (Bool, CGPoint?) {
-            guard !nameStrings.isEmpty else { return (true, nil) }
             var values: CFArray?
             if prof { currentPerformProfile.find.ipcCalls += 1 }
+            let t0 = DispatchTime.now().uptimeNanoseconds
             let error = AXUIElementCopyMultipleAttributeValues(
                 element, names, AXCopyMultipleAttributeOptions(rawValue: 0), &values)
-            if error == .cannotComplete { unresponsive = true }
-            guard let raw = values as? [AnyObject], raw.count == nameStrings.count else {
+            let elapsedNs = DispatchTime.now().uptimeNanoseconds &- t0
+            if error == .cannotComplete {
+                handleCannotComplete(source: "ax_find", elapsedNs: elapsedNs, isAppLevel: false)
+                return (false, nil)
+            }
+            guard error == .success, let raw = values as? [AnyObject], raw.count == nameStrings.count else {
                 return (false, nil)
             }
             for i in 0..<attrCount {
-                if (raw[i] as? String) != attributes[i].1 {
+                if extractString(raw[i]) != attributes[i].1 {
                     return (false, nil)
                 }
             }
-            guard fetchCenter else { return (error == .success || attrCount == 0, nil) }
+            guard fetchCenter else { return (true, nil) }
+            let posIdx = attrCount + (verifyLivenessOnly ? 1 : 0)
             let center: CGPoint?
-            if let origin = point(raw[attrCount]),
-               let dims = size(raw[attrCount + 1]),
+            if let origin = point(raw[posIdx]),
+               let dims = size(raw[posIdx + 1]),
                dims.width > 0, dims.height > 0
             {
                 center = CGPoint(x: origin.x + dims.width / 2, y: origin.y + dims.height / 2)
@@ -1206,11 +2338,14 @@ public final class MacAppDriver: BombadilDriver {
             }
         }
         let tFallback0 = prof ? DispatchTime.now().uptimeNanoseconds : 0
-        let roots = roots()
+        let rootList = roots()
         if prof { currentPerformProfile.find.ipcCalls += lastRootsProfile.ipcCalls }
+        if unresponsive {
+            throw MacAppDriverError("app became unresponsive while locating \(query)")
+        }
         if let path = query.path {
             guard let (rootName, indices) = parseElementPath(path),
-                let root = roots.first(where: { $0.name == rootName })
+                let root = rootList.first(where: { $0.name == rootName })
             else {
                 if prof {
                     let now = DispatchTime.now().uptimeNanoseconds
@@ -1222,12 +2357,12 @@ public final class MacAppDriver: BombadilDriver {
             }
             var element: AXUIElement? = root.elements.indices.contains(indices[0]) ? root.elements[indices[0]] : nil
             for index in indices.dropFirst() {
-                guard let parent = element else { break }
+                guard !unresponsive, let parent = element else { break }
                 if prof { currentPerformProfile.find.ipcCalls += 1 }
-                let children = children(parent)
-                element = children.indices.contains(index) ? children[index] : nil
+                let kids = children(parent)
+                element = kids.indices.contains(index) ? kids[index] : nil
             }
-            if let element {
+            if !unresponsive, let element {
                 let (matched, center) = matches(element)
                 if matched {
                     if prof {
@@ -1249,20 +2384,66 @@ public final class MacAppDriver: BombadilDriver {
                 throw MacAppDriverError("no element at `\(path)`")
             }
         }
+
+        // Batched full-tree fallback: fetch query attrs + center + kAXChildrenAttribute in 1 IPC/node.
+        var searchAttrStrings = attributes.map { $0.0 }
+        if fetchCenter {
+            searchAttrStrings.append(kAXPositionAttribute as String)
+            searchAttrStrings.append(kAXSizeAttribute as String)
+        }
+        let childrenIdx = searchAttrStrings.count
+        searchAttrStrings.append(kAXChildrenAttribute as String)
+        let searchNames = searchAttrStrings as CFArray
+
         var budget = configuration.maxNodes
         func search(_ element: AXUIElement, depth: Int) -> (AXUIElement, CGPoint?)? {
+            guard budget > 0 && !unresponsive else { return nil }
             budget -= 1
-            let (matched, center) = matches(element)
-            if matched { return (element, center) }
-            guard depth < configuration.maxDepth else { return nil }
+            var values: CFArray?
             if prof { currentPerformProfile.find.ipcCalls += 1 }
-            for child in children(element) where budget > 0 {
-                if let found = search(child, depth: depth + 1) { return found }
+            let t0 = DispatchTime.now().uptimeNanoseconds
+            let error = AXUIElementCopyMultipleAttributeValues(
+                element, searchNames, AXCopyMultipleAttributeOptions(rawValue: 0), &values)
+            let elapsedNs = DispatchTime.now().uptimeNanoseconds &- t0
+            if error == .cannotComplete {
+                handleCannotComplete(source: "ax_find_walk", elapsedNs: elapsedNs, isAppLevel: false)
+                return nil
+            }
+            guard error == .success, let raw = values as? [AnyObject], raw.count == searchAttrStrings.count else {
+                return nil
+            }
+            var isMatch = true
+            for i in 0..<attrCount {
+                if extractString(raw[i]) != attributes[i].1 {
+                    isMatch = false
+                    break
+                }
+            }
+            if isMatch {
+                let center: CGPoint?
+                if fetchCenter,
+                   let origin = point(raw[attrCount]),
+                   let dims = size(raw[attrCount + 1]),
+                   dims.width > 0, dims.height > 0
+                {
+                    center = CGPoint(x: origin.x + dims.width / 2, y: origin.y + dims.height / 2)
+                } else {
+                    center = nil
+                }
+                return (element, center)
+            }
+            guard depth < configuration.maxDepth, !unresponsive else { return nil }
+            if let kids = raw[childrenIdx] as? [AXUIElement] {
+                for child in kids where budget > 0 && !unresponsive {
+                    if CFEqual(child, element) { continue }
+                    if let found = search(child, depth: depth + 1) { return found }
+                }
             }
             return nil
         }
-        for root in roots {
-            for element in root.elements {
+
+        for root in rootList where budget > 0 && !unresponsive {
+            for element in root.elements where budget > 0 && !unresponsive {
                 if let found = search(element, depth: 0) {
                     if prof {
                         let now = DispatchTime.now().uptimeNanoseconds
@@ -1283,98 +2464,179 @@ public final class MacAppDriver: BombadilDriver {
         throw MacAppDriverError("no element matches \(query)")
     }
 
-    /// The first open menu, if any. Closed menus of menu bar items are in
-    /// the tree too, with a zero size.
-    func openMenu() -> AXUIElement? {
-        // Fast path: check menu element recorded during the last `readState()`.
-        if lastSettledState != nil {
-            guard let cachedMenu = lastOpenMenuElement else { return nil }
+    /// Quick bounded check for an open `AXMenu` (size.width > 0) across top-level
+    /// roots and status items, honoring `unresponsive` and `budget`.
+    private func findLiveOpenMenu(maxNodes: Int = 200) -> AXUIElement? {
+        if let cachedMenu = lastOpenMenuElement {
             let sizeObj: AnyObject? = attribute(cachedMenu, kAXSizeAttribute)
             if let dims = sizeObj.flatMap(self.size), dims.width > 0 {
                 return cachedMenu
             }
-            return nil
         }
-        var budget = configuration.maxNodes
+        var budget = maxNodes
+        let menuAttrs: CFArray = [kAXRoleAttribute, kAXSizeAttribute, kAXChildrenAttribute] as [String] as CFArray
         func search(_ element: AXUIElement, depth: Int) -> AXUIElement? {
+            guard budget > 0 && !unresponsive else { return nil }
             budget -= 1
-            let role: String? = attribute(element, kAXRoleAttribute)
+            var values: CFArray?
+            let err = AXUIElementCopyMultipleAttributeValues(
+                element, menuAttrs, AXCopyMultipleAttributeOptions(rawValue: 0), &values)
+            guard err == .success, let raw = values as? [AnyObject], raw.count == 3 else { return nil }
+            let role = extractString(raw[0])
             if role == kAXMenuRole as String {
-                let size: AnyObject? = attribute(element, kAXSizeAttribute)
-                if let size = size.flatMap(self.size), size.width > 0 { return element }
+                if let dims = self.size(raw[1]), dims.width > 0 { return element }
+                return nil // Don't recurse into closed menus.
             }
-            guard depth < configuration.maxDepth else { return nil }
-            for child in children(element) where budget > 0 {
-                if let found = search(child, depth: depth + 1) { return found }
+            guard depth < 6 else { return nil }
+            if let kids = raw[2] as? [AXUIElement] {
+                for child in kids where budget > 0 && !unresponsive {
+                    if CFEqual(child, element) { continue }
+                    if let found = search(child, depth: depth + 1) { return found }
+                }
             }
             return nil
         }
-        for root in roots() {
-            for element in root.elements {
+        for root in roots() where budget > 0 && !unresponsive {
+            for element in root.elements where budget > 0 && !unresponsive {
                 if let found = search(element, depth: 0) { return found }
             }
         }
         return nil
     }
 
+    /// The first open menu, if any. Closed menus of menu bar items are in
+    /// the tree too, with a zero size.
+    func openMenu() -> AXUIElement? {
+        if let cachedMenu = lastOpenMenuElement {
+            let sizeObj: AnyObject? = attribute(cachedMenu, kAXSizeAttribute)
+            if let dims = sizeObj.flatMap(self.size), dims.width > 0 {
+                return cachedMenu
+            }
+        }
+        // Only trust `lastOpenMenuElement == nil` if the prior state was complete and quiet.
+        if lastSettledState != nil && !depthTruncated && !unresponsive && !lastStateHasOverlay {
+            // Still check status items quickly if any exist.
+            if let app, statusItemElements(app).isEmpty {
+                return nil
+            }
+        }
+        return findLiveOpenMenu(maxNodes: configuration.maxNodes)
+    }
+
     func activate() {
         guard let process else { return }
+        if let app {
+            _ = AXUIElementSetAttributeValue(app, kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+        }
         NSRunningApplication(processIdentifier: process.processIdentifier)?.activate()
     }
 
     func type(_ text: String) throws {
         guard let pid = process?.processIdentifier else { return }
+        let useSessionTap = isAppFrontmost()
+        let source = privateEventSource
         for character in text {
-            let units = Array(String(character).utf16)
-            for keyDown in [true, false] {
-                guard let event = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: keyDown) else {
-                    throw MacAppDriverError("can't create a keyboard event")
-                }
-                event.keyboardSetUnicodeString(stringLength: units.count, unicodeString: units)
-                actionAttempted = true
-                event.postToPid(pid)
+            if character == "\n" || character == "\r" || character == "\r\n" {
+                try postKey(Self.keyCodes["return"]!, flags: [])
+                Thread.sleep(forTimeInterval: 0.005)
+                continue
             }
-            Thread.sleep(forTimeInterval: 0.001)
+            if character == "\t" {
+                try postKey(Self.keyCodes["tab"]!, flags: [])
+                Thread.sleep(forTimeInterval: 0.005)
+                continue
+            }
+            let allUnits = Array(String(character).utf16)
+            // Chunk to <=16 UTF-16 code units (CGEvent unicode buffer limit is 20).
+            var start = 0
+            while start < allUnits.count {
+                let end = min(start + 16, allUnits.count)
+                let chunk = Array(allUnits[start..<end])
+                for keyDown in [true, false] {
+                    guard let event = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: keyDown) else {
+                        throw MacAppDriverError("can't create a keyboard event")
+                    }
+                    event.flags = []
+                    event.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: chunk)
+                    actionAttempted = true
+                    if useSessionTap {
+                        event.post(tap: .cgSessionEventTap)
+                    } else {
+                        event.postToPid(pid)
+                    }
+                }
+                start = end
+                Thread.sleep(forTimeInterval: 0.002)
+            }
         }
     }
 
     func postKey(_ code: CGKeyCode, flags: CGEventFlags) throws {
         guard let pid = process?.processIdentifier else { return }
-        for keyDown in [true, false] {
-            guard let event = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: keyDown) else {
-                throw MacAppDriverError("can't create a keyboard event")
-            }
-            event.flags = flags
-            actionAttempted = true
-            event.postToPid(pid)
+        let useSessionTap = isAppFrontmost()
+        let source = privateEventSource
+        guard let down = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: true),
+              let up = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: false)
+        else {
+            throw MacAppDriverError("can't create a keyboard event")
+        }
+        down.flags = flags
+        up.flags = flags
+        actionAttempted = true
+        if useSessionTap {
+            down.post(tap: .cgSessionEventTap)
+            Thread.sleep(forTimeInterval: 0.010)
+            up.post(tap: .cgSessionEventTap)
+        } else {
+            down.postToPid(pid)
+            Thread.sleep(forTimeInterval: 0.010)
+            up.postToPid(pid)
         }
     }
 
-    static let keyCodes: [String: CGKeyCode] = [
-        "return": 0x24, "tab": 0x30, "space": 0x31, "delete": 0x33, "escape": 0x35,
-        "forwarddelete": 0x75, "home": 0x73, "end": 0x77, "pageup": 0x74, "pagedown": 0x79,
-        "left": 0x7B, "right": 0x7C, "down": 0x7D, "up": 0x7E,
-        "a": 0x00, "c": 0x08, "v": 0x09, "w": 0x0D, "q": 0x0C, ",": 0x2B,
+    /// Full US-ANSI key code map covering letters, digits, function keys,
+    /// punctuation, and navigation keys.
+    public static let keyCodes: [String: CGKeyCode] = [
+        // Letters
+        "a": 0x00, "s": 0x01, "d": 0x02, "f": 0x03, "h": 0x04, "g": 0x05, "z": 0x06, "x": 0x07,
+        "c": 0x08, "v": 0x09, "b": 0x0B, "q": 0x0C, "w": 0x0D, "e": 0x0E, "r": 0x0F, "y": 0x10,
+        "t": 0x11, "o": 0x1F, "u": 0x20, "i": 0x22, "p": 0x23, "l": 0x25, "j": 0x26, "k": 0x28,
+        "n": 0x2D, "m": 0x2E,
+        // Digits
+        "1": 0x12, "2": 0x13, "3": 0x14, "4": 0x15, "6": 0x16, "5": 0x17, "9": 0x19, "7": 0x1A,
+        "8": 0x1C, "0": 0x1D,
+        // Punctuation
+        "=": 0x18, "-": 0x1B, "]": 0x1E, "[": 0x21, "'": 0x27, ";": 0x29, "\\": 0x2A, ",": 0x2B,
+        "/": 0x2C, ".": 0x2F, "`": 0x32,
+        // Control & navigation
+        "return": 0x24, "enter": 0x24, "tab": 0x30, "space": 0x31, "delete": 0x33, "backspace": 0x33,
+        "escape": 0x35, "esc": 0x35, "forwarddelete": 0x75, "home": 0x73, "end": 0x77,
+        "pageup": 0x74, "pagedown": 0x79, "left": 0x7B, "right": 0x7C, "down": 0x7D, "up": 0x7E,
+        // Function keys
+        "f1": 0x7A, "f2": 0x78, "f3": 0x63, "f4": 0x76, "f5": 0x60, "f6": 0x61,
+        "f7": 0x62, "f8": 0x64, "f9": 0x65, "f10": 0x6D, "f11": 0x67, "f12": 0x6F,
     ]
 
-    static let modifierFlags: [String: CGEventFlags] = [
+    public static let modifierFlags: [String: CGEventFlags] = [
         "command": .maskCommand, "shift": .maskShift, "option": .maskAlternate, "control": .maskControl,
     ]
 
     // MARK: Screenshots
 
-    /// Capture only the frontmost visible window owned by the launched
-    /// process, never a desktop crop (which could expose other apps).
-    ///
-    /// Uses JPEG (matching Bombadil's browser driver) with a cached
-    /// `SCContentFilter` and speculative parallel prefetch overlapped with
-    /// settling's confirmation AX read.
-    public func screenshotBlob() -> ScreenshotBlob? {
-        guard configuration.screenshots else { return nil }
-        return captureWindow(format: .jpeg).map(ScreenshotBlob.jpeg)
+    private func activeScreenshotFormat() -> WindowScreencastFormat {
+        configuration.screenshotFormat == .png ? .png : .jpeg
     }
 
-    /// PNG window capture for callers requiring lossless PNG bytes.
+    public func screenshotBlob() -> ScreenshotBlob? {
+        guard configuration.screenshots else { return nil }
+        switch configuration.screenshotFormat {
+        case .jpeg:
+            return captureWindow(format: .jpeg).map(ScreenshotBlob.jpeg)
+        case .png:
+            return captureWindow(format: .png).map(ScreenshotBlob.png)
+        }
+    }
+
     public func screenshotPNG() -> Data? {
         guard configuration.screenshots else { return nil }
         return captureWindow(format: .png)
@@ -1476,8 +2738,12 @@ public final class MacAppDriver: BombadilDriver {
         }
         let screencast = activeWindowScreencast()
         let expectDamageAfterSeq: UInt64? = (stepCounter > 0 && lastStepMutated) ? preActionFrameSeq : nil
+        // Only bypass CGWindowList when a single non-minimized window with no
+        // overlays (sheets/popovers/open menus) matches the active stream.
         let sameSingleWindow: Bool = {
             guard lastPrimaryWindowCount == 1,
+                  !lastPrimaryWindowMinimized,
+                  !lastStateHasOverlay,
                   let cur = lastPrimaryWindowElement,
                   let prev = streamPrimaryWindowElement,
                   CFEqual(cur, prev)
@@ -1497,7 +2763,7 @@ public final class MacAppDriver: BombadilDriver {
         )
         switch result {
         case .success(let image):
-            if screencast.isStreaming, lastPrimaryWindowCount == 1 {
+            if screencast.isStreaming, lastPrimaryWindowCount == 1, !lastPrimaryWindowMinimized, !lastStateHasOverlay {
                 streamPrimaryWindowElement = lastPrimaryWindowElement
             } else {
                 streamPrimaryWindowElement = nil
@@ -1516,8 +2782,12 @@ public final class MacAppDriver: BombadilDriver {
 
     func attribute<T>(_ element: AXUIElement, _ name: String) -> T? {
         var value: CFTypeRef?
+        let t0 = DispatchTime.now().uptimeNanoseconds
         let error = AXUIElementCopyAttributeValue(element, name as CFString, &value)
-        if error == .cannotComplete { unresponsive = true }
+        let elapsedNs = DispatchTime.now().uptimeNanoseconds &- t0
+        if error == .cannotComplete {
+            handleCannotComplete(source: "ax_attr_\(name)", elapsedNs: elapsedNs, isAppLevel: false)
+        }
         guard error == .success else { return nil }
         return value as? T
     }
@@ -1539,7 +2809,7 @@ public final class MacAppDriver: BombadilDriver {
     }
 
     func log(_ message: String) {
-        FileHandle.standardError.write(Data("[\(name)] \(message)\n".utf8))
+        writeStderrPOSIX("[\(name)] \(message)\n")
     }
 
     func profile(_ phase: String, since started: UInt64, details: String = "") {
@@ -1591,7 +2861,7 @@ public final class MacAppDriver: BombadilDriver {
     }
 }
 
-struct WindowScreencastCaptureProfile {
+struct WindowScreencastCaptureProfile: Sendable {
     var mode: String = "none"
     var totalNs: UInt64 = 0
     var cgWindowListNs: UInt64 = 0
@@ -1605,31 +2875,40 @@ struct WindowScreencastCaptureProfile {
     var bytes: Int = 0
 }
 
-enum WindowScreencastFormat: String {
+enum WindowScreencastFormat: String, Sendable {
     case png
     case jpeg
 }
 
-/// Persistent `SCStream` single-window screencast (1:1 parity with
-/// `bombadil-browser`'s `Page.startScreencast`) with automatic fallback to
+/// Persistent `SCStream` single-window screencast with automatic fallback to
 /// cached-filter `SCScreenshotManager.captureImage`.
-///
-/// WindowServer pushes `.complete` frames only on actual window damage, so
-/// unchanged windows return cached JPEG bytes in ~1 µs and damaged windows
-/// only pay local `CGImageDestination` JPEG encoding (~0.9 ms) with zero
-/// per-step GPU capture IPC.
 @available(macOS 14.0, *)
 final class WindowScreencast: @unchecked Sendable {
     private final class PendingPrefetch: @unchecked Sendable {
         let generation: UInt64
         let format: WindowScreencastFormat
         let done = DispatchSemaphore(value: 0)
-        var result: Result<Data, Error>?
-        var profile = WindowScreencastCaptureProfile()
+        private let lock = NSLock()
+        private var _result: Result<Data, Error>?
+        private var _profile = WindowScreencastCaptureProfile()
 
         init(generation: UInt64, format: WindowScreencastFormat) {
             self.generation = generation
             self.format = format
+        }
+
+        func complete(result: Result<Data, Error>, profile: WindowScreencastCaptureProfile) {
+            lock.lock()
+            _result = result
+            _profile = profile
+            lock.unlock()
+            done.signal()
+        }
+
+        func readOutcome() -> (Result<Data, Error>?, WindowScreencastCaptureProfile) {
+            lock.lock()
+            defer { lock.unlock() }
+            return (_result, _profile)
         }
     }
 
@@ -1673,7 +2952,10 @@ final class WindowScreencast: @unchecked Sendable {
     private var streamHeight: Int = 0
     private var streamActive: Bool = false
     private var streamStarting: Bool = false
+    // Exponential backoff on stream failure instead of permanent blacklisting.
     private var streamFailedWindowID: CGWindowID = 0
+    private var streamFailCount: Int = 0
+    private var streamRetryAfterNs: UInt64 = 0
     private var latestPixelBuffer: CVPixelBuffer?
     private var latestFrameSeq: UInt64 = 0
     private var lastDamageNs: UInt64 = 0
@@ -1692,6 +2974,10 @@ final class WindowScreencast: @unchecked Sendable {
         self.profileEnabled = profile
     }
 
+    deinit {
+        stop()
+    }
+
     var isStreaming: Bool {
         lock.lock()
         defer { lock.unlock() }
@@ -1702,6 +2988,24 @@ final class WindowScreencast: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return latestFrameSeq
+    }
+
+    private func isWindowBackedOffLocked(_ windowID: CGWindowID, nowNs: UInt64) -> Bool {
+        guard streamFailedWindowID == windowID, streamFailCount > 0 else { return false }
+        return nowNs < streamRetryAfterNs
+    }
+
+    private func recordStreamFailureLocked(for windowID: CGWindowID) {
+        let nowNs = DispatchTime.now().uptimeNanoseconds
+        if streamFailedWindowID == windowID {
+            streamFailCount = min(streamFailCount + 1, 5)
+        } else {
+            streamFailedWindowID = windowID
+            streamFailCount = 1
+        }
+        // Backoff: 1s, 2s, 4s, 8s, 16s
+        let backoffSec = UInt64(1 << (streamFailCount - 1))
+        streamRetryAfterNs = nowNs &+ backoffSec * 1_000_000_000
     }
 
     func stop() {
@@ -1720,6 +3024,8 @@ final class WindowScreencast: @unchecked Sendable {
         streamActive = false
         streamStarting = false
         streamFailedWindowID = 0
+        streamFailCount = 0
+        streamRetryAfterNs = 0
         latestPixelBuffer = nil
         encodedFrameSeq = 0
         encodedFormat = nil
@@ -1738,8 +3044,6 @@ final class WindowScreencast: @unchecked Sendable {
         lock.unlock()
     }
 
-    /// Asynchronously resolves the app's window filter and starts the persistent
-    /// `SCStream` so it is delivering frames before the first capture.
     func startStreamAsync(for pid: pid_t) {
         queue.async { [weak self] in
             guard let self else { return }
@@ -1759,7 +3063,13 @@ final class WindowScreencast: @unchecked Sendable {
         latestFrameSeq &+= 1
         lastDamageNs = now
         streamActive = true
+        if streamFailedWindowID == streamWindowID {
+            streamFailedWindowID = 0
+            streamFailCount = 0
+            streamRetryAfterNs = 0
+        }
         encodedFrameSeq = 0
+        encodedBytes = nil
         let waiter = frameWaiter
         frameWaiter = nil
         lock.unlock()
@@ -1779,6 +3089,7 @@ final class WindowScreencast: @unchecked Sendable {
         streamWindowID = 0
         latestPixelBuffer = nil
         encodedFrameSeq = 0
+        encodedBytes = nil
         let waiter = frameWaiter
         frameWaiter = nil
         lock.unlock()
@@ -1799,8 +3110,11 @@ final class WindowScreencast: @unchecked Sendable {
     }
 
     private func startOrSwitchStream(for pid: pid_t, target: TargetWindow) {
+        let nowNs = DispatchTime.now().uptimeNanoseconds
         lock.lock()
-        if (streamWindowID == target.id && (stream != nil || streamStarting)) || streamFailedWindowID == target.id {
+        if (streamWindowID == target.id && (stream != nil || streamStarting))
+            || isWindowBackedOffLocked(target.id, nowNs: nowNs)
+        {
             lock.unlock()
             return
         }
@@ -1816,6 +3130,7 @@ final class WindowScreencast: @unchecked Sendable {
         streamHeight = target.height
         latestPixelBuffer = nil
         encodedFrameSeq = 0
+        encodedBytes = nil
         let existingFilter = (cachedWindowID == target.id) ? cachedFilter : nil
         lock.unlock()
 
@@ -1837,7 +3152,7 @@ final class WindowScreencast: @unchecked Sendable {
                 if streamGeneration == gen {
                     streamStarting = false
                     streamWindowID = 0
-                    streamFailedWindowID = target.id
+                    recordStreamFailureLocked(for: target.id)
                 }
                 lock.unlock()
                 return
@@ -1863,7 +3178,7 @@ final class WindowScreencast: @unchecked Sendable {
             if streamGeneration == gen {
                 streamStarting = false
                 streamWindowID = 0
-                streamFailedWindowID = resolvedID
+                recordStreamFailureLocked(for: resolvedID)
             }
             lock.unlock()
             return
@@ -1882,7 +3197,12 @@ final class WindowScreencast: @unchecked Sendable {
         lock.unlock()
 
         newStream.startCapture { [weak self] error in
-            guard let self else { return }
+            guard let self else {
+                // Owner deallocated before start completed: ensure stream doesn't leak.
+                newStream.stopCapture { _ in }
+                return
+            }
+            var shouldStopOrphan = false
             self.lock.lock()
             if self.streamGeneration == gen {
                 self.streamStarting = false
@@ -1891,10 +3211,16 @@ final class WindowScreencast: @unchecked Sendable {
                     self.streamOutput = nil
                     self.streamActive = false
                     self.streamWindowID = 0
-                    self.streamFailedWindowID = resolvedID
+                    self.recordStreamFailureLocked(for: resolvedID)
                 }
+            } else {
+                // Superseded by stop() or another window switch while startCapture was in flight.
+                shouldStopOrphan = (error == nil)
             }
             self.lock.unlock()
+            if shouldStopOrphan {
+                newStream.stopCapture { _ in }
+            }
         }
     }
 
@@ -1940,14 +3266,8 @@ final class WindowScreencast: @unchecked Sendable {
         }
     }
 
-    /// Starts an asynchronous one-shot screenshot capture on a background queue
-    /// (used only when persistent `SCStream` is not yet active).
     func prefetch(for pid: pid_t, format: WindowScreencastFormat) {
         lock.lock()
-        if streamActive {
-            lock.unlock()
-            return
-        }
         generation &+= 1
         let gen = generation
         let task = PendingPrefetch(generation: gen, format: format)
@@ -1964,10 +3284,10 @@ final class WindowScreencast: @unchecked Sendable {
             self.lock.unlock()
             if stillCurrent {
                 let (res, prof) = self.captureNow(for: pid, format: format)
-                task.result = res
-                task.profile = prof
+                task.complete(result: res, profile: prof)
+            } else {
+                task.done.signal()
             }
-            task.done.signal()
         }
     }
 
@@ -1984,15 +3304,14 @@ final class WindowScreencast: @unchecked Sendable {
     ) -> Result<Data, Error> {
         let prof = profileEnabled
         let tCapTotal0 = prof ? DispatchTime.now().uptimeNanoseconds : 0
+        let nowNs = DispatchTime.now().uptimeNanoseconds
 
-        // Fast path: persistent SCStream!
         lock.lock()
         let active0 = streamActive
         let curWinID0 = streamWindowID
         let curW0 = streamWidth
         let curH0 = streamHeight
         let activeStream0 = stream
-        let failedWinID0 = streamFailedWindowID
         let curSeq0 = latestFrameSeq
         lock.unlock()
 
@@ -2029,20 +3348,14 @@ final class WindowScreencast: @unchecked Sendable {
                         streamHeight = targetHeight
                     }
                     lock.unlock()
-                    // Update stream configuration asynchronously so we don't block
-                    // ~20 ms synchronously on every tab resize; SCStream already
-                    // delivers a live scaled frame for the current window content.
                     activeStream0.updateConfiguration(newConfig) { _ in }
                 }
                 if let minSeq = expectDamageAfterSeq, curSeq0 <= minSeq {
-                    // Action mutated AX state; wait briefly for WindowServer's damage frame
-                    // so the screenshot is pixel-fresh (usually already delivered during readState()).
                     let tWait0 = prof ? DispatchTime.now().uptimeNanoseconds : 0
                     _ = waitForFrame(after: minSeq, expectedWidth: nil, expectedHeight: nil, timeout: 0.025)
                     if prof { captureProfile.streamWaitNs &+= DispatchTime.now().uptimeNanoseconds &- tWait0 }
                 }
 
-                // Read latest frame or cached encoded bytes under lock.
                 lock.lock()
                 let seq = latestFrameSeq
                 let pb = latestPixelBuffer
@@ -2091,10 +3404,14 @@ final class WindowScreencast: @unchecked Sendable {
                         return .success(encoded)
                     }
                 }
-            } else if let targetForSwitch, curWinID0 != targetID && failedWinID0 != targetID {
-                // Start or switch persistent SCStream asynchronously for future steps.
-                queue.async { [weak self] in
-                    self?.startOrSwitchStream(for: pid, target: targetForSwitch)
+            } else if let targetForSwitch, curWinID0 != targetID {
+                lock.lock()
+                let backedOff = isWindowBackedOffLocked(targetID, nowNs: nowNs)
+                lock.unlock()
+                if !backedOff {
+                    queue.async { [weak self] in
+                        self?.startOrSwitchStream(for: pid, target: targetForSwitch)
+                    }
                 }
             }
         }
@@ -2110,10 +3427,11 @@ final class WindowScreencast: @unchecked Sendable {
             let tWait0 = prof ? DispatchTime.now().uptimeNanoseconds : 0
             let waitRes = task.done.wait(timeout: .now() + 10)
             if prof { prefetchWaitNs = DispatchTime.now().uptimeNanoseconds &- tWait0 }
-            if waitRes == .success, let result = task.result {
-                if case .success = result {
+            if waitRes == .success {
+                let (optResult, taskProf) = task.readOutcome()
+                if let result = optResult, case .success = result {
                     usedPrefetch = true
-                    captureProfile = task.profile
+                    captureProfile = taskProf
                     captureProfile.mode = "oneshot_prefetch"
                     return result
                 }
@@ -2165,7 +3483,6 @@ final class WindowScreencast: @unchecked Sendable {
                 }
                 return (result, cp)
             }
-            // Cached filter may be stale if the window was recreated; refresh once below.
             lock.lock()
             if cachedWindowID == target.id {
                 cachedWindowID = 0
@@ -2200,7 +3517,7 @@ final class WindowScreencast: @unchecked Sendable {
         }
     }
 
-    private struct TargetWindow {
+    private struct TargetWindow: Sendable {
         let id: CGWindowID
         let width: Int
         let height: Int
@@ -2208,9 +3525,6 @@ final class WindowScreencast: @unchecked Sendable {
     }
 
     private static func selectTargetWindow(for pid: pid_t) -> TargetWindow? {
-        // WindowServer returns front-to-back order. Prefer normal/panel app
-        // windows (`layer < 25`) over menu-bar status item icons (`layer == 25`)
-        // so ScreenCaptureKit doesn't fail on tiny status bar icons.
         let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
             as? [[String: Any]] ?? []
         var appWindows: [(id: CGWindowID, width: Int, height: Int, layer: Int)] = []
@@ -2238,10 +3552,10 @@ final class WindowScreencast: @unchecked Sendable {
         preferredWindowIDs: [CGWindowID]
     ) -> Result<(CGWindowID, SCContentFilter, Int, Int), Error> {
         let completed = DispatchSemaphore(value: 0)
-        var resolved: Result<(CGWindowID, SCContentFilter, Int, Int), Error>?
+        let box = LockedBox<Result<(CGWindowID, SCContentFilter, Int, Int), Error>?>(nil)
         SCShareableContent.getExcludingDesktopWindows(true, onScreenWindowsOnly: true) { content, error in
             guard let content else {
-                resolved = .failure(error ?? MacAppDriverError("no shareable window content"))
+                box.set(.failure(error ?? MacAppDriverError("no shareable window content")))
                 completed.signal()
                 return
             }
@@ -2254,17 +3568,17 @@ final class WindowScreencast: @unchecked Sendable {
                 $0.owningApplication?.processID == pid && $0.frame.width > 40 && $0.frame.height > 40
             }
             guard let window else {
-                resolved = .failure(MacAppDriverError("target app has no capturable on-screen window"))
+                box.set(.failure(MacAppDriverError("target app has no capturable on-screen window")))
                 completed.signal()
                 return
             }
             let filter = SCContentFilter(desktopIndependentWindow: window)
             let rawW = max(2, Int(window.frame.width.rounded(.up)))
             let rawH = max(2, Int(window.frame.height.rounded(.up)))
-            resolved = .success((window.windowID, filter, rawW + (rawW & 1), rawH + (rawH & 1)))
+            box.set(.success((window.windowID, filter, rawW + (rawW & 1), rawH + (rawH & 1))))
             completed.signal()
         }
-        guard completed.wait(timeout: .now() + 10) == .success, let resolved else {
+        guard completed.wait(timeout: .now() + 10) == .success, let resolved = box.get() else {
             return .failure(MacAppDriverError("window capture timed out after 10s"))
         }
         return resolved
@@ -2302,7 +3616,9 @@ final class WindowScreencast: @unchecked Sendable {
             shouldInterpolate: false,
             intent: .defaultIntent
         ) else { return nil }
-        return encode(cgImage: cgImage, format: format)
+        return withExtendedLifetime(cgImage) {
+            encode(cgImage: cgImage, format: format)
+        }
     }
 
     private static func encode(cgImage: CGImage, format: WindowScreencastFormat) -> Data? {
@@ -2319,6 +3635,13 @@ final class WindowScreencast: @unchecked Sendable {
         return data as Data
     }
 
+    private struct OneShotOutcome {
+        var result: Result<Data, Error>
+        var capNs: UInt64
+        var encNs: UInt64
+        var outBytes: Int
+    }
+
     private static func captureOneShot(
         filter: SCContentFilter,
         config: SCStreamConfiguration,
@@ -2327,37 +3650,33 @@ final class WindowScreencast: @unchecked Sendable {
         capProfile: inout WindowScreencastCaptureProfile
     ) -> Result<Data, Error> {
         let completed = DispatchSemaphore(value: 0)
-        var result: Result<Data, Error>?
-        var capNs: UInt64 = 0
-        var encNs: UInt64 = 0
-        var outBytes: Int = 0
+        let box = LockedBox<OneShotOutcome?>(nil)
         let tCap0 = profile ? DispatchTime.now().uptimeNanoseconds : 0
         SCScreenshotManager.captureImage(contentFilter: filter, configuration: config) { image, error in
-            if profile { capNs = DispatchTime.now().uptimeNanoseconds &- tCap0 }
+            let capNs = profile ? (DispatchTime.now().uptimeNanoseconds &- tCap0) : 0
             if let image {
                 let tEnc0 = profile ? DispatchTime.now().uptimeNanoseconds : 0
                 let encoded = Self.encode(cgImage: image, format: format)
-                if profile { encNs = DispatchTime.now().uptimeNanoseconds &- tEnc0 }
+                let encNs = profile ? (DispatchTime.now().uptimeNanoseconds &- tEnc0) : 0
                 if let encoded {
-                    if profile { outBytes = encoded.count }
-                    result = .success(encoded)
+                    box.set(OneShotOutcome(result: .success(encoded), capNs: capNs, encNs: encNs, outBytes: encoded.count))
                 } else {
-                    result = .failure(MacAppDriverError("window capture failed to encode image"))
+                    box.set(OneShotOutcome(result: .failure(MacAppDriverError("window capture failed to encode image")), capNs: capNs, encNs: encNs, outBytes: 0))
                 }
             } else {
-                result = .failure(error ?? MacAppDriverError("window capture produced no image"))
+                box.set(OneShotOutcome(result: .failure(error ?? MacAppDriverError("window capture produced no image")), capNs: capNs, encNs: 0, outBytes: 0))
             }
             completed.signal()
         }
-        guard completed.wait(timeout: .now() + 10) == .success else {
+        guard completed.wait(timeout: .now() + 10) == .success, let outcome = box.get() else {
             return .failure(MacAppDriverError("window capture timed out after 10s"))
         }
         if profile {
-            capProfile.scCaptureNs &+= capNs
-            capProfile.jpegEncodeNs &+= encNs
-            capProfile.bytes = outBytes
+            capProfile.scCaptureNs &+= outcome.capNs
+            capProfile.jpegEncodeNs &+= outcome.encNs
+            capProfile.bytes = outcome.outBytes
         }
-        return result ?? .failure(MacAppDriverError("window capture returned no result"))
+        return outcome.result
     }
 }
 #endif
