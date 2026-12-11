@@ -88,6 +88,23 @@ private func writeAllVector(fd: Int32, buffers: [(UnsafeRawPointer, Int)]) throw
     }
 }
 
+private func writeStderr(_ string: String) {
+    let bytes = Array(string.utf8)
+    bytes.withUnsafeBytes { raw in
+        guard let base = raw.baseAddress else { return }
+        var offset = 0
+        while offset < raw.count {
+            let written = write(STDERR_FILENO, base.advanced(by: offset), raw.count - offset)
+            if written < 0 {
+                if errno == EINTR { continue }
+                return
+            }
+            if written == 0 { return }
+            offset += written
+        }
+    }
+}
+
 /// Runs `driver` for one Bombadil session, reading Bombadil's messages
 /// with `readLine` and writing the driver's with `write` (stdin and
 /// stdout by default), until Bombadil terminates it or closes the input.
@@ -104,6 +121,9 @@ public func runDriver(
     readLine: () -> String? = { Swift.readLine() },
     write: ((Data) throws -> Void)? = nil
 ) throws {
+    #if canImport(Darwin) || canImport(Glibc)
+    signal(SIGPIPE, SIG_IGN)
+    #endif
     let profile = driver.profilingEnabled
     var stepIndex = 0
     var prevWriteEndNs: UInt64 = 0
@@ -221,7 +241,7 @@ public func runDriver(
             + " blob_bytes=\(blobBytes) total_bytes=\(totalBytes)"
             + " settled=\(metadata.settled) not_applied=\(metadata.notApplied != nil)"
             + " timestamp_us=\(metadata.timestampUs!)\n"
-        FileHandle.standardError.write(Data(line.utf8))
+        writeStderr(line)
     }
 
     try sendInitialized()
