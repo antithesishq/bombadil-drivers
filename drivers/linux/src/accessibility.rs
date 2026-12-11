@@ -23,7 +23,11 @@ use tokio::{runtime::Runtime, sync::Notify, time::timeout};
 
 use crate::model::{Node, Segment, Selector};
 
-const IO_TO: Duration = Duration::from_secs(3);
+const IO_TO: Duration = Duration::from_secs(6);
+const MAX_DEPTH: usize = 64;
+const MAX_NODES: usize = 4096;
+const MAX_ACTIONS: usize = 64;
+const MAX_TEXT_CHARS: usize = 4096;
 const REG: &str = "org.a11y.atspi.Registry";
 const DBUS: &str = "org.freedesktop.DBus";
 const ACC: &str = "org.a11y.atspi.Accessible";
@@ -40,19 +44,28 @@ enum CacheMode {
 #[derive(Default)]
 struct Watch {
     dirty: AtomicBool,
-    bounds_dirty: AtomicBool,
     notify: Notify,
+}
+
+type NodeKey = (String, String);
+type CachedActions = (Role, InterfaceSet, Vec<String>);
+
+struct RootState {
+    mode: CacheMode,
+    attached_at: Instant,
+    toolkit: String,
+    stale_checks: u8,
+    last_check: Instant,
+    last_cache_len: usize,
 }
 
 struct A11yState {
     conn: A11yConn,
-    app: Option<(u32, String, String, Instant)>,
-    mode: CacheMode,
+    resolved_pids: Vec<u32>,
+    roots: Vec<NodeKey>,
+    root_state: HashMap<NodeKey, RootState>,
     force_walk: bool,
-    stale_checks: u8,
-    last_check: Instant,
-    last_cache_len: usize,
-    cache: HashMap<String, (Vec<String>, Option<[i32; 4]>)>,
+    cache: HashMap<NodeKey, CachedActions>,
     watch: Option<(Arc<Watch>, tokio::task::JoinHandle<()>)>,
 }
 
@@ -72,14 +85,18 @@ macro_rules! dbus {
 }
 
 impl Accessibility {
-    pub fn invalidate_bounds(&mut self) {
-        self.st.cache.values_mut().for_each(|(_, b)| *b = None);
+    pub fn invalidate_all(&mut self) {
+        self.st.cache.clear();
     }
 
     pub fn drain_events(&mut self) {
         if let Some((w, _)) = &self.st.watch {
             w.dirty.store(false, Ordering::Release);
         }
+    }
+
+    pub fn has_watcher(&self) -> bool {
+        self.st.watch.is_some()
     }
 
     pub fn connect() -> Result<Self> {
@@ -92,22 +109,19 @@ impl Accessibility {
             let conn = timeout(IO_TO, A11yConn::new())
                 .await
                 .context("AT-SPI timeout")??;
-            let watch = timeout(IO_TO, spawn_watcher())
-                .await
-                .ok()
-                .and_then(Result::ok);
+            let watch =
+                timeout(IO_TO, spawn_watcher()).await.ok().and_then(|r| {
+                    r.inspect_err(|e| {
+                        eprintln!("[bombadil-linux] AT-SPI watcher off ({e:#})")
+                    })
+                    .ok()
+                });
             Ok::<_, anyhow::Error>(A11yState {
                 conn,
-                app: None,
-                mode: if force_walk {
-                    CacheMode::Walk
-                } else {
-                    CacheMode::Unknown
-                },
+                resolved_pids: Vec::new(),
+                roots: Vec::new(),
+                root_state: HashMap::new(),
                 force_walk,
-                stale_checks: 0,
-                last_check: Instant::now(),
-                last_cache_len: 0,
                 cache: HashMap::new(),
                 watch,
             })
@@ -115,58 +129,64 @@ impl Accessibility {
         Ok(Self { rt, st })
     }
 
-    pub fn wait_for_event(&self, max_wait: Duration) {
+    pub fn wait_for_event(&self, max_wait: Duration) -> bool {
         let Some((w, _)) = &self.st.watch else {
-            return std::thread::sleep(max_wait);
+            std::thread::sleep(max_wait);
+            return false;
         };
         if w.dirty.swap(false, Ordering::AcqRel) {
-            return;
+            return true;
         }
         self.rt.block_on(async {
             let n = w.notify.notified();
-            if !w.dirty.swap(false, Ordering::AcqRel)
-                && timeout(max_wait, n).await.is_ok()
-            {
+            tokio::pin!(n);
+            n.as_mut().enable();
+            if w.dirty.swap(false, Ordering::AcqRel) {
+                return true;
+            }
+            if timeout(max_wait, n).await.is_ok() {
                 tokio::time::sleep(Duration::from_micros(150)).await;
                 w.dirty.store(false, Ordering::Release);
+                true
+            } else {
+                false
             }
-        });
+        })
     }
 
     pub fn nodes(&mut self, pid: u32) -> Result<Vec<Node>> {
+        self.nodes_for_pids(&[pid])
+    }
+
+    pub fn nodes_for_pids(&mut self, pids: &[u32]) -> Result<Vec<Node>> {
+        let mut uniq = pids.to_vec();
+        uniq.sort_unstable();
+        uniq.dedup();
         self.rt
-            .block_on(async { timeout(IO_TO, self.st.nodes(pid)).await })
+            .block_on(async { timeout(IO_TO, self.st.nodes(&uniq)).await })
             .context("AT-SPI timeout")?
     }
 }
 
 impl A11yState {
-    async fn nodes(&mut self, pid: u32) -> Result<Vec<Node>> {
+    async fn nodes(&mut self, pids: &[u32]) -> Result<Vec<Node>> {
         for i in 0..3 {
-            let res = self.nodes_once(pid).await;
+            let res = self.nodes_once(pids).await;
             if i == 2 || !res.as_ref().err().is_some_and(is_stale) {
                 return res;
             }
-            self.app = None;
+            self.resolved_pids.clear();
+            self.roots.clear();
+            self.root_state.clear();
             self.cache.clear();
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         unreachable!()
     }
 
-    async fn resolve_app(
-        &mut self,
-        pid: u32,
-    ) -> Result<(String, String, Instant)> {
-        if let Some((p, b, r, at)) = &self.app {
-            if *p == pid {
-                return Ok((b.clone(), r.clone(), *at));
-            }
-            self.mode = if self.force_walk {
-                CacheMode::Walk
-            } else {
-                CacheMode::Unknown
-            };
+    async fn resolve_apps(&mut self, pids: &[u32]) -> Result<Vec<NodeKey>> {
+        if !self.roots.is_empty() && self.resolved_pids == pids {
+            return Ok(self.roots.clone());
         }
         let b = self.conn.connection();
         let p = "/org/a11y/atspi/accessible/root";
@@ -182,26 +202,36 @@ impl A11yState {
             let r = b
                 .call_method(Some(DBUS), dp, Some(DBUS), m, &(name.as_str(),))
                 .await;
-            if r.ok().and_then(|v| v.body().deserialize::<u32>().ok())
-                == Some(pid)
+            if let Some(pid) =
+                r.ok().and_then(|v| v.body().deserialize::<u32>().ok())
+                && pids.contains(&pid)
             {
-                roots.push((name, path.as_str().to_owned()));
+                let key = (name, path.as_str().to_owned());
+                if !roots.contains(&key) {
+                    roots.push(key);
+                }
             }
         }
-        ensure!(roots.len() == 1, "expected 1 AT-SPI app for PID {pid}");
-        let (name, root) = roots.remove(0);
-        let at = Instant::now();
-        self.cache.clear();
-        self.stale_checks = 0;
-        self.last_check = at;
-        self.last_cache_len = 0;
-        if self.mode == CacheMode::Unknown {
-            // Chromium/Electron's Cache.GetItems freezes if queried before the
-            // renderer finishes building its a11y tree; detect via ToolkitName.
-            let tk = b
+        ensure!(
+            !roots.is_empty(),
+            "expected >= 1 AT-SPI app for PIDs {pids:?}"
+        );
+        let active: HashSet<_> = roots.iter().cloned().collect();
+        self.root_state.retain(|k, _| active.contains(k));
+        let now = Instant::now();
+        for key in &roots {
+            if self.root_state.contains_key(key) {
+                continue;
+            }
+            let mut mode = if self.force_walk {
+                CacheMode::Walk
+            } else {
+                CacheMode::Unknown
+            };
+            let toolkit = b
                 .call_method(
-                    Some(name.as_str()),
-                    root.as_str(),
+                    Some(key.0.as_str()),
+                    key.1.as_str(),
                     Some(PROPS),
                     "Get",
                     &("org.a11y.atspi.Application", "ToolkitName"),
@@ -212,22 +242,39 @@ impl A11yState {
                 .and_then(|v| String::try_from(v).ok())
                 .unwrap_or_default()
                 .to_ascii_lowercase();
-            if tk.contains("chrom") || tk.contains("electron") {
-                self.mode = CacheMode::Walk;
+            // Chromium/Electron's Cache.GetItems freezes if queried before the
+            // renderer finishes building its a11y tree; detect via ToolkitName.
+            if toolkit.contains("chrom") || toolkit.contains("electron") {
+                mode = CacheMode::Walk;
             }
+            self.root_state.insert(
+                key.clone(),
+                RootState {
+                    mode,
+                    attached_at: now,
+                    toolkit,
+                    stale_checks: 0,
+                    last_check: now,
+                    last_cache_len: 0,
+                },
+            );
         }
-        self.app = Some((pid, name.clone(), root.clone(), at));
-        Ok((name, root, at))
+        if self.roots != roots {
+            self.cache.clear();
+        }
+        self.resolved_pids = pids.to_vec();
+        self.roots = roots.clone();
+        Ok(roots)
     }
 
-    async fn read_entries(
-        &mut self,
-        bn: &str,
-        root: &str,
-        attached_at: Instant,
-    ) -> Result<Vec<Raw>> {
+    async fn read_entries(&mut self, root_key: &NodeKey) -> Result<Vec<Raw>> {
+        let (bn, root) = (root_key.0.as_str(), root_key.1.as_str());
         let b = self.conn.connection();
-        if self.mode == CacheMode::Walk {
+        let mode = self
+            .root_state
+            .get(root_key)
+            .map_or(CacheMode::Walk, |s| s.mode);
+        if mode == CacheMode::Walk {
             return walk_tree(b, bn, root).await;
         }
         let (cp, ci) = ("/org/a11y/atspi/cache", "org.a11y.atspi.Cache");
@@ -238,15 +285,18 @@ impl A11yState {
             Ok(m) => m,
             Err(e) => {
                 let err = anyhow::Error::from(e);
-                if is_stale(&err) {
+                if is_bus_dead(&err) {
                     return Err(err);
                 }
-                self.mode = CacheMode::Walk;
+                if let Some(rs) = self.root_state.get_mut(root_key) {
+                    rs.mode = CacheMode::Walk;
+                }
                 return walk_tree(b, bn, root).await;
             }
         };
         let body = msg.body();
-        let parsed = match self.mode {
+        let mut next_mode = mode;
+        let parsed = match mode {
             CacheMode::Modern => body
                 .deserialize::<Vec<CacheItem>>()
                 .map_err(anyhow::Error::from)
@@ -257,12 +307,12 @@ impl A11yState {
                 .and_then(|items| build_legacy(bn, root, items)),
             CacheMode::Unknown => {
                 if let Ok(items) = body.deserialize::<Vec<CacheItem>>() {
-                    self.mode = CacheMode::Modern;
+                    next_mode = CacheMode::Modern;
                     build_modern(bn, root, items)
                 } else if let Ok(items) =
                     body.deserialize::<Vec<LegacyCacheItem>>()
                 {
-                    self.mode = CacheMode::Legacy;
+                    next_mode = CacheMode::Legacy;
                     build_legacy(bn, root, items)
                 } else {
                     Err(anyhow::anyhow!("unsupported AT-SPI cache format"))
@@ -270,67 +320,108 @@ impl A11yState {
             }
             CacheMode::Walk => unreachable!(),
         };
+        if let Some(rs) = self.root_state.get_mut(root_key) {
+            rs.mode = next_mode;
+        }
         let entries = match parsed {
             Ok(e) => e,
             Err(e) if is_stale(&e) => return Err(e),
             Err(e) => {
-                // Qt 6's legacy GetItems can return 0 items briefly after window
-                // map; walk for now and retry the cache for 3s before giving up.
-                if matches!(self.mode, CacheMode::Modern | CacheMode::Legacy)
-                    && attached_at.elapsed() < Duration::from_secs(3)
+                let (elapsed, is_qt) = self
+                    .root_state
+                    .get(root_key)
+                    .map_or((Duration::MAX, false), |s| {
+                        (s.attached_at.elapsed(), s.toolkit.contains("qt"))
+                    });
+                // Qt 6's legacy GetItems stays empty; switch immediately when
+                // toolkit is Qt, and retry other toolkits briefly on startup.
+                let retry_window = if is_qt {
+                    Duration::ZERO
+                } else {
+                    Duration::from_millis(500)
+                };
+                if matches!(next_mode, CacheMode::Modern | CacheMode::Legacy)
+                    && elapsed < retry_window
                 {
                     return walk_tree(b, bn, root).await;
                 }
                 eprintln!("[bombadil-linux] AT-SPI cache fallback ({e:#})");
-                self.mode = CacheMode::Walk;
+                if let Some(rs) = self.root_state.get_mut(root_key) {
+                    rs.mode = CacheMode::Walk;
+                }
                 return walk_tree(b, bn, root).await;
             }
         };
-        // Repeatedly cross-check (3s, 6s, 9s, 12s) while cache size is static
-        // and has no DocumentWeb, catching slow-loading Chromium/WebView caches
-        // without penalizing GTK4 apps whose cache omits inert layout panels.
-        let has_web = |es: &[Raw]| es.iter().any(|e| e.2 == Role::DocumentWeb);
-        if self.stale_checks < 4
-            && !has_web(&entries)
-            && self.last_check.elapsed() >= Duration::from_secs(3)
-        {
-            self.last_check = Instant::now();
-            if entries.len() == self.last_cache_len {
-                self.stale_checks += 1;
-                if let Ok(walked) = walk_tree(b, bn, root).await
-                    && has_web(&walked)
-                {
-                    eprintln!(
-                        "[bombadil-linux] AT-SPI cache missing DocumentWeb ({} vs {} nodes); using tree walk",
-                        entries.len(),
-                        walked.len()
-                    );
-                    self.mode = CacheMode::Walk;
-                    return Ok(walked);
+        // Exponentially backed-off cross-check (3s, 6s, 12s, 24s, 30s...) when
+        // cache size is static and has no DocumentWeb, catching slow-loading
+        // webviews or stale caches without penalizing GTK4's omitted panels.
+        let has_web = |es: &[Raw]| es.iter().any(|e| e.3 == Role::DocumentWeb);
+        let should_check = self.root_state.get(root_key).is_some_and(|rs| {
+            let interval =
+                Duration::from_secs((3u64 << rs.stale_checks.min(3)).min(30));
+            !has_web(&entries) && rs.last_check.elapsed() >= interval
+        });
+        if should_check {
+            let static_len =
+                self.root_state.get_mut(root_key).is_some_and(|rs| {
+                    rs.last_check = Instant::now();
+                    let same = entries.len() == rs.last_cache_len;
+                    if same {
+                        rs.stale_checks = rs.stale_checks.saturating_add(1);
+                    }
+                    same
+                });
+            if static_len
+                && let Ok(walked) = walk_tree(b, bn, root).await
+                && has_web(&walked)
+            {
+                eprintln!(
+                    "[bombadil-linux] AT-SPI cache stale ({} vs {} nodes); using tree walk",
+                    entries.len(),
+                    walked.len()
+                );
+                if let Some(rs) = self.root_state.get_mut(root_key) {
+                    rs.mode = CacheMode::Walk;
                 }
+                return Ok(walked);
             }
         }
-        self.last_cache_len = entries.len();
+        if let Some(rs) = self.root_state.get_mut(root_key) {
+            rs.last_cache_len = entries.len();
+        }
         Ok(entries)
     }
 
-    async fn nodes_once(&mut self, pid: u32) -> Result<Vec<Node>> {
-        let (bn, root, at) = self.resolve_app(pid).await?;
-        let entries = self.read_entries(&bn, &root, at).await?;
-        let dirty = self
-            .watch
-            .as_ref()
-            .is_none_or(|(w, _)| w.bounds_dirty.swap(false, Ordering::AcqRel));
-        if dirty
-            || entries.len() != self.cache.len()
-            || !entries.iter().all(|e| self.cache.contains_key(&e.0))
-        {
-            self.cache.values_mut().for_each(|(_, b)| *b = None);
+    async fn nodes_once(&mut self, pids: &[u32]) -> Result<Vec<Node>> {
+        let roots = self.resolve_apps(pids).await?;
+        let mut entries = Vec::new();
+        for (idx, root_key) in roots.iter().enumerate() {
+            match self.read_entries(root_key).await {
+                Ok(mut es) => {
+                    if roots.len() > 1 {
+                        // Disambiguate Application roots if a PID has multiple.
+                        for e in &mut es {
+                            if let Some(first) = e.2.first_mut() {
+                                first.index = Some(idx as u32);
+                            }
+                        }
+                    }
+                    let rem = MAX_NODES.saturating_sub(entries.len());
+                    entries.extend(es.into_iter().take(rem));
+                }
+                Err(e) if roots.len() == 1 || is_bus_dead(&e) => return Err(e),
+                Err(_) => continue,
+            }
         }
         let b = self.conn.connection();
-        let futs = entries
-            .into_iter()
-            .map(|e| hydrate_one(b, &bn, self.cache.get(&e.0).cloned(), e));
+        let futs = entries.into_iter().map(|e| {
+            let cached = self
+                .cache
+                .get(&(e.0.clone(), e.1.clone()))
+                .filter(|(r, ifc, _)| *r == e.3 && *ifc == e.5)
+                .map(|(_, _, a)| a.clone());
+            hydrate_one(b, cached, e)
+        });
         let out: Vec<_> = futures::stream::iter(futs)
             .buffered(64)
             .collect::<Vec<_>>()
@@ -340,8 +431,8 @@ impl A11yState {
         self.cache = HashMap::with_capacity(out.len());
         Ok(out
             .into_iter()
-            .map(|(p, a, b, n)| {
-                self.cache.insert(p, (a, b));
+            .map(|(k, r, ifc, a, n)| {
+                self.cache.insert(k, (r, ifc, a));
                 n
             })
             .collect())
@@ -353,18 +444,15 @@ async fn spawn_watcher() -> Result<(Arc<Watch>, tokio::task::JoinHandle<()>)> {
     let b = ev.connection().clone();
     let (rp, dp) = ("/org/a11y/atspi/registry", "/org/freedesktop/DBus");
     for (e, ifc) in [("object:", "Object"), ("window:", "Window")] {
-        let _ = b
-            .call_method(Some(REG), rp, Some(REG), "RegisterEvent", &(e,))
-            .await;
+        b.call_method(Some(REG), rp, Some(REG), "RegisterEvent", &(e,))
+            .await
+            .with_context(|| format!("RegisterEvent({e})"))?;
         let r = format!("type='signal',interface='org.a11y.atspi.Event.{ifc}'");
-        let _ = b
-            .call_method(Some(DBUS), dp, Some(DBUS), "AddMatch", &(r,))
-            .await;
+        b.call_method(Some(DBUS), dp, Some(DBUS), "AddMatch", &(r,))
+            .await
+            .with_context(|| format!("AddMatch({ifc})"))?;
     }
-    let ws = Arc::new(Watch {
-        bounds_dirty: AtomicBool::new(true),
-        ..Watch::default()
-    });
+    let ws = Arc::new(Watch::default());
     let w = ws.clone();
     let task = tokio::spawn(async move {
         let (_keep, mut s) = (ev, MessageStream::from(&b));
@@ -377,10 +465,6 @@ async fn spawn_watcher() -> Result<(Arc<Watch>, tokio::task::JoinHandle<()>)> {
             {
                 continue;
             }
-            let mem = h.member().map(|m| m.as_str());
-            if win || matches!(mem, Some("BoundsChanged" | "ChildrenChanged")) {
-                w.bounds_dirty.store(true, Ordering::Release);
-            }
             w.dirty.store(true, Ordering::Release);
             w.notify.notify_waiters();
         }
@@ -388,38 +472,125 @@ async fn spawn_watcher() -> Result<(Arc<Watch>, tokio::task::JoinHandle<()>)> {
     Ok((ws, task))
 }
 
-type Raw = (String, Selector, Role, StateSet, InterfaceSet);
+type Raw = (String, String, Selector, Role, StateSet, InterfaceSet);
 type Meta = (String, Role, StateSet, InterfaceSet);
 
+fn is_interactive_role(role: Role) -> bool {
+    matches!(
+        role,
+        Role::Button
+            | Role::ToggleButton
+            | Role::CheckBox
+            | Role::RadioButton
+            | Role::MenuItem
+            | Role::CheckMenuItem
+            | Role::RadioMenuItem
+            | Role::ComboBox
+            | Role::Entry
+            | Role::PasswordText
+            | Role::Link
+            | Role::PageTab
+            | Role::TreeItem
+            | Role::Slider
+            | Role::SpinButton
+    )
+}
+
+fn disambiguate_siblings(segs: &mut [Segment]) {
+    let mut counts: HashMap<(&str, &str), u32> = HashMap::new();
+    for s in segs.iter() {
+        *counts
+            .entry((s.role.as_str(), s.name.as_str()))
+            .or_insert(0) += 1;
+    }
+    let dups: HashSet<(String, String)> = counts
+        .into_iter()
+        .filter(|(_, c)| *c > 1)
+        .map(|((r, n), _)| (r.to_owned(), n.to_owned()))
+        .collect();
+    if dups.is_empty() {
+        return;
+    }
+    let mut next: HashMap<(String, String), u32> = HashMap::new();
+    for s in segs.iter_mut() {
+        let key = (s.role.clone(), s.name.clone());
+        if dups.contains(&key) {
+            let idx = next.entry(key).or_insert(0);
+            s.index = Some(*idx);
+            *idx += 1;
+        }
+    }
+}
+
 fn assemble_bfs(
-    root: &str,
-    by_p: HashMap<String, Meta>,
-    kids: HashMap<String, Vec<String>>,
+    root: NodeKey,
+    by_p: HashMap<NodeKey, Meta>,
+    kids: HashMap<NodeKey, Vec<NodeKey>>,
 ) -> Result<Vec<Raw>> {
-    ensure!(by_p.contains_key(root), "AT-SPI cache missing root {root}");
-    let mut q = VecDeque::from([(root.to_owned(), Vec::new())]);
+    let Some(rm) = by_p.get(&root) else {
+        anyhow::bail!("AT-SPI cache missing root {}", root.1);
+    };
+    ensure!(!rm.2.contains(St::Defunct), "AT-SPI became defunct");
+    let root_seg = Segment {
+        role: format!("{:?}", rm.1),
+        name: rm.0.clone(),
+        index: None,
+    };
+    let mut q = VecDeque::from([(root.clone(), vec![root_seg])]);
     let (mut seen, mut out) = (
         HashSet::with_capacity(by_p.len()),
-        Vec::with_capacity(by_p.len()),
+        Vec::with_capacity(by_p.len().min(MAX_NODES)),
     );
-    while let Some((p, mut sel)) = q.pop_front() {
-        let Some((name, role, states, ifaces)) =
-            seen.insert(p.clone()).then(|| by_p.get(&p)).flatten()
-        else {
+    seen.insert(root);
+    while let Some((key, sel)) = q.pop_front() {
+        if out.len() >= MAX_NODES {
+            break;
+        }
+        let Some((_, role, states, ifaces)) = by_p.get(&key) else {
             continue;
         };
-        ensure!(sel.len() < 64 && out.len() < 4096, "AT-SPI tree limit");
-        ensure!(!states.contains(St::Defunct), "AT-SPI became defunct");
-        sel.push(Segment {
-            role: format!("{role:?}"),
-            name: name.clone(),
-        });
-        if let Some(cs) = kids.get(&p) {
-            q.extend(cs.iter().map(|c| (c.clone(), sel.clone())));
+        if sel.len() > 1 && states.contains(St::Defunct) {
+            continue;
         }
-        out.push((p, sel, *role, *states, *ifaces));
+        if sel.len() < MAX_DEPTH
+            && let Some(cs) = kids.get(&key)
+        {
+            let mut valid = Vec::new();
+            let mut segs = Vec::new();
+            for c in cs {
+                if !seen.insert(c.clone()) {
+                    continue;
+                }
+                let Some((cname, crole, cstates, _)) = by_p.get(c) else {
+                    continue;
+                };
+                if cstates.contains(St::Defunct) {
+                    continue;
+                }
+                valid.push(c.clone());
+                segs.push(Segment {
+                    role: format!("{crole:?}"),
+                    name: cname.clone(),
+                    index: None,
+                });
+            }
+            disambiguate_siblings(&mut segs);
+            for (c, seg) in valid.into_iter().zip(segs) {
+                let mut csel = sel.clone();
+                csel.push(seg);
+                q.push_back((c, csel));
+            }
+        }
+        out.push((key.0, key.1, sel, *role, *states, *ifaces));
     }
     Ok(out)
+}
+
+fn norm_bus<'a>(name: Option<&'a str>, fallback: &'a str) -> String {
+    match name {
+        Some(s) if !s.is_empty() => s.to_owned(),
+        _ => fallback.to_owned(),
+    }
 }
 
 fn build_modern(
@@ -428,20 +599,20 @@ fn build_modern(
     items: Vec<CacheItem>,
 ) -> Result<Vec<Raw>> {
     let mut by_p = HashMap::with_capacity(items.len());
-    let mut raw_k: HashMap<String, Vec<(i32, String)>> = HashMap::new();
-    for it in items
-        .into_iter()
-        .filter(|i| i.object.name_as_str() == Some(bus))
-    {
-        let (p, par) =
-            (it.object.path_as_str().to_owned(), it.parent.path_as_str());
-        if it.parent.name_as_str() == Some(bus) && par != p {
-            raw_k
-                .entry(par.into())
-                .or_default()
-                .push((it.index, p.clone()));
+    let mut raw_k: HashMap<NodeKey, Vec<(i32, NodeKey)>> = HashMap::new();
+    for it in items {
+        let key = (
+            norm_bus(it.object.name_as_str(), bus),
+            it.object.path_as_str().to_owned(),
+        );
+        let par = (
+            norm_bus(it.parent.name_as_str(), bus),
+            it.parent.path_as_str().to_owned(),
+        );
+        if par != key && !par.1.is_empty() {
+            raw_k.entry(par).or_default().push((it.index, key.clone()));
         }
-        by_p.insert(p, (it.short_name, it.role, it.states, it.ifaces));
+        by_p.insert(key, (it.short_name, it.role, it.states, it.ifaces));
     }
     let kids = raw_k
         .into_iter()
@@ -450,7 +621,7 @@ fn build_modern(
             (k, v.into_iter().map(|(_, c)| c).collect())
         })
         .collect();
-    assemble_bfs(root, by_p, kids)
+    assemble_bfs((bus.to_owned(), root.to_owned()), by_p, kids)
 }
 
 fn build_legacy(
@@ -458,33 +629,43 @@ fn build_legacy(
     root: &str,
     items: Vec<LegacyCacheItem>,
 ) -> Result<Vec<Raw>> {
-    let same = |n: Option<&str>| n.is_none_or(|s| s.is_empty() || s == bus);
     let mut by_p = HashMap::with_capacity(items.len());
-    let mut kids: HashMap<String, Vec<String>> = HashMap::new();
-    for it in items.into_iter().filter(|i| same(i.object.name_as_str())) {
-        let (p, par) =
-            (it.object.path_as_str().to_owned(), it.parent.path_as_str());
-        let cs: Vec<String> = it
+    let mut kids: HashMap<NodeKey, Vec<NodeKey>> = HashMap::new();
+    for it in items {
+        let key = (
+            norm_bus(it.object.name_as_str(), bus),
+            it.object.path_as_str().to_owned(),
+        );
+        let par = (
+            norm_bus(it.parent.name_as_str(), bus),
+            it.parent.path_as_str().to_owned(),
+        );
+        let cs: Vec<NodeKey> = it
             .children
             .into_iter()
-            .filter(|c| same(c.name_as_str()))
-            .map(|c| c.path_as_str().to_owned())
-            .filter(|c| c != &p)
+            .map(|c| {
+                (
+                    norm_bus(c.name_as_str(), &key.0),
+                    c.path_as_str().to_owned(),
+                )
+            })
+            .filter(|c| c != &key)
             .collect();
         if !cs.is_empty() {
-            kids.insert(p.clone(), cs);
+            kids.insert(key.clone(), cs);
         }
-        if same(it.parent.name_as_str()) && par != p {
-            let e = kids.entry(par.into()).or_default();
-            if !e.contains(&p) {
-                e.push(p.clone());
+        if par != key && !par.1.is_empty() {
+            let e = kids.entry(par).or_default();
+            if !e.contains(&key) {
+                e.push(key.clone());
             }
         }
-        by_p.insert(p, (it.short_name, it.role, it.states, it.ifaces));
+        by_p.insert(key, (it.short_name, it.role, it.states, it.ifaces));
     }
-    if !by_p.contains_key(root) && kids.contains_key(root) {
+    let root_key = (bus.to_owned(), root.to_owned());
+    if !by_p.contains_key(&root_key) && kids.contains_key(&root_key) {
         by_p.insert(
-            root.to_owned(),
+            root_key.clone(),
             (
                 String::new(),
                 Role::Application,
@@ -493,132 +674,192 @@ fn build_legacy(
             ),
         );
     }
-    assemble_bfs(root, by_p, kids)
+    assemble_bfs(root_key, by_p, kids)
+}
+
+async fn fetch_node_meta(
+    bus: &Connection,
+    d: &str,
+    ps: &str,
+) -> Result<(String, Role, StateSet, InterfaceSet, Vec<NodeKey>)> {
+    let (nv, role, st, ifc, cs): (
+        OwnedValue,
+        Role,
+        StateSet,
+        InterfaceSet,
+        Vec<(String, OwnedObjectPath)>,
+    ) = tokio::try_join!(
+        async {
+            Ok::<_, anyhow::Error>(dbus!(
+                bus,
+                d,
+                ps,
+                PROPS,
+                "Get",
+                &(ACC, "Name")
+            ))
+        },
+        async {
+            Ok::<_, anyhow::Error>(dbus!(bus, d, ps, ACC, "GetRole", &()))
+        },
+        async {
+            Ok::<_, anyhow::Error>(dbus!(bus, d, ps, ACC, "GetState", &()))
+        },
+        async {
+            Ok::<_, anyhow::Error>(dbus!(bus, d, ps, ACC, "GetInterfaces", &()))
+        },
+        async {
+            Ok::<_, anyhow::Error>(dbus!(bus, d, ps, ACC, "GetChildren", &()))
+        },
+    )?;
+    let name = String::try_from(nv).unwrap_or_default();
+    let next: Vec<NodeKey> = cs
+        .into_iter()
+        .filter(|(n, cp)| !n.is_empty() && !(n == d && cp.as_str() == ps))
+        .map(|(n, cp)| (n, cp.as_str().to_owned()))
+        .collect();
+    Ok((name, role, st, ifc, next))
 }
 
 async fn walk_tree(bus: &Connection, d: &str, root: &str) -> Result<Vec<Raw>> {
-    let mut seen = HashSet::from([root.to_owned()]);
-    let mut level = vec![(root.to_owned(), Vec::<Segment>::new())];
-    let mut out = Vec::new();
-    while !level.is_empty() {
-        let futs = level.into_iter().map(|(p, mut sel)| async move {
-            let ps = p.as_str();
-            let (nv, role, st, ifc, cs): (
-                OwnedValue,
-                Role,
-                StateSet,
-                InterfaceSet,
-                Vec<(String, OwnedObjectPath)>,
-            ) = tokio::try_join!(
-                async {
-                    Ok::<_, anyhow::Error>(dbus!(
-                        bus,
-                        d,
-                        ps,
-                        PROPS,
-                        "Get",
-                        &(ACC, "Name")
-                    ))
-                },
-                async {
-                    Ok::<_, anyhow::Error>(dbus!(
-                        bus,
-                        d,
-                        ps,
-                        ACC,
-                        "GetRole",
-                        &()
-                    ))
-                },
-                async {
-                    Ok::<_, anyhow::Error>(dbus!(
-                        bus,
-                        d,
-                        ps,
-                        ACC,
-                        "GetState",
-                        &()
-                    ))
-                },
-                async {
-                    Ok::<_, anyhow::Error>(dbus!(
-                        bus,
-                        d,
-                        ps,
-                        ACC,
-                        "GetInterfaces",
-                        &()
-                    ))
-                },
-                async {
-                    Ok::<_, anyhow::Error>(dbus!(
-                        bus,
-                        d,
-                        ps,
-                        ACC,
-                        "GetChildren",
-                        &()
-                    ))
-                },
-            )?;
-            ensure!(!st.contains(St::Defunct), "AT-SPI became defunct");
-            let name = String::try_from(nv).unwrap_or_default();
-            sel.push(Segment {
-                role: format!("{role:?}"),
-                name,
-            });
-            let next: Vec<String> = cs
-                .into_iter()
-                .filter(|(n, cp)| n == d && cp.as_str() != ps)
-                .map(|(_, cp)| cp.as_str().to_owned())
-                .collect();
-            Ok::<_, anyhow::Error>(((p, sel, role, st, ifc), next))
+    let root_key = (d.to_owned(), root.to_owned());
+    let (rname, rrole, rst, rifc, rnext) =
+        fetch_node_meta(bus, d, root).await?;
+    ensure!(!rst.contains(St::Defunct), "AT-SPI became defunct");
+    let root_sel = vec![Segment {
+        role: format!("{rrole:?}"),
+        name: rname,
+        index: None,
+    }];
+    let mut seen = HashSet::from([root_key.clone()]);
+    let mut out =
+        vec![(root_key.0, root_key.1, root_sel.clone(), rrole, rst, rifc)];
+    // Each group is (parent_selector, child_keys) so sibling disambiguation is
+    // exact per parent even when BFS batches across parents at the same depth.
+    let mut groups: Vec<(Selector, Vec<NodeKey>)> = Vec::new();
+    let first_kids: Vec<NodeKey> = rnext
+        .into_iter()
+        .filter(|c| seen.insert(c.clone()))
+        .collect();
+    if !first_kids.is_empty() {
+        groups.push((root_sel, first_kids));
+    }
+    while !groups.is_empty() && out.len() < MAX_NODES {
+        let mut flat_jobs = Vec::new();
+        let mut group_lens = Vec::with_capacity(groups.len());
+        let mut parent_sels = Vec::with_capacity(groups.len());
+        for (psel, kids) in groups {
+            if psel.len() >= MAX_DEPTH {
+                continue;
+            }
+            group_lens.push(kids.len());
+            parent_sels.push(psel);
+            flat_jobs.extend(kids);
+        }
+        if flat_jobs.is_empty() {
+            break;
+        }
+        let futs = flat_jobs.into_iter().map(|key| async move {
+            let res = fetch_node_meta(bus, &key.0, &key.1).await;
+            (key, res)
         });
-        let rows: Vec<_> = futures::stream::iter(futs)
+        let mut results = futures::stream::iter(futs)
             .buffered(64)
             .collect::<Vec<_>>()
             .await
-            .into_iter()
-            .collect::<Result<_>>()?;
-        level = Vec::new();
-        for (raw, next) in rows {
-            ensure!(raw.1.len() < 64 && out.len() < 4096, "AT-SPI tree limit");
-            for c in next {
-                if seen.insert(c.clone()) {
-                    level.push((c, raw.1.clone()));
+            .into_iter();
+        let mut next_groups = Vec::new();
+        for (psel, len) in parent_sels.into_iter().zip(group_lens) {
+            let mut valid = Vec::new();
+            let mut segs = Vec::new();
+            for _ in 0..len {
+                let Some((key, res)) = results.next() else {
+                    break;
+                };
+                match res {
+                    Ok((name, role, st, ifc, kids)) => {
+                        if st.contains(St::Defunct) {
+                            continue;
+                        }
+                        segs.push(Segment {
+                            role: format!("{role:?}"),
+                            name,
+                            index: None,
+                        });
+                        valid.push((key, role, st, ifc, kids));
+                    }
+                    Err(e) if is_bus_dead(&e) && key.0 == d => return Err(e),
+                    Err(_) => continue,
                 }
             }
-            out.push(raw);
+            disambiguate_siblings(&mut segs);
+            for ((key, role, st, ifc, kids), seg) in valid.into_iter().zip(segs)
+            {
+                if out.len() >= MAX_NODES {
+                    break;
+                }
+                let mut sel = psel.clone();
+                sel.push(seg);
+                if sel.len() < MAX_DEPTH {
+                    let ckids: Vec<NodeKey> = kids
+                        .into_iter()
+                        .filter(|c| seen.insert(c.clone()))
+                        .collect();
+                    if !ckids.is_empty() {
+                        next_groups.push((sel.clone(), ckids));
+                    }
+                }
+                out.push((key.0, key.1, sel, role, st, ifc));
+            }
         }
+        groups = next_groups;
     }
     Ok(out)
 }
 
 async fn hydrate_one(
     bus: &Connection,
-    d: &str,
-    cached: Option<(Vec<String>, Option<[i32; 4]>)>,
-    (p, selector, role, st, ifc): Raw,
-) -> Result<(String, Vec<String>, Option<[i32; 4]>, Node)> {
-    let ps = p.as_str();
-    let (ca, cb) =
-        cached.map_or((None, None), |(a, b)| ((!a.is_empty()).then_some(a), b));
+    cached_actions: Option<Vec<String>>,
+    (d, p, selector, role, st, ifc): Raw,
+) -> Result<(NodeKey, Role, InterfaceSet, Vec<String>, Node)> {
+    let (ds, ps) = (d.as_str(), p.as_str());
+    let ca = cached_actions.filter(|a| !a.is_empty());
     let show = st.contains(St::Visible) && st.contains(St::Showing);
-    let need_b = show && ifc.contains(Ifc::Component);
-    let (ci, ai, ti) = (
+    // Also fetch bounds for offscreen Visible interactive widgets so specs can
+    // tell whether a target sits above or below the viewport and scroll to it.
+    let need_b = ifc.contains(Ifc::Component)
+        && (show || (st.contains(St::Visible) && is_interactive_role(role)));
+    let need_v = show && ifc.contains(Ifc::Value);
+    let (ci, ai, ti, vi) = (
         "org.a11y.atspi.Component",
         "org.a11y.atspi.Action",
         "org.a11y.atspi.Text",
+        "org.a11y.atspi.Value",
     );
-    let (b, a, txt) = tokio::try_join!(
+    let (b, a, txt, val) = tokio::try_join!(
         async {
-            if !need_b || cb.is_some() {
-                return Ok::<_, anyhow::Error>(need_b.then_some(cb).flatten());
+            if !need_b {
+                return Ok::<_, anyhow::Error>(None);
             }
             let arg = (CoordType::Window as u32,);
-            let (x, y, w, h): (i32, i32, i32, i32) =
-                dbus!(bus, d, ps, ci, "GetExtents", &arg);
-            Ok(Some([x, y, w, h]))
+            match bus
+                .call_method(Some(ds), ps, Some(ci), "GetExtents", &arg)
+                .await
+            {
+                Ok(m) => Ok(m
+                    .body()
+                    .deserialize::<(i32, i32, i32, i32)>()
+                    .ok()
+                    .map(|(x, y, w, h)| [x, y, w, h])),
+                Err(e) => {
+                    let err = anyhow::Error::from(e);
+                    if is_bus_dead(&err) {
+                        Err(err)
+                    } else {
+                        Ok(None)
+                    }
+                }
+            }
         },
         async {
             if let Some(a) = ca {
@@ -627,34 +868,128 @@ async fn hydrate_one(
             if !ifc.contains(Ifc::Action) {
                 return Ok(Vec::new());
             }
-            let r: Vec<(String, String, String)> =
-                dbus!(bus, d, ps, ai, "GetActions", &());
-            ensure!(r.len() <= 64, "too many AT-SPI actions");
-            Ok(r.into_iter().map(|(n, _, _)| n).collect())
+            match bus
+                .call_method(Some(ds), ps, Some(ai), "GetActions", &())
+                .await
+            {
+                Ok(m) => {
+                    let r: Vec<(String, String, String)> =
+                        m.body().deserialize().unwrap_or_default();
+                    Ok(r.into_iter()
+                        .take(MAX_ACTIONS)
+                        .map(|(n, _, _)| n)
+                        .collect())
+                }
+                Err(e) => {
+                    let err = anyhow::Error::from(e);
+                    if is_bus_dead(&err) {
+                        Err(err)
+                    } else {
+                        Ok(Vec::new())
+                    }
+                }
+            }
         },
         async {
             if !(show && ifc.contains(Ifc::Text) && role != Role::PasswordText)
             {
                 return Ok::<_, anyhow::Error>(None);
             }
-            let t: String = dbus!(bus, d, ps, ti, "GetText", &(0i32, -1i32));
-            ensure!(t.chars().count() <= 4096, "text > 4096 chars");
-            Ok(Some(t))
+            match bus
+                .call_method(
+                    Some(ds),
+                    ps,
+                    Some(ti),
+                    "GetText",
+                    &(0i32, MAX_TEXT_CHARS as i32),
+                )
+                .await
+            {
+                Ok(m) => Ok(m.body().deserialize::<String>().ok().map(|t| {
+                    if t.chars().count() > MAX_TEXT_CHARS {
+                        t.chars().take(MAX_TEXT_CHARS).collect()
+                    } else {
+                        t
+                    }
+                })),
+                Err(e) => {
+                    let err = anyhow::Error::from(e);
+                    if is_bus_dead(&err) {
+                        Err(err)
+                    } else {
+                        Ok(None)
+                    }
+                }
+            }
+        },
+        async {
+            if !need_v {
+                return Ok::<_, anyhow::Error>(None);
+            }
+            match bus
+                .call_method(
+                    Some(ds),
+                    ps,
+                    Some(PROPS),
+                    "Get",
+                    &(vi, "CurrentValue"),
+                )
+                .await
+            {
+                Ok(m) => Ok(m
+                    .body()
+                    .deserialize::<OwnedValue>()
+                    .ok()
+                    .and_then(|v| f64::try_from(v).ok())
+                    .filter(|v| v.is_finite())),
+                Err(e) => {
+                    let err = anyhow::Error::from(e);
+                    if is_bus_dead(&err) {
+                        Err(err)
+                    } else {
+                        Ok(None)
+                    }
+                }
+            }
         },
     )?;
+    let checked = (st.contains(St::Checkable)
+        || st.contains(St::Checked)
+        || matches!(
+            role,
+            Role::CheckBox
+                | Role::CheckMenuItem
+                | Role::RadioButton
+                | Role::RadioMenuItem
+        ))
+    .then(|| st.contains(St::Checked));
+    let expanded = (st.contains(St::Expandable) || st.contains(St::Expanded))
+        .then(|| st.contains(St::Expanded));
+    let pressed = (st.contains(St::Pressed) || role == Role::ToggleButton)
+        .then(|| st.contains(St::Pressed));
     let node = Node {
         selector,
         enabled: st.contains(St::Sensitive),
         showing: show,
         focused: st.contains(St::Focused),
         selected: st.contains(St::Selected),
-        editable: st.contains(St::Editable) && ifc.contains(Ifc::EditableText),
+        editable: st.contains(St::Editable) || ifc.contains(Ifc::EditableText),
+        checked,
+        expanded,
+        pressed,
         actions: a.clone(),
         window_bounds: b,
         text: txt,
+        value: val,
         active: st.contains(St::Active),
     };
-    Ok((p, a, b, node))
+    Ok(((d, p), role, ifc, a, node))
+}
+
+fn is_bus_dead(err: &anyhow::Error) -> bool {
+    const K: &[&str] = &["ServiceUnknown", "NameHasNoOwner"];
+    err.chain()
+        .any(|c| K.iter().any(|k| c.to_string().contains(k)))
 }
 
 fn is_stale(err: &anyhow::Error) -> bool {
@@ -668,4 +1003,74 @@ fn is_stale(err: &anyhow::Error) -> bool {
     ];
     err.chain()
         .any(|c| K.iter().any(|k| c.to_string().contains(k)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disambiguates_only_duplicate_siblings() {
+        let mut segs = vec![
+            Segment {
+                role: "Button".into(),
+                name: "Save".into(),
+                index: None,
+            },
+            Segment {
+                role: "Button".into(),
+                name: "Delete".into(),
+                index: None,
+            },
+            Segment {
+                role: "Button".into(),
+                name: "Delete".into(),
+                index: None,
+            },
+        ];
+        disambiguate_siblings(&mut segs);
+        assert_eq!(segs[0].index, None);
+        assert_eq!(segs[1].index, Some(0));
+        assert_eq!(segs[2].index, Some(1));
+    }
+
+    #[test]
+    fn assemble_bfs_prunes_defunct_descendants_and_limits() {
+        let root = ("bus".to_owned(), "/root".to_owned());
+        let ok_child = ("bus".to_owned(), "/ok".to_owned());
+        let bad_child = ("bus".to_owned(), "/defunct".to_owned());
+        let mut by_p = HashMap::new();
+        by_p.insert(
+            root.clone(),
+            (
+                "App".into(),
+                Role::Application,
+                StateSet::empty(),
+                InterfaceSet::empty(),
+            ),
+        );
+        by_p.insert(
+            ok_child.clone(),
+            (
+                "Ok".into(),
+                Role::Button,
+                StateSet::empty(),
+                InterfaceSet::empty(),
+            ),
+        );
+        by_p.insert(
+            bad_child.clone(),
+            (
+                "Gone".into(),
+                Role::Button,
+                StateSet::new(St::Defunct),
+                InterfaceSet::empty(),
+            ),
+        );
+        let mut kids = HashMap::new();
+        kids.insert(root.clone(), vec![ok_child, bad_child]);
+        let out = assemble_bfs(root, by_p, kids).unwrap();
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[1].2.last().unwrap().name, "Ok");
+    }
 }

@@ -3,7 +3,8 @@ import type { JSON } from "@antithesishq/bombadil";
 
 export { actions } from "@antithesishq/bombadil/external";
 
-export type Selector = { role: string; name: string }[];
+export type Segment = { role: string; name: string; index?: number };
+export type Selector = Segment[];
 export type MouseButton = "left" | "right" | "middle";
 export type Key =
   | "Escape" | "Tab" | "Enter" | "Space" | "Backspace" | "Delete"
@@ -33,6 +34,9 @@ export type Node = {
   focused: boolean;
   selected: boolean;
   editable: boolean;
+  checked?: boolean;
+  expanded?: boolean;
+  pressed?: boolean;
   actions: string[];
   windowBounds: [number, number, number, number] | null;
   text: string | null;
