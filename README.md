@@ -19,6 +19,7 @@ mdBook installed, run `mdbook build` or `mdbook serve --open` to read locally.
 | [macOS](drivers/macos/) | Black-box Accessibility driver for macOS apps | Swift / macOS |
 | [iOS](drivers/ios/) | Black-box XCTest automation through a separate WebDriverAgent runner | Swift / Xcode |
 | [Rune](drivers/rune/) | Opt-in grey-box Rune runtime, input and offscreen rendering | Rust / Rune |
+| [Effect UI](drivers/effect-ui/) | Headless grey-box `effect/ui` driver over `HtmlPlay`, `TestHost`, and `Inspector` | TypeScript / Node.js |
 | [Linux](drivers/linux/) | Black-box AT-SPI / Hyprland input, journals and disposable-VM control | Rust / Linux |
 
 For an optional Nix environment, enter a shell from the repository root with
