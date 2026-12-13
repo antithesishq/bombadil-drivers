@@ -46,6 +46,19 @@ data class StateResult(
 
 class ScreenshotBlob(val mediaType: String, val bytes: ByteArray)
 
+internal fun isValidScreenshotBlob(blob: ScreenshotBlob): Boolean {
+    val b = blob.bytes
+    if (b.isEmpty()) return false
+    return when (blob.mediaType) {
+        "image/png" -> b.size >= 8 &&
+            b[0] == 0x89.toByte() && b[1] == 0x50.toByte() && b[2] == 0x4E.toByte() && b[3] == 0x47.toByte() &&
+            b[4] == 0x0D.toByte() && b[5] == 0x0A.toByte() && b[6] == 0x1A.toByte() && b[7] == 0x0A.toByte()
+        "image/jpeg" -> b.size >= 3 &&
+            b[0] == 0xFF.toByte() && b[1] == 0xD8.toByte() && b[2] == 0xFF.toByte()
+        else -> true
+    }
+}
+
 interface BombadilDriver {
     val name: String
     val stallTimeoutMs: Long? get() = null
@@ -90,7 +103,8 @@ fun runDriver(
         lastTimestampUs = maxOf(lastTimestampUs, result.timestampUs)
         // Serialize state JSON before awaiting the screenshot so host work overlaps capture.
         val stateJson = result.state.toString()
-        val screenshot = driver.screenshot() ?: driver.screenshotPng()?.let { ScreenshotBlob("image/png", it) }
+        val screenshot = (driver.screenshot() ?: driver.screenshotPng()?.let { ScreenshotBlob("image/png", it) })
+            ?.takeIf(::isValidScreenshotBlob)
         val line = buildString(stateJson.length + 160) {
             append("{\"type\":\"state\",\"state\":").append(stateJson)
             append(",\"settled\":").append(result.settled)

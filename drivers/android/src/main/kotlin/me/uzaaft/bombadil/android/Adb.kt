@@ -19,7 +19,9 @@ import java.nio.channels.FileLock
 import java.nio.file.StandardOpenOption
 import java.security.MessageDigest
 import java.util.Objects
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 internal fun sha256Hex(bytes: ByteArray): String =
     MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
@@ -54,7 +56,7 @@ class Adb(
     ).none { System.getenv(it) != null }) InetSocketAddress("127.0.0.1", 5037) else null,
 ) {
     @Volatile private var cancelled = false
-    private var current: Process? = null
+    private val activeProcesses = mutableSetOf<Process>()
     private var capture: Socket? = null
 
     fun run(vararg args: String, timeoutSeconds: Long = 60): String =
@@ -64,22 +66,37 @@ class Adb(
         val command = listOf(adb, "-s", serial) + args
         val process = synchronized(this) {
             check(!cancelled) { "cancelled" }
-            ProcessBuilder(command).redirectError(ProcessBuilder.Redirect.PIPE).start().also { current = it }
+            ProcessBuilder(command).redirectError(ProcessBuilder.Redirect.PIPE).start().also { activeProcesses += it }
         }
         process.outputStream.close()
         val stderr = StringBuilder()
-        val stderrReader = Thread { stderr.append(process.errorStream.bufferedReader().readText()) }.apply { start() }
+        val stderrReader = Thread { stderr.append(process.errorStream.bufferedReader().readText()) }.apply { isDaemon = true; start() }
+        val timedOut = AtomicBoolean(false)
+        val killer = timeoutScheduler.schedule({
+            if (process.isAlive) {
+                timedOut.set(true)
+                process.destroyForcibly()
+            }
+        }, timeoutSeconds.coerceAtLeast(1L), TimeUnit.SECONDS)
         val stdout: T
         try {
-            stdout = process.inputStream.use { input ->
-                consume(input).also { input.transferTo(OutputStream.nullOutputStream()) }
+            stdout = try {
+                process.inputStream.use { input ->
+                    consume(input).also { input.transferTo(OutputStream.nullOutputStream()) }
+                }
+            } catch (e: Exception) {
+                if (timedOut.get()) error("timed out after ${timeoutSeconds}s: ${command.joinToString(" ")}")
+                if (cancelled) error("cancelled")
+                throw e
             }
-            check(process.waitFor(timeoutSeconds, TimeUnit.SECONDS)) {
+            check(process.waitFor(timeoutSeconds, TimeUnit.SECONDS) && !timedOut.get()) {
                 "timed out after ${timeoutSeconds}s: ${command.joinToString(" ")}"
             }
         } finally {
+            killer.cancel(false)
             if (process.isAlive) process.destroyForcibly()
-            stderrReader.join()
+            synchronized(this) { activeProcesses.remove(process) }
+            stderrReader.join(5_000)
         }
         check(!cancelled) { "cancelled" }
         check(process.exitValue() == 0) {
@@ -142,7 +159,7 @@ class Adb(
 
     @Synchronized fun cancel() {
         cancelled = true
-        current?.destroyForcibly()
+        activeProcesses.toList().forEach { runCatching { it.destroyForcibly() } }
         capture?.close()
     }
 
@@ -161,7 +178,11 @@ class Adb(
     internal fun forwardAbstract(socketName: String, timeoutSeconds: Long = 5): Pair<Int, Boolean> {
         val existing = run("forward", "--list", timeoutSeconds = timeoutSeconds).lines()
             .map { it.trim().split(Regex("\\s+")) }
-            .firstOrNull { it.size == 3 && it[0] == serial && it[2] == "localabstract:$socketName" }
+            .firstOrNull {
+                it.size == 3 && it[0] == serial && it[1].startsWith("tcp:") &&
+                    it[1].removePrefix("tcp:").toIntOrNull() != null &&
+                    it[2] == "localabstract:$socketName"
+            }
         return if (existing != null) existing[1].removePrefix("tcp:").toInt() to false
         else run("forward", "tcp:0", "localabstract:$socketName", timeoutSeconds = timeoutSeconds).trim().toInt() to true
     }
@@ -194,7 +215,8 @@ class Adb(
         fun claim(serials: List<String>): Adb {
             val directory = File(System.getProperty("java.io.tmpdir"), "bombadil-adb-locks").apply { mkdirs() }
             for (serial in serials) {
-                val channel = FileChannel.open(File(directory, serial).toPath(), StandardOpenOption.CREATE, StandardOpenOption.WRITE)
+                val safeName = serial.replace(Regex("[^A-Za-z0-9._-]"), "_")
+                val channel = FileChannel.open(File(directory, safeName).toPath(), StandardOpenOption.CREATE, StandardOpenOption.WRITE)
                 val lock = channel.tryLock()
                 if (lock != null) {
                     heldLocks += lock
@@ -206,6 +228,9 @@ class Adb(
         }
 
         private val heldLocks = mutableListOf<FileLock>()
+        private val timeoutScheduler = Executors.newSingleThreadScheduledExecutor { r ->
+            Thread(r, "bombadil-adb-timeout").apply { isDaemon = true }
+        }
     }
 }
 

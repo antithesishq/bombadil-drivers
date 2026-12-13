@@ -267,4 +267,25 @@ class DriverTest {
         assertFailsWith<IllegalArgumentException> { CoverageDelta(edges = listOf(-1L)) }
         assertFailsWith<IllegalArgumentException> { CoverageDelta(blocks = listOf(CoverageDelta.MAX_U32 + 1L)) }
     }
+
+    @Test
+    fun omitsEmptyOrCorruptedScreenshotBlobs() {
+        var step = 0
+        val driver = object : BombadilDriver by FakeDriver() {
+            override fun screenshot(): ScreenshotBlob? = when (step++) {
+                0 -> ScreenshotBlob("image/png", ByteArray(0))
+                1 -> ScreenshotBlob("image/png", "not-a-png".toByteArray())
+                else -> ScreenshotBlob("image/jpeg", byteArrayOf(0x00, 0x01, 0x02))
+            }
+        }
+        val output = mutableListOf<String>()
+        session(
+            driver,
+            listOf("""{"type":"apply_action","action":"A"}""", """{"type":"apply_action","action":"B"}"""),
+            output,
+        )
+        val states = output.drop(1).map { Json.parseToJsonElement(it).jsonObject }
+        assertEquals(3, states.size)
+        assertTrue(states.all { "blobs" !in it })
+    }
 }

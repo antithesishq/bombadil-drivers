@@ -571,16 +571,32 @@ class AdbAppDriver(
     override fun screenshot(): ScreenshotBlob? {
         if (!screenshots) return null
         if (reuseLastScreenshot) { reuseLastScreenshot = false; lastScreenshot?.let { return it } }
-        val blob = if (screenshotFormat == ScreenshotFormat.JPEG) {
-            helper.screenshotJpeg(lastStepUsedHelperPrefetch)?.let { ScreenshotBlob(ScreenshotFormat.JPEG.mediaType, it) }
-                ?: screenshotPng()?.let { ScreenshotBlob(ScreenshotFormat.PNG.mediaType, it) }
-        } else screenshotPng()?.let { ScreenshotBlob(ScreenshotFormat.PNG.mediaType, it) }
+        val blob = runCatching {
+            if (screenshotFormat == ScreenshotFormat.JPEG) {
+                helper.screenshotJpeg(lastStepUsedHelperPrefetch)?.let { ScreenshotBlob(ScreenshotFormat.JPEG.mediaType, it) }
+                    ?: screenshotPng()?.let { ScreenshotBlob(ScreenshotFormat.PNG.mediaType, it) }
+            } else screenshotPng()?.let { ScreenshotBlob(ScreenshotFormat.PNG.mediaType, it) }
+        }.getOrElse { e ->
+            if (e is IllegalStateException && e.message == "cancelled") throw e
+            log("screenshot capture failed: ${e.message}")
+            null
+        }
         lastScreenshot = blob
         return blob
     }
 
-    override fun screenshotPng(): ByteArray? = if (!screenshots) null else
-        helper.screenshotPng() ?: adb.screencap(consume = ::screencapPng) ?: adb.screencap(png = true) { it.readBytes() }
+    override fun screenshotPng(): ByteArray? {
+        if (!screenshots) return null
+        val png = helper.screenshotPng()
+            ?: adb.screencap(consume = ::screencapPng)
+            ?: adb.screencap(png = true) { it.readBytes() }
+        return png.takeIf(::isValidPngBytes)
+    }
+
+    private fun isValidPngBytes(bytes: ByteArray): Boolean =
+        bytes.size >= 8 &&
+            bytes[0] == 0x89.toByte() && bytes[1] == 0x50.toByte() && bytes[2] == 0x4E.toByte() && bytes[3] == 0x47.toByte() &&
+            bytes[4] == 0x0D.toByte() && bytes[5] == 0x0A.toByte() && bytes[6] == 0x1A.toByte() && bytes[7] == 0x0A.toByte()
 
     override fun cancel() {
         helper.cancel(); controller?.cancel(); oracle?.cancel(); jvmtiMonitor?.cancel(); adb.cancel()

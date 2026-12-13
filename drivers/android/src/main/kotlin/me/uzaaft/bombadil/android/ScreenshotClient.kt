@@ -60,7 +60,7 @@ internal class HelperScreenshotClient(private val forwardPort: () -> Int) : Auto
                 REPLY_JPEG -> {
                     val length = if (readFully(stream, lenBuf, 4)) ByteBuffer.wrap(lenBuf).order(ByteOrder.LITTLE_ENDIAN).int else -1
                     val jpeg = if (length in 1..MAX_JPEG_BYTES) ByteArray(length) else null
-                    if (jpeg == null || !readFully(stream, jpeg, length)) { closeSocket(); null }
+                    if (jpeg == null || !readFully(stream, jpeg, length) || !isValidJpeg(jpeg)) { closeSocket(); null }
                     else { check(!cancelled) { "cancelled" }; lastPng = null; jpeg }
                 }
                 else -> { closeSocket(); null }
@@ -88,6 +88,7 @@ internal class HelperScreenshotClient(private val forwardPort: () -> Int) : Auto
 
     override fun close() {
         closeSocket()
+        port = null
         pngEncoder?.close(); pngEncoder = null
     }
 
@@ -137,6 +138,7 @@ internal class HelperScreenshotClient(private val forwardPort: () -> Int) : Auto
             return stream to out
         } catch (e: IOException) {
             closeSocket()
+            port = null
             throw e
         }
     }
@@ -154,5 +156,8 @@ internal class HelperScreenshotClient(private val forwardPort: () -> Int) : Auto
         const val REQ_RAW = 1; const val REQ_JPEG = 2; const val REQ_JPEG_PREFETCHED = 3
         const val REPLY_UNSUPPORTED = 0; const val REPLY_UNCHANGED = 1; const val REPLY_RAW = 2; const val REPLY_JPEG = 3
         val RETRY = ByteArray(0)
+
+        fun isValidJpeg(bytes: ByteArray): Boolean =
+            bytes.size >= 3 && bytes[0] == 0xFF.toByte() && bytes[1] == 0xD8.toByte() && bytes[2] == 0xFF.toByte()
     }
 }

@@ -11,7 +11,7 @@ class AndroidHelper(adb: Adb) : DeviceSocket(adb, SOCKET) {
     private val screenshots = HelperScreenshotClient { forward("$SOCKET-screenshot") }
     private val wakeLock = Any()
     private var wakePort: Int? = null
-    private var wakeSocket: Socket? = null
+    @Volatile private var wakeSocket: Socket? = null
 
     /** Sends a 1-byte wake signal to `@bombadil-helper-wake` to interrupt an in-flight `next()`. */
     fun wake() {
@@ -40,8 +40,9 @@ class AndroidHelper(adb: Adb) : DeviceSocket(adb, SOCKET) {
     }
 
     private fun closeWakeSocket() {
-        runCatching { wakeSocket?.close() }
+        val open = wakeSocket
         wakeSocket = null
+        runCatching { open?.close() }
     }
 
     fun beginScreenshotJpeg(usePrefetch: Boolean = false) {
@@ -59,7 +60,8 @@ class AndroidHelper(adb: Adb) : DeviceSocket(adb, SOCKET) {
     }
 
     override fun cancel() {
-        runCatching { wakeSocket?.close() }
+        val open = wakeSocket
+        runCatching { open?.close() }
         screenshots.cancel()
         super.cancel()
     }

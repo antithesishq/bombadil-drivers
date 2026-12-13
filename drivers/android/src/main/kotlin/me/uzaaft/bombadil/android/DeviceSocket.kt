@@ -11,9 +11,9 @@ import java.net.Socket
 
 /** Line-delimited JSON RPC client over an `adb forward`ed abstract device socket. */
 open class DeviceSocket(protected val adb: Adb, private val socketName: String) {
-    private var socket: Socket? = null
-    private var reader: BufferedReader? = null
-    private var writer: Writer? = null
+    @Volatile private var socket: Socket? = null
+    @Volatile private var reader: BufferedReader? = null
+    @Volatile private var writer: Writer? = null
 
     @Volatile private var cancelled = false
 
@@ -25,9 +25,10 @@ open class DeviceSocket(protected val adb: Adb, private val socketName: String) 
     fun request(request: JsonObject): JsonObject {
         check(!cancelled) { "cancelled" }
         val w = writer ?: error("not connected to $socketName")
+        val r = reader ?: error("not connected to $socketName")
         w.write(request.toString() + "\n")
         w.flush()
-        val line = reader!!.readLine() ?: run {
+        val line = r.readLine() ?: run {
             close()
             error("$socketName closed the connection")
         }
@@ -58,8 +59,9 @@ open class DeviceSocket(protected val adb: Adb, private val socketName: String) 
     }
 
     open fun close() {
-        runCatching { socket?.close() }
+        val open = socket
         socket = null; reader = null; writer = null
+        runCatching { open?.close() }
     }
 
     protected fun open(port: Int): Boolean {
