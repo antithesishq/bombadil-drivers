@@ -216,9 +216,11 @@ class Helper : Instrumentation() {
             }
             if (signal != null) {
                 waitedAt = System.nanoTime()
-                speculative?.commit(if (!windowChanged && newTop == null && frames > 0) maxOf(lastFrame, if (lastEvent > since) lastEvent else 0) else null)
                 tree = tree()
-                if (tree.startsWith("{\"package\":\"") || System.nanoTime() >= windowDeadline) break
+                if (tree.startsWith("{\"package\":\"") || System.nanoTime() >= windowDeadline) {
+                    speculative?.commit(if (!windowChanged && newTop == null && frames > 0) maxOf(lastFrame, if (lastEvent > since) lastEvent else 0) else null)
+                    break
+                }
                 speculative?.discard(); retries++; until = now + refreshNanos; waitDeadline = windowDeadline
             }
             idleLock.withLock {
@@ -287,21 +289,21 @@ class Helper : Instrumentation() {
                 request.getLong("foreignGapMs"), request.getLong("drainMaxMs"), request.getString("appPackage"),
                 request.optBoolean("prefetchJpeg"), request.optBoolean("blockedIntent"),
             )
-            "click" -> done(response, act(request, AccessibilityNodeInfo.ACTION_CLICK, false))
-            "longClick" -> done(response, act(request, AccessibilityNodeInfo.ACTION_LONG_CLICK, true))
-            "setText" -> done(response, setText(request))
-            "scroll" -> done(response, scroll(request))
-            "tap" -> {
+            "click" -> done(response, catchInputRefused { act(request, AccessibilityNodeInfo.ACTION_CLICK, false) })
+            "longClick" -> done(response, catchInputRefused { act(request, AccessibilityNodeInfo.ACTION_LONG_CLICK, true) })
+            "setText" -> done(response, catchInputRefused { setText(request) })
+            "scroll" -> done(response, catchInputRefused { scroll(request) })
+            "tap" -> done(response, catchInputRefused {
                 tap(request.getInt("x"), request.getInt("y"), request.optBoolean("longPress", false))
-                done(response, "input")
-            }
-            "swipe" -> {
+                "input"
+            })
+            "swipe" -> done(response, catchInputRefused {
                 swipe(
                     request.getInt("x1"), request.getInt("y1"), request.getInt("x2"), request.getInt("y2"),
                     request.optLong("durationMs", 300L), request.optLong("holdMs", 0L),
                 )
-                done(response, "input")
-            }
+                "input"
+            })
             "global" -> {
                 val action = when (request.getString("action")) {
                     "back" -> AccessibilityService.GLOBAL_ACTION_BACK
@@ -310,11 +312,11 @@ class Helper : Instrumentation() {
                 }
                 done(response, if (ui.performGlobalAction(action)) "action" else null)
             }
-            "key" -> {
+            "key" -> done(response, catchInputRefused {
                 injectKey(request.getInt("code"), request.optInt("metaState", 0))
-                done(response, "input")
-            }
-            "enter" -> done(response, enter(request))
+                "input"
+            })
+            "enter" -> done(response, catchInputRefused { enter(request) })
             "setProgress" -> done(response, setProgress(request))
             else -> throw IllegalArgumentException("unknown command $command")
         }
@@ -354,6 +356,7 @@ class Helper : Instrumentation() {
         val windows = ArrayList<Tree.Window>()
         val modalAppBounds = ArrayList<Rect>()
         var activePackage: String? = null; var activeTitle: String? = null
+        var focusedPackage: String? = null; var focusedTitle: String? = null
         for (info in infos) {
             val r = Rect().also { info.getBoundsInScreen(it) }
             if (isSystemBarWindow(info, r, displayW, displayH)) continue
@@ -389,19 +392,46 @@ class Helper : Instrumentation() {
                 modalAppBounds.add(r)
             }
             if (info.isActive) { activePackage = window.packageName; activeTitle = window.title }
+            if (info.isFocused && focusedPackage == null) { focusedPackage = window.packageName; focusedTitle = window.title }
         }
         nodes = Tree.build(windows)
-        return Tree.json(activePackage, activity, activeTitle, windows)
+        return Tree.json(activePackage ?: focusedPackage, activity, activeTitle ?: focusedTitle, windows)
     }
 
     private fun find(request: JSONObject): AccessibilityNodeInfo? =
         (nodes[request.optString("node")]?.handle as? AccessibilityNodeInfo)?.takeIf { it.refresh() }
 
+    private class InputRefusedException(msg: String) : RuntimeException(msg)
+
+    private inline fun catchInputRefused(block: () -> String?): String? =
+        try { block() } catch (_: InputRefusedException) { "!input refused" }
+
+    /** Clips [node]'s screen bounds against its window and any visible IME window. Returns null if obscured by IME. */
+    private fun visibleTapRect(node: AccessibilityNodeInfo): Pair<Rect, Boolean> {
+        val r = Rect().also { node.getBoundsInScreen(it) }
+        if (r.isEmpty) return r to false
+        node.window?.let { win ->
+            val winRect = Rect().also { win.getBoundsInScreen(it) }
+            if (!winRect.isEmpty && !r.intersect(winRect)) return Rect() to false
+        }
+        for (w in ui.windows) {
+            if (w.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD) {
+                val imeRect = Rect().also { w.getBoundsInScreen(it) }
+                if (!imeRect.isEmpty && imeRect.top < r.bottom) {
+                    if (imeRect.top <= r.top) return Rect() to true
+                    r.bottom = imeRect.top
+                }
+            }
+        }
+        return r to false
+    }
+
     private fun act(request: JSONObject, action: Int, longPress: Boolean): String {
         val node = find(request) ?: return "!no such node"
         if (!node.isEnabled) return "!disabled"
         if (node.actionList.contains(AccessibilityAction(action, null)) && node.performAction(action)) return "action"
-        val r = Rect().also { node.getBoundsInScreen(it) }
+        val (r, obscuredByIme) = visibleTapRect(node)
+        if (obscuredByIme) return "!obscured by ime"
         if (r.isEmpty) return "!node has no area"
         tap(r.centerX(), r.centerY(), longPress)
         return "input"
@@ -420,18 +450,26 @@ class Helper : Instrumentation() {
             cls.contains("EditText") || cls.contains("WebView")
         if (!looksEditable) return "!no editable node"
 
+        val supportsActionSetText = node.isEditable || AccessibilityAction.ACTION_SET_TEXT in node.actionList
+        // Pre-validate key-mapping when ACTION_SET_TEXT isn't available so we never mutate focus/text before returning not_applied.
+        val keyEvents: Array<KeyEvent>? = if (!supportsActionSetText && inputText.isNotEmpty()) {
+            KeyCharacterMap.load(KeyCharacterMap.VIRTUAL_KEYBOARD).getEvents(inputText.toCharArray())
+                ?: return "!could not map text to keys"
+        } else null
+
         if (!node.isFocused) {
             val focused = node.performAction(AccessibilityNodeInfo.ACTION_FOCUS) ||
                 node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
             if (!focused) {
-                val r = Rect().also { node.getBoundsInScreen(it) }
+                val (r, obscuredByIme) = visibleTapRect(node)
+                if (obscuredByIme) return "!obscured by ime"
                 if (!r.isEmpty) tap(r.centerX(), r.centerY(), false)
             }
             node.refresh()
         }
 
         val effectiveReplace = request.optBoolean("replace", false) || node.isPassword
-        if (node.isEditable || AccessibilityAction.ACTION_SET_TEXT in node.actionList) {
+        if (supportsActionSetText) {
             val current = if (node.isShowingHintText) "" else node.text?.toString() ?: ""
             val text = if (effectiveReplace) inputText else current + inputText
             val args = Bundle().apply { putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text) }
@@ -439,18 +477,21 @@ class Helper : Instrumentation() {
         }
 
         // Fallback for custom/WebView inputs where ACTION_SET_TEXT is unsupported or fails.
+        val eventsToInject = if (inputText.isNotEmpty()) {
+            keyEvents ?: KeyCharacterMap.load(KeyCharacterMap.VIRTUAL_KEYBOARD).getEvents(inputText.toCharArray())
+                ?: return "!could not map text to keys"
+        } else null
         if (!node.isFocused) {
-            val r = Rect().also { node.getBoundsInScreen(it) }
+            val (r, obscuredByIme) = visibleTapRect(node)
+            if (obscuredByIme) return "!obscured by ime"
             if (!r.isEmpty) tap(r.centerX(), r.centerY(), false)
         }
         if (effectiveReplace) {
             injectKey(KeyEvent.KEYCODE_A, KeyEvent.META_CTRL_ON or KeyEvent.META_CTRL_LEFT_ON)
             injectKey(KeyEvent.KEYCODE_DEL, 0)
         }
-        if (inputText.isNotEmpty()) {
-            val kcm = KeyCharacterMap.load(KeyCharacterMap.VIRTUAL_KEYBOARD)
-            val events = kcm.getEvents(inputText.toCharArray()) ?: return "!could not map text to keys"
-            for (ev in events) inject(ev)
+        if (eventsToInject != null) {
+            for (ev in eventsToInject) inject(ev)
         }
         return "input"
     }
@@ -458,6 +499,10 @@ class Helper : Instrumentation() {
     private fun enter(request: JSONObject): String {
         val hasNode = request.has("node") && !request.isNull("node") && request.optString("node").isNotEmpty()
         val node = if (hasNode) find(request) else ui.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+        if (hasNode) {
+            if (node == null) return "!no such node"
+            if (!node.isEnabled) return "!disabled"
+        }
         if (node != null && node.isEnabled &&
             (AccessibilityAction.ACTION_IME_ENTER in node.actionList || node.isEditable) &&
             node.performAction(AccessibilityAction.ACTION_IME_ENTER.id)
@@ -512,7 +557,8 @@ class Helper : Instrumentation() {
         for (w in currentWindows) {
             if (w.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD) {
                 val imeRect = Rect().also { w.getBoundsInScreen(it) }
-                if (!imeRect.isEmpty && imeRect.top > r.top && imeRect.top < r.bottom) {
+                if (!imeRect.isEmpty && imeRect.top < r.bottom) {
+                    if (imeRect.top <= r.top) return "!obscured by ime"
                     r.bottom = imeRect.top
                 }
             }
@@ -532,23 +578,23 @@ class Helper : Instrumentation() {
 
     private fun injectKey(code: Int, metaState: Int) {
         val now = SystemClock.uptimeMillis()
-        inject(KeyEvent(now, now, KeyEvent.ACTION_DOWN, code, 0, metaState, KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0, InputDevice.SOURCE_KEYBOARD))
+        inject(KeyEvent(now, now, KeyEvent.ACTION_DOWN, code, 0, metaState, KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0, InputDevice.SOURCE_KEYBOARD), initial = true)
         inject(KeyEvent(now, now, KeyEvent.ACTION_UP, code, 0, metaState, KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0, InputDevice.SOURCE_KEYBOARD))
     }
 
     private fun tap(x: Int, y: Int, longPress: Boolean) {
         val down = SystemClock.uptimeMillis()
-        injectMotion(down, down, MotionEvent.ACTION_DOWN, x, y)
+        injectMotion(down, down, MotionEvent.ACTION_DOWN, x, y, initial = true)
         val up = down + if (longPress) 1000L else 60L
         sleepUntil(up)
         injectMotion(down, up, MotionEvent.ACTION_UP, x, y)
     }
 
     private fun swipe(x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Long, holdMs: Long = 0L) {
-        val dur = durationMs.coerceAtLeast(10L)
-        val hold = holdMs.coerceAtLeast(0L)
+        val dur = durationMs.coerceIn(50L, 5_000L)
+        val hold = holdMs.coerceIn(0L, 2_000L)
         val down = SystemClock.uptimeMillis()
-        injectMotion(down, down, MotionEvent.ACTION_DOWN, x1, y1)
+        injectMotion(down, down, MotionEvent.ACTION_DOWN, x1, y1, initial = true)
         val steps = maxOf(1, (dur / 10L).toInt())
         for (i in 1..steps) {
             val t = down + dur * i / steps; sleepUntil(t)
@@ -566,7 +612,7 @@ class Helper : Instrumentation() {
         injectMotion(down, end + hold, MotionEvent.ACTION_UP, x2, y2)
     }
 
-    private fun injectMotion(down: Long, time: Long, action: Int, x: Int, y: Int) {
+    private fun injectMotion(down: Long, time: Long, action: Int, x: Int, y: Int, initial: Boolean = false) {
         val props = arrayOf(MotionEvent.PointerProperties().apply {
             id = 0
             toolType = MotionEvent.TOOL_TYPE_FINGER
@@ -582,13 +628,18 @@ class Helper : Instrumentation() {
             0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0,
         )
         try {
-            inject(ev)
+            inject(ev, initial = initial)
         } finally {
             ev.recycle()
         }
     }
 
-    private fun inject(event: InputEvent) = check(ui.injectInputEvent(event, true)) { "could not inject $event" }
+    private fun inject(event: InputEvent, initial: Boolean = false) {
+        if (!ui.injectInputEvent(event, true)) {
+            if (initial) throw InputRefusedException("could not inject $event")
+            error("could not inject $event")
+        }
+    }
 
     private companion object {
         const val TAG = "BombadilHelper"

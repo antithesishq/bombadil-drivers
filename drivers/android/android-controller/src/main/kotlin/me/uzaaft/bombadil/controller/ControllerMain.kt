@@ -15,6 +15,7 @@ import java.io.InputStreamReader
 import java.lang.reflect.InvocationTargetException
 import java.lang.reflect.Method
 import java.nio.charset.StandardCharsets
+import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -34,12 +35,23 @@ object ControllerMain {
         "android.provider.action.PICK_IMAGES",
         "android.intent.action.GET_CONTENT",
         "android.intent.action.CREATE_DOCUMENT",
-        "android.settings.APPLICATION_DETAILS_SETTINGS",
     )
 
     private val outLock = Any()
+    private val outQueue = LinkedBlockingQueue<ByteArray>(512)
+    private val writerStarted = AtomicBoolean(false)
     @Volatile private var activeBinder: IBinder? = null
     @Volatile private var activeProxy: Any? = null
+
+    private fun ensureWriterThread() {
+        if (!writerStarted.compareAndSet(false, true)) return
+        Thread({
+            while (true) {
+                val bytes = try { outQueue.take() } catch (_: InterruptedException) { break }
+                synchronized(outLock) { System.out.write(bytes); System.out.flush() }
+            }
+        }, "controller-stdout").apply { isDaemon = true; start() }
+    }
 
     private fun parseCsv(raw: String): Set<String> {
         val trimmed = raw.trim()
@@ -50,7 +62,9 @@ object ControllerMain {
     internal fun isTargetRelatedProcess(proc: String?, targetPackage: String): Boolean {
         if (proc.isNullOrEmpty()) return false
         if (proc == targetPackage || proc.startsWith("$targetPackage:")) return true
-        if (":sandboxed_process" in proc) return true
+        if ((proc.startsWith("com.google.android.webview:") || proc.startsWith("com.android.webview:")) &&
+            ":sandboxed_process" in proc
+        ) return true
         return false
     }
 
@@ -78,6 +92,7 @@ object ControllerMain {
             i++
         }
 
+        ensureWriterThread()
         val unregister = try {
             @Suppress("DEPRECATION")
             if (Looper.getMainLooper() == null) Looper.prepareMainLooper()
@@ -136,14 +151,20 @@ object ControllerMain {
                         val intent = data.readTypedObject(Intent.CREATOR)
                         val pkg = data.readString()
                         val action = intent?.action
-                        val allow = (pkg != null && (pkg == targetPackage || pkg in allowlist)) ||
-                            (action != null && action in allowActions)
+                        val allowedByPackage = pkg != null && (pkg == targetPackage || pkg in allowlist)
+                        val allowedByAction = !allowedByPackage && action != null && action in allowActions
+                        val allow = allowedByPackage || allowedByAction
                         if (!allow) runCatching {
-                            emit(JSONObject().put("type", "blocked_intent")
+                            emitAsync(JSONObject().put("type", "blocked_intent")
                                 .put("action", nonEmpty(action))
                                 .put("data", nonEmpty(intent?.dataString))
                                 .put("package", nonEmpty(pkg))
                                 .put("component", nonEmpty(intent?.component?.flattenToShortString()))
+                                .put("tsMs", System.currentTimeMillis()))
+                        } else if (allowedByAction && !pkg.isNullOrEmpty()) runCatching {
+                            emitAsync(JSONObject().put("type", "allowed_action")
+                                .put("action", nonEmpty(action))
+                                .put("package", nonEmpty(pkg))
                                 .put("tsMs", System.currentTimeMillis()))
                         }
                         reply?.writeNoException(); reply?.writeInt(if (allow) 1 else 0)
@@ -151,7 +172,7 @@ object ControllerMain {
                     txResuming -> {
                         data.enforceInterface(descriptor)
                         val pkg = data.readString()
-                        runCatching { emit(JSONObject().put("type", "activity_resuming").put("package", pkg ?: JSONObject.NULL).put("tsMs", System.currentTimeMillis())) }
+                        runCatching { emitAsync(JSONObject().put("type", "activity_resuming").put("package", pkg ?: JSONObject.NULL).put("tsMs", System.currentTimeMillis())) }
                         reply?.writeNoException(); reply?.writeInt(1)
                     }
                     txCrashed -> {
@@ -160,7 +181,7 @@ object ControllerMain {
                         val shortMsg = data.readString(); val longMsg = data.readString()
                         val timeMs = data.readLong(); val stack = data.readString()
                         runCatching {
-                            emit(JSONObject().put("type", "crash").put("process", proc ?: JSONObject.NULL).put("pid", pid)
+                            emitAsync(JSONObject().put("type", "crash").put("process", proc ?: JSONObject.NULL).put("pid", pid)
                                 .put("shortMsg", shortMsg ?: JSONObject.NULL).put("longMsg", longMsg ?: JSONObject.NULL)
                                 .put("timeMs", timeMs).put("stackTrace", truncate(stack) ?: JSONObject.NULL))
                         }
@@ -171,7 +192,7 @@ object ControllerMain {
                         data.enforceInterface(descriptor)
                         val proc = data.readString(); val pid = data.readInt(); val ann = data.readString()
                         runCatching {
-                            emit(JSONObject().put("type", "anr_early").put("process", proc ?: JSONObject.NULL).put("pid", pid)
+                            emitAsync(JSONObject().put("type", "anr_early").put("process", proc ?: JSONObject.NULL).put("pid", pid)
                                 .put("annotation", ann ?: JSONObject.NULL).put("tsMs", System.currentTimeMillis()))
                         }
                         val target = isTargetRelatedProcess(proc, targetPackage)
@@ -181,7 +202,7 @@ object ControllerMain {
                         data.enforceInterface(descriptor)
                         val proc = data.readString(); val pid = data.readInt(); val stats = data.readString()
                         runCatching {
-                            emit(JSONObject().put("type", "anr").put("process", proc ?: JSONObject.NULL).put("pid", pid)
+                            emitAsync(JSONObject().put("type", "anr").put("process", proc ?: JSONObject.NULL).put("pid", pid)
                                 .put("stats", truncate(stats) ?: JSONObject.NULL).put("tsMs", System.currentTimeMillis()))
                         }
                         val kill = isTargetRelatedProcess(proc, targetPackage)
@@ -190,7 +211,7 @@ object ControllerMain {
                     txSysAnr -> {
                         data.enforceInterface(descriptor)
                         val msg = data.readString()
-                        runCatching { emit(JSONObject().put("type", "system_not_responding").put("message", msg ?: JSONObject.NULL).put("tsMs", System.currentTimeMillis())) }
+                        runCatching { emitAsync(JSONObject().put("type", "system_not_responding").put("message", msg ?: JSONObject.NULL).put("tsMs", System.currentTimeMillis())) }
                         reply?.writeNoException(); reply?.writeInt(1) // keep waiting; never kill system_server
                     }
                     else -> return super.onTransact(code, data, reply, flags)
@@ -243,6 +264,12 @@ object ControllerMain {
     private fun emit(obj: JSONObject) {
         val bytes = (obj.toString() + "\n").toByteArray(StandardCharsets.UTF_8)
         synchronized(outLock) { System.out.write(bytes); System.out.flush() }
+    }
+
+    /** Enqueues JSONL output off the Binder thread to avoid StrictMode DiskWrite violations in callers. */
+    private fun emitAsync(obj: JSONObject) {
+        val bytes = (obj.toString() + "\n").toByteArray(StandardCharsets.UTF_8)
+        outQueue.offer(bytes)
     }
 
     private fun nonEmpty(v: String?): Any = if (v.isNullOrEmpty()) JSONObject.NULL else v

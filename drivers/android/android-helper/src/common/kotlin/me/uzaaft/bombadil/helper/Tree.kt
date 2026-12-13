@@ -40,9 +40,15 @@ object Tree {
         return if (node.informative) { node.children = children; listOf(node) } else children
     }
 
+    private fun safeTake(s: String, limit: Int): String {
+        if (s.length <= limit) return s
+        val end = if (limit > 0 && Character.isHighSurrogate(s[limit - 1])) limit - 1 else limit
+        return s.substring(0, end)
+    }
+
     private fun label(node: Node): String {
         val parts = node.children.map(::label).filter(String::isNotEmpty)
-        node.label = (node.text.ifEmpty { node.desc.ifEmpty { parts.joinToString(" ") } }).take(200)
+        node.label = safeTake(node.text.ifEmpty { node.desc.ifEmpty { parts.joinToString(" ") } }, 200)
         return node.label
     }
 

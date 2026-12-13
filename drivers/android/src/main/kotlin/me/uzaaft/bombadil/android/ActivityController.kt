@@ -33,6 +33,7 @@ class ActivityController(
         data class Ready(val api: Int, val pid: Int? = null) : Event
         data class Error(val message: String) : Event
         data class ActivityResuming(val pkg: String?, val tsMs: Long) : Event
+        data class AllowedAction(val action: String?, val pkg: String?, val tsMs: Long) : Event
 
         data class BlockedIntent(
             val action: String?, val data: String?, val pkg: String?, val component: String?, val tsMs: Long,
@@ -85,6 +86,7 @@ class ActivityController(
     private val pendingAnrs = ArrayList<Event>()
     private val crashPids = HashSet<Int>()
     private val anrPids = HashSet<Int>()
+    private val allowedActionPackages = HashSet<String>()
 
     @Volatile private var process: Process? = null
     @Volatile private var stdin: BufferedWriter? = null
@@ -110,7 +112,7 @@ class ActivityController(
     fun start(): Boolean {
         synchronized(lock) {
             pendingBlockedIntents.clear(); pendingCrashes.clear(); pendingAnrs.clear()
-            crashPids.clear(); anrPids.clear()
+            crashPids.clear(); anrPids.clear(); allowedActionPackages.clear()
         }
         lastResumedPackage = null
         if (isActive) return true
@@ -207,6 +209,7 @@ class ActivityController(
         is Event.Error -> { startupError.set(event.message); log("ERROR from controller daemon: ${event.message}"); readyLatch.countDown() }
         is Event.BlockedIntent -> { synchronized(lock) { pendingBlockedIntents.add(event) }; runCatching { onBlockedIntent?.invoke(event) } }
         is Event.ActivityResuming -> { lastResumedPackage = event.pkg; runCatching { onActivityResuming?.invoke(event) } }
+        is Event.AllowedAction -> { event.pkg?.takeIf { it.isNotEmpty() }?.let { synchronized(lock) { allowedActionPackages.add(it) } } }
         is Event.Crash -> if (matchesTargetProcess(event.process)) {
             synchronized(lock) { pendingCrashes.add(event); if (event.pid > 0) crashPids.add(event.pid) }
             runCatching { onCrashOrAnr?.invoke(event) }
@@ -239,8 +242,11 @@ class ActivityController(
 
     fun reportedCrashPids(): Set<Int> = synchronized(lock) { crashPids.toSet() }
     fun reportedAnrPids(): Set<Int> = synchronized(lock) { anrPids.toSet() }
+    fun isAllowedActionPackage(pkg: String?): Boolean = pkg != null && synchronized(lock) { pkg in allowedActionPackages }
     fun matchesTargetProcess(process: String): Boolean =
-        process == packageName || process.startsWith("$packageName:") || ":sandboxed_process" in process
+        process == packageName || process.startsWith("$packageName:") ||
+            ((process.startsWith("com.google.android.webview:") || process.startsWith("com.android.webview:")) &&
+                ":sandboxed_process" in process)
 
     fun cancel() { cancelled = true; active = false; runCatching { process?.destroyForcibly() } }
     override fun close() { closing = true; active = false; closeProcess() }
@@ -277,7 +283,6 @@ class ActivityController(
             "android.provider.action.PICK_IMAGES",
             "android.intent.action.GET_CONTENT",
             "android.intent.action.CREATE_DOCUMENT",
-            "android.settings.APPLICATION_DETAILS_SETTINGS",
         )
 
         fun parseCsv(csv: String?): List<String> =
@@ -297,6 +302,7 @@ class ActivityController(
                 "error" -> Event.Error(obj.str("message") ?: "unknown error")
                 "blocked_intent" -> Event.BlockedIntent(obj.str("action"), obj.str("data"), obj.str("package"), obj.str("component"), obj.long("tsMs") ?: now)
                 "activity_resuming" -> Event.ActivityResuming(obj.str("package"), obj.long("tsMs") ?: now)
+                "allowed_action" -> Event.AllowedAction(obj.str("action"), obj.str("package"), obj.long("tsMs") ?: now)
                 "crash" -> Event.Crash(obj.str("process") ?: "", obj.int("pid") ?: -1, obj.str("shortMsg"), obj.str("longMsg"), obj.long("timeMs") ?: now, obj.str("stackTrace"))
                 "anr_early" -> Event.AnrEarly(obj.str("process") ?: "", obj.int("pid") ?: -1, obj.str("annotation"), obj.long("tsMs") ?: now)
                 "anr" -> Event.Anr(obj.str("process") ?: "", obj.int("pid") ?: -1, obj.str("stats"), obj.long("tsMs") ?: now)

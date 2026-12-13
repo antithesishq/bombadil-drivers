@@ -211,4 +211,16 @@ class TreeTest {
         assertEquals(idEmpty, idReplaced)
         assertTrue(idEmpty.isNotEmpty())
     }
+
+    @Test
+    fun labelTruncationDoesNotSplitSurrogatePairs() {
+        val text = "a".repeat(199) + "\uD83D\uDE80" + "z"
+        val n = node(listOf(0, 0, 200, 100), text = text)
+        val window = Tree.Window().apply {
+            type = "application"; packageName = "app"; root = n; right = 1080; bottom = 2400
+        }
+        val label = state(window).flatten().single().str("label")
+        assertEquals(199, label.length)
+        assertTrue(!Character.isHighSurrogate(label.last()))
+    }
 }

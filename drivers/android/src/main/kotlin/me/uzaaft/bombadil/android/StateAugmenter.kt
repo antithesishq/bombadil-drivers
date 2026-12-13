@@ -45,11 +45,12 @@ internal object StateAugmenter {
         val logcatErrors = oracle?.drainLogcatErrors().orEmpty()
         val fatalLogcat = oracle?.consumeFatalLogcatSignal() == true
 
+        val isAllowedPkg = freshPackage in allowlist || controller?.isAllowedActionPackage(freshPackage) == true
         val unexpectedExit = if (initial) {
-            freshPackage != null && freshPackage != packageName && freshPackage !in allowlist
+            freshPackage != null && freshPackage != packageName && !isAllowedPkg
         } else {
             previousPackage == packageName && freshPackage != packageName &&
-                lastAction != JsonPrimitive("Home") && freshPackage !in allowlist
+                lastAction != JsonPrimitive("Home") && !isAllowedPkg
         }
         val needPostMortem = oracle != null && (
             controllerCrashes.isNotEmpty() || controllerAnrs.isNotEmpty() || fatalLogcat ||
