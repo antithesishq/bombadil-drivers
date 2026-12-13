@@ -207,7 +207,7 @@ impl Compositor {
             .map(str::to_owned))
     }
 
-    pub fn focus_window(&mut self, id: &str) -> Result<()> {
+    pub fn focus_window(&mut self, id: &str) -> Result<bool> {
         if matches!(self, Self::Sway(..)) {
             ensure!(
                 !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()),
@@ -216,22 +216,16 @@ impl Compositor {
             let res: Vec<Value> = jparse(
                 &self.sway(0, format!("[con_id={id}] focus").as_bytes())?,
             )?;
-            ensure!(
-                !res.is_empty() && res.iter().all(|r| r["success"] == true),
-                "focus failed"
+            return Ok(
+                !res.is_empty() && res.iter().all(|r| r["success"] == true)
             );
-            return Ok(());
         }
         let hex = id
             .strip_prefix("0x")
             .is_some_and(|s| s.chars().all(|c| c.is_ascii_hexdigit()));
         ensure!(hex, "bad addr");
         let r = self.hypr(&format!("dispatch focuswindow address:{id}"))?;
-        ensure!(
-            matches!(String::from_utf8_lossy(&r).trim(), "" | "ok"),
-            "focus failed"
-        );
-        Ok(())
+        Ok(matches!(String::from_utf8_lossy(&r).trim(), "" | "ok"))
     }
 }
 

@@ -32,8 +32,8 @@ use crate::{
     wl_noop,
 };
 
-const EXTRA_KEYCODE_BASE: u32 = 190;
-const MAX_EXTRA_CHARS: usize = 64;
+const ALTGR_KEYCODE: u32 = 100;
+const MAX_EXTRA_CHARS: usize = 94;
 
 /// Pure black-box virtual pointer & keyboard over Wayland protocols.
 pub struct WaylandInput {
@@ -160,6 +160,7 @@ impl WaylandInput {
             29 => 4,
             56 => 8,
             125 => 64,
+            ALTGR_KEYCODE => 128,
             _ => 0,
         };
         if bit != 0 {
@@ -180,7 +181,7 @@ impl WaylandInput {
             .for_each(|k| self.key(u32::from(k.code()), false));
     }
 
-    fn encode_text(&mut self, text: &str) -> Result<Vec<(u32, bool)>> {
+    fn encode_text(&mut self, text: &str) -> Result<Vec<(u32, bool, bool)>> {
         let mut extra = Vec::new();
         for c in text.chars() {
             if !c.is_ascii() {
@@ -200,27 +201,36 @@ impl WaylandInput {
         let mut seq = Vec::with_capacity(text.len());
         for c in text.chars() {
             if c.is_ascii() {
-                seq.push(ascii_to_evdev(c as u8)?);
+                let (code, shift) = ascii_to_evdev(c as u8)?;
+                seq.push((code, shift, false));
             } else {
-                let idx = extra.iter().position(|&x| x == c).unwrap() as u32;
-                seq.push((EXTRA_KEYCODE_BASE + idx, false));
+                let idx = extra.iter().position(|&x| x == c).unwrap();
+                let (code, shift) = extra_slot_to_evdev(idx)?;
+                seq.push((code, shift, true));
             }
         }
         Ok(seq)
     }
 
-    fn emit_seq(&mut self, seq: &[(u32, bool)]) {
-        let mut shifted = false;
-        for &(c, need) in seq {
-            if need != shifted {
-                self.key(42, need);
-                shifted = need;
+    fn emit_seq(&mut self, seq: &[(u32, bool, bool)]) {
+        let (mut shifted, mut altgr) = (false, false);
+        for &(c, need_shift, need_altgr) in seq {
+            if need_altgr != altgr {
+                self.key(ALTGR_KEYCODE, need_altgr);
+                altgr = need_altgr;
+            }
+            if need_shift != shifted {
+                self.key(42, need_shift);
+                shifted = need_shift;
             }
             self.key(c, true);
             self.key(c, false);
         }
         if shifted {
             self.key(42, false);
+        }
+        if altgr {
+            self.key(ALTGR_KEYCODE, false);
         }
     }
 
@@ -333,7 +343,38 @@ const PUNCT: &str = "!exclam \"quotedbl #numbersign $dollar %percent &ampersand 
 
 const SPECIALS: &str = "1:Escape 14:BackSpace 15:Tab,ISO_Left_Tab 28:Return 29:Control_L 42:Shift_L \
 56:Alt_L 59:F1 60:F2 61:F3 62:F4 63:F5 64:F6 65:F7 66:F8 67:F9 68:F10 87:F11 88:F12 \
-102:Home 103:Up 104:Prior 105:Left 106:Right 107:End 108:Down 109:Next 111:Delete 125:Super_L";
+100:ISO_Level3_Shift 102:Home 103:Up 104:Prior 105:Left 106:Right 107:End 108:Down 109:Next 111:Delete 125:Super_L";
+
+fn extra_keycodes() -> Vec<u32> {
+    let mut out = Vec::with_capacity(MAX_EXTRA_CHARS / 2);
+    for &(base, lo, _) in ASCII_ROWS {
+        if base == 57 {
+            continue;
+        }
+        for i in 0..lo.len() {
+            out.push(base + i as u32);
+        }
+    }
+    out
+}
+
+fn extra_slot_to_evdev(idx: usize) -> Result<(u32, bool)> {
+    let keys = extra_keycodes();
+    let key_idx = idx / 2;
+    let &code = keys
+        .get(key_idx)
+        .context("too many distinct non-ASCII chars")?;
+    Ok((code, idx % 2 == 1))
+}
+
+fn unicode_sym(ch: char) -> String {
+    let cp = ch as u32;
+    if cp <= 0xFFFF {
+        format!("U{cp:04X}")
+    } else {
+        format!("U{cp:06X}")
+    }
+}
 
 pub(crate) fn ascii_to_evdev(byte: u8) -> Result<(u32, bool)> {
     if byte == b'\n' {
@@ -365,39 +406,51 @@ fn xkb_sym(b: u8) -> String {
 
 fn build_xkb_keymap(extra: &[char]) -> String {
     let (mut codes, mut syms) = (String::new(), String::new());
-    let mut push = |c: u32, s: &str| {
+    let mut push = |c: u32, ty: Option<&str>, s: &str| {
         let _ = writeln!(codes, "<K{c:03}> = {};", c + 8);
-        let _ = writeln!(syms, "key <K{c:03}> {{ [ {s} ] }};");
+        if let Some(t) = ty {
+            let _ =
+                writeln!(syms, "key <K{c:03}> {{ type=\"{t}\", [ {s} ] }};");
+        } else {
+            let _ = writeln!(syms, "key <K{c:03}> {{ [ {s} ] }};");
+        }
     };
+    let mut slot = 0usize;
     for &(base, lo, hi) in ASCII_ROWS {
         for i in 0..lo.len() {
+            let code = base + i as u32;
             let (a, b) = (xkb_sym(lo[i]), xkb_sym(hi[i]));
-            let s = if a == b { a } else { format!("{a}, {b}") };
-            push(base + i as u32, &s);
+            if base != 57 && slot < extra.len() {
+                let l3 = unicode_sym(extra[slot]);
+                let l4 = extra
+                    .get(slot + 1)
+                    .map_or_else(|| "NoSymbol".into(), |&c| unicode_sym(c));
+                slot += 2;
+                push(
+                    code,
+                    Some("FOUR_LEVEL"),
+                    &format!("{a}, {b}, {l3}, {l4}"),
+                );
+            } else {
+                let s = if a == b { a } else { format!("{a}, {b}") };
+                push(code, None, &s);
+            }
         }
     }
     for tok in SPECIALS.split(' ') {
         let (c, n) = tok.split_once(':').unwrap();
         let sym = n.replace(',', ", ");
-        push(c.parse().unwrap(), &sym);
-    }
-    for (i, &ch) in extra.iter().enumerate() {
-        let cp = ch as u32;
-        let sym = if cp <= 0xFFFF {
-            format!("U{cp:04X}")
-        } else {
-            format!("U{cp:06X}")
-        };
-        push(EXTRA_KEYCODE_BASE + i as u32, &sym);
+        push(c.parse().unwrap(), None, &sym);
     }
     format!(
         "xkb_keymap {{\nxkb_keycodes \"evdev_us\" {{ minimum = 8; maximum = 255;\n{codes}}};\n\
          xkb_types \"minimal\" {{ virtual_modifiers NumLock, Alt, LevelThree;\n\
          type \"ONE_LEVEL\" {{ modifiers = none; level_name[Level1] = \"Any\"; }};\n\
          type \"TWO_LEVEL\" {{ modifiers = Shift; map[Shift] = Level2; level_name[Level1] = \"Base\"; level_name[Level2] = \"Shift\"; }};\n\
-         type \"ALPHABETIC\" {{ modifiers = Shift + Lock; map[Shift] = Level2; map[Lock] = Level2; level_name[Level1] = \"Base\"; level_name[Level2] = \"Caps\"; }}; }};\n\
+         type \"ALPHABETIC\" {{ modifiers = Shift + Lock; map[Shift] = Level2; map[Lock] = Level2; level_name[Level1] = \"Base\"; level_name[Level2] = \"Caps\"; }};\n\
+         type \"FOUR_LEVEL\" {{ modifiers = Shift + Mod5; map[Shift] = Level2; map[Mod5] = Level3; map[Shift+Mod5] = Level4; level_name[Level1] = \"Base\"; level_name[Level2] = \"Shift\"; level_name[Level3] = \"Alt Base\"; level_name[Level4] = \"Shift Alt\"; }}; }};\n\
          xkb_compatibility \"minimal\" {{ interpret Any + AnyOf(all) {{ action = SetMods(modifiers=modMapMods, clearLocks); }}; }};\n\
-         xkb_symbols \"us_minimal\" {{\n{syms}modifier_map Shift {{<K042>}}; modifier_map Control {{<K029>}}; modifier_map Mod1 {{<K056>}}; modifier_map Mod4 {{<K125>}}; }}; }};\n"
+         xkb_symbols \"us_minimal\" {{\n{syms}modifier_map Shift {{<K042>}}; modifier_map Control {{<K029>}}; modifier_map Mod1 {{<K056>}}; modifier_map Mod4 {{<K125>}}; modifier_map Mod5 {{<K100>}}; }}; }};\n"
     )
 }
 
@@ -429,5 +482,25 @@ mod tests {
         for &k in Key::ALL {
             assert!(km.contains(&format!("= {};", u32::from(k.code()) + 8)));
         }
+    }
+
+    #[test]
+    fn unicode_slots_stay_on_standard_printable_evdev_keys() {
+        let extras: Vec<char> = (0..MAX_EXTRA_CHARS)
+            .map(|i| char::from_u32(0x00E0 + i as u32).unwrap())
+            .collect();
+        let km = build_xkb_keymap(&extras);
+        assert!(km.contains("type=\"FOUR_LEVEL\""));
+        assert!(km.contains("ISO_Level3_Shift"));
+        assert!(km.contains("modifier_map Mod5 {<K100>};"));
+        for idx in 0..MAX_EXTRA_CHARS {
+            let (code, shift) = extra_slot_to_evdev(idx).unwrap();
+            assert!(code <= 53, "unexpected high evdev code {code}");
+            assert_eq!(shift, idx % 2 == 1);
+        }
+        assert!(extra_slot_to_evdev(MAX_EXTRA_CHARS).is_err());
+        // No F20..F24 or unassigned evdev keycodes (>= 190) emitted.
+        assert!(!km.contains("<K190>"));
+        assert!(km.contains("U00E0"));
     }
 }

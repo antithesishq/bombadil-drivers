@@ -87,6 +87,7 @@ pub struct DesktopBackend {
     procs: bool,
     nodes: Vec<Node>,
     wins: Vec<WindowInfo>,
+    win_ids: HashSet<String>,
     last_win: Option<String>,
     seen: HashSet<String>,
     pid: u32,
@@ -145,6 +146,7 @@ impl DesktopBackend {
             procs: cfg.include_processes,
             nodes: Vec::new(),
             wins: Vec::new(),
+            win_ids: HashSet::new(),
             last_win: None,
             seen: HashSet::new(),
             pid: child.id(),
@@ -165,6 +167,17 @@ impl DesktopBackend {
                     && (!vis || w.is_visible())
             })
             .collect())
+    }
+
+    fn sync_wins(&mut self, wins: Vec<WindowInfo>) {
+        let ids: HashSet<String> = wins.iter().map(|w| w.id.clone()).collect();
+        if ids != self.win_ids {
+            self.win_ids = ids;
+            if let Some(a) = &mut self.a11y {
+                a.invalidate_roots();
+            }
+        }
+        self.wins = wins;
     }
 
     fn app_pids(&self) -> Vec<u32> {
@@ -195,7 +208,7 @@ impl DesktopBackend {
             let wins = self.app_wins(true).unwrap_or_default();
             if !wins.is_empty() {
                 let first = *mapped.get_or_insert_with(Instant::now);
-                self.wins = wins;
+                self.sync_wins(wins);
                 let pids = self.app_pids();
                 if let Some(a) = &mut self.a11y {
                     match a.nodes_for_pids(&pids) {
@@ -254,7 +267,7 @@ impl DesktopBackend {
         let dl = Instant::now() + Duration::from_millis(500);
         loop {
             let ws = self.app_wins(true)?;
-            self.wins = ws.clone();
+            self.sync_wins(ws.clone());
             let win = match title {
                 Some(t) => {
                     let mut m: Vec<_> =
@@ -292,7 +305,9 @@ impl DesktopBackend {
     }
 
     fn focus(&mut self, id: &str) -> Result<()> {
-        self.comp.focus_window(id)?;
+        if !self.comp.focus_window(id)? {
+            return Err(not_applied("window vanished before focus"));
+        }
         let dl = Instant::now() + IO_TO;
         while self.comp.active_window()?.as_deref() != Some(id) {
             if Instant::now() >= dl {
@@ -301,6 +316,22 @@ impl DesktopBackend {
             sleep(Duration::from_millis(5));
         }
         Ok(())
+    }
+
+    fn node_click_point(node: &Node, win: &WindowInfo) -> Result<(f64, f64)> {
+        let [x, y, w, h] =
+            node.window_bounds.ok_or_else(|| not_applied("no bounds"))?;
+        let [_, _, ww, wh] = win.bounds;
+        // Clamp partially-clipped or GTK4 CSD negative-origin widgets to
+        // their visible intersection within the window before clicking.
+        let x0 = x.max(0);
+        let y0 = y.max(0);
+        let x1 = x.saturating_add(w).min(ww);
+        let y1 = y.saturating_add(h).min(wh);
+        if x1 <= x0 || y1 <= y0 {
+            return Err(not_applied("outside window"));
+        }
+        Ok((f64::from(x0 + (x1 - x0) / 2), f64::from(y0 + (y1 - y0) / 2)))
     }
 
     fn coords(
@@ -471,9 +502,11 @@ impl Backend for DesktopBackend {
         if self.child.try_wait()?.is_some() {
             self.nodes.clear();
             self.wins.clear();
+            self.win_ids.clear();
             return Ok((false, Vec::new()));
         }
-        self.wins = self.app_wins(false)?;
+        let ws = self.app_wins(false)?;
+        self.sync_wins(ws);
         if self.a11y.is_none() {
             return Ok((true, Vec::new()));
         }
@@ -487,6 +520,7 @@ impl Backend for DesktopBackend {
                     if self.child.try_wait()?.is_some() {
                         self.nodes.clear();
                         self.wins.clear();
+                        self.win_ids.clear();
                         return Ok((false, Vec::new()));
                     }
                     self.a11y_fail_streak =
@@ -559,6 +593,20 @@ impl Backend for DesktopBackend {
             .ok_or_else(|| not_applied("target has no window ancestor"))?;
         let name = action.target[pos].name.as_str();
         let mut win = self.find_win(Some(name))?;
+        let kbd = matches!(
+            action.input,
+            Input::Key { .. } | Input::ReplaceText { .. }
+        );
+        // Validate pre-input preconditions before mutating compositor focus.
+        if matches!(action.input, Input::ReplaceText { .. }) && !node.editable {
+            return Err(not_applied("not editable"));
+        }
+        if !matches!(action.input, Input::Chord { .. })
+            && (!kbd || !node.focused)
+        {
+            let (cx, cy) = Self::node_click_point(&node, &win)?;
+            self.coords(&win, cx, cy, false)?;
+        }
         let switched = self.last_win.as_deref() != Some(win.id.as_str());
         if !win.focused {
             self.focus(&win.id)?;
@@ -591,29 +639,17 @@ impl Backend for DesktopBackend {
         if let Input::Chord { keys } = &action.input {
             return self.input.press_chord(keys);
         }
-        let kbd = matches!(
-            action.input,
-            Input::Key { .. } | Input::ReplaceText { .. }
-        );
         if matches!(action.input, Input::ReplaceText { .. }) && !node.editable {
             return Err(not_applied("not editable"));
         }
         if !kbd || !node.focused {
-            let [x, y, w, h] =
-                node.window_bounds.ok_or_else(|| not_applied("no bounds"))?;
-            let [_, _, ww, wh] = win.bounds;
-            // Clamp partially-clipped or GTK4 CSD negative-origin widgets to
-            // their visible intersection within the window before clicking.
-            let x0 = x.max(0);
-            let y0 = y.max(0);
-            let x1 = x.saturating_add(w).min(ww);
-            let y1 = y.saturating_add(h).min(wh);
-            if x1 <= x0 || y1 <= y0 {
-                return Err(not_applied("outside window"));
-            }
-            let (cx, cy) =
-                (f64::from(x0 + (x1 - x0) / 2), f64::from(y0 + (y1 - y0) / 2));
+            let (cx, cy) = Self::node_click_point(&node, &win)?;
             let (ax, ay) = self.coords(&win, cx, cy, false)?;
+            let prev_focused = self
+                .nodes
+                .iter()
+                .find(|n| n.focused)
+                .map(|n| n.selector.clone());
             let dbl = matches!(action.input, Input::DoubleClick);
             self.input
                 .click(ax, ay, &self.mon, MouseButton::Left, dbl)?;
@@ -622,6 +658,16 @@ impl Backend for DesktopBackend {
                     (Instant::now() + IO_TO, Duration::from_millis(2));
                 loop {
                     let snap = self.snapshot()?;
+                    let hit_bounds = |n: &Node| {
+                        n.window_bounds.is_some_and(|[bx, by, bw, bh]| {
+                            let (x0, y0) = (f64::from(bx), f64::from(by));
+                            let (x1, y1) = (
+                                f64::from(bx.saturating_add(bw)),
+                                f64::from(by.saturating_add(bh)),
+                            );
+                            cx >= x0 && cx <= x1 && cy >= y0 && cy <= y1
+                        })
+                    };
                     let focused = resolve(&snap, &action.target)
                         .is_ok_and(|n| n.focused)
                         || snap.iter().any(|n| {
@@ -631,9 +677,9 @@ impl Backend for DesktopBackend {
                                         action.input,
                                         Input::ReplaceText { .. }
                                     ) && n.editable
-                                        && n.selector.starts_with(
-                                            &action.target[..=pos],
-                                        )))
+                                        && Some(&n.selector)
+                                            != prev_focused.as_ref()
+                                        && hit_bounds(n)))
                         });
                     if focused {
                         break;

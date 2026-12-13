@@ -1,9 +1,7 @@
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Condvar, Mutex, mpsc},
+    thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 
@@ -19,7 +17,7 @@ use atspi::{
     },
 };
 use futures::StreamExt;
-use tokio::{runtime::Runtime, sync::Notify, time::timeout};
+use tokio::{runtime::Runtime, sync::oneshot, time::timeout};
 
 use crate::model::{Node, Segment, Selector};
 
@@ -41,10 +39,29 @@ enum CacheMode {
     Walk,
 }
 
-#[derive(Default)]
+struct WatchState {
+    dirty: bool,
+    alive: bool,
+}
+
 struct Watch {
-    dirty: AtomicBool,
-    notify: Notify,
+    mu: Mutex<WatchState>,
+    cv: Condvar,
+}
+
+struct WatcherHandle {
+    watch: Arc<Watch>,
+    stop: Option<oneshot::Sender<()>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Drop for WatcherHandle {
+    fn drop(&mut self) {
+        let _ = self.stop.take();
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
 }
 
 type NodeKey = (String, String);
@@ -66,7 +83,7 @@ struct A11yState {
     root_state: HashMap<NodeKey, RootState>,
     force_walk: bool,
     cache: HashMap<NodeKey, CachedActions>,
-    watch: Option<(Arc<Watch>, tokio::task::JoinHandle<()>)>,
+    watch: Option<WatcherHandle>,
 }
 
 /// Pure black-box Linux AT-SPI2 / D-Bus observer (`Cache.GetItems` + BFS walk).
@@ -89,14 +106,21 @@ impl Accessibility {
         self.st.cache.clear();
     }
 
+    pub fn invalidate_roots(&mut self) {
+        self.st.resolved_pids.clear();
+        self.st.roots.clear();
+    }
+
     pub fn drain_events(&mut self) {
-        if let Some((w, _)) = &self.st.watch {
-            w.dirty.store(false, Ordering::Release);
+        if let Some(w) = &self.st.watch {
+            w.watch.mu.lock().unwrap_or_else(|e| e.into_inner()).dirty = false;
         }
     }
 
     pub fn has_watcher(&self) -> bool {
-        self.st.watch.is_some()
+        self.st.watch.as_ref().is_some_and(|w| {
+            w.watch.mu.lock().unwrap_or_else(|e| e.into_inner()).alive
+        })
     }
 
     pub fn connect() -> Result<Self> {
@@ -105,53 +129,73 @@ impl Accessibility {
             .build()?;
         let force_walk =
             std::env::var_os("BOMBADIL_LINUX_NO_ATSPI_CACHE").is_some();
-        let st = rt.block_on(async {
-            let conn = timeout(IO_TO, A11yConn::new())
+        let conn = rt.block_on(async {
+            timeout(IO_TO, A11yConn::new())
                 .await
-                .context("AT-SPI timeout")??;
-            let watch =
-                timeout(IO_TO, spawn_watcher()).await.ok().and_then(|r| {
-                    r.inspect_err(|e| {
-                        eprintln!("[bombadil-linux] AT-SPI watcher off ({e:#})")
-                    })
-                    .ok()
-                });
-            Ok::<_, anyhow::Error>(A11yState {
-                conn,
-                resolved_pids: Vec::new(),
-                roots: Vec::new(),
-                root_state: HashMap::new(),
-                force_walk,
-                cache: HashMap::new(),
-                watch,
-            })
+                .context("AT-SPI timeout")?
+                .map_err(anyhow::Error::from)
         })?;
+        let watch = spawn_watcher()
+            .inspect_err(|e| {
+                eprintln!("[bombadil-linux] AT-SPI watcher off ({e:#})")
+            })
+            .ok();
+        let st = A11yState {
+            conn,
+            resolved_pids: Vec::new(),
+            roots: Vec::new(),
+            root_state: HashMap::new(),
+            force_walk,
+            cache: HashMap::new(),
+            watch,
+        };
         Ok(Self { rt, st })
     }
 
     pub fn wait_for_event(&self, max_wait: Duration) -> bool {
-        let Some((w, _)) = &self.st.watch else {
-            std::thread::sleep(max_wait);
+        let Some(w) = &self.st.watch else {
+            thread::sleep(max_wait);
             return false;
         };
-        if w.dirty.swap(false, Ordering::AcqRel) {
+        let mut g = w.watch.mu.lock().unwrap_or_else(|e| e.into_inner());
+        if !g.alive {
+            drop(g);
+            thread::sleep(max_wait);
+            return false;
+        }
+        if g.dirty {
+            g.dirty = false;
             return true;
         }
-        self.rt.block_on(async {
-            let n = w.notify.notified();
-            tokio::pin!(n);
-            n.as_mut().enable();
-            if w.dirty.swap(false, Ordering::AcqRel) {
-                return true;
+        let dl = Instant::now() + max_wait;
+        while !g.dirty && g.alive {
+            let rem = dl.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return false;
             }
-            if timeout(max_wait, n).await.is_ok() {
-                tokio::time::sleep(Duration::from_micros(150)).await;
-                w.dirty.store(false, Ordering::Release);
-                true
-            } else {
-                false
+            let (ng, res) = w
+                .watch
+                .cv
+                .wait_timeout(g, rem)
+                .unwrap_or_else(|e| e.into_inner());
+            g = ng;
+            if res.timed_out() && !g.dirty {
+                return false;
             }
-        })
+        }
+        if g.dirty {
+            drop(g);
+            thread::sleep(Duration::from_micros(150));
+            w.watch.mu.lock().unwrap_or_else(|e| e.into_inner()).dirty = false;
+            true
+        } else {
+            drop(g);
+            let rem = dl.saturating_duration_since(Instant::now());
+            if !rem.is_zero() {
+                thread::sleep(rem);
+            }
+            false
+        }
     }
 
     pub fn nodes(&mut self, pid: u32) -> Result<Vec<Node>> {
@@ -409,7 +453,7 @@ impl A11yState {
                     let rem = MAX_NODES.saturating_sub(entries.len());
                     entries.extend(es.into_iter().take(rem));
                 }
-                Err(e) if roots.len() == 1 || is_bus_dead(&e) => return Err(e),
+                Err(e) if roots.len() == 1 || is_stale(&e) => return Err(e),
                 Err(_) => continue,
             }
         }
@@ -439,37 +483,118 @@ impl A11yState {
     }
 }
 
-async fn spawn_watcher() -> Result<(Arc<Watch>, tokio::task::JoinHandle<()>)> {
-    let ev = A11yConn::new().await?;
-    let b = ev.connection().clone();
-    let (rp, dp) = ("/org/a11y/atspi/registry", "/org/freedesktop/DBus");
-    for (e, ifc) in [("object:", "Object"), ("window:", "Window")] {
-        b.call_method(Some(REG), rp, Some(REG), "RegisterEvent", &(e,))
-            .await
-            .with_context(|| format!("RegisterEvent({e})"))?;
-        let r = format!("type='signal',interface='org.a11y.atspi.Event.{ifc}'");
-        b.call_method(Some(DBUS), dp, Some(DBUS), "AddMatch", &(r,))
-            .await
-            .with_context(|| format!("AddMatch({ifc})"))?;
-    }
-    let ws = Arc::new(Watch::default());
-    let w = ws.clone();
-    let task = tokio::spawn(async move {
-        let (_keep, mut s) = (ev, MessageStream::from(&b));
-        while let Some(Ok(msg)) = s.next().await {
-            let h = msg.header();
-            let ifc = h.interface().map(|i| i.as_str());
-            let win = ifc == Some("org.a11y.atspi.Event.Window");
-            if h.message_type() != MsgType::Signal
-                || (!win && ifc != Some("org.a11y.atspi.Event.Object"))
-            {
-                continue;
-            }
-            w.dirty.store(true, Ordering::Release);
-            w.notify.notify_waiters();
-        }
+fn spawn_watcher() -> Result<WatcherHandle> {
+    let watch = Arc::new(Watch {
+        mu: Mutex::new(WatchState {
+            dirty: false,
+            alive: true,
+        }),
+        cv: Condvar::new(),
     });
-    Ok((ws, task))
+    let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<()>>(1);
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    let w = watch.clone();
+    let thread = thread::Builder::new()
+        .name("atspi-watch".into())
+        .spawn(move || {
+            let res = (|| -> Result<()> {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()?;
+                rt.block_on(run_watcher(w.clone(), ready_tx, stop_rx))
+            })();
+            if res.is_err() {
+                let mut g = w.mu.lock().unwrap_or_else(|e| e.into_inner());
+                g.alive = false;
+                w.cv.notify_all();
+            }
+        })
+        .context("spawn AT-SPI watcher thread")?;
+    match ready_rx.recv_timeout(IO_TO) {
+        Ok(Ok(())) => Ok(WatcherHandle {
+            watch,
+            stop: Some(stop_tx),
+            thread: Some(thread),
+        }),
+        Ok(Err(e)) => {
+            drop(stop_tx);
+            let _ = thread.join();
+            Err(e)
+        }
+        Err(_) => {
+            drop(stop_tx);
+            anyhow::bail!("AT-SPI watcher timeout")
+        }
+    }
+}
+
+async fn run_watcher(
+    w: Arc<Watch>,
+    ready_tx: mpsc::SyncSender<Result<()>>,
+    mut stop_rx: oneshot::Receiver<()>,
+) -> Result<()> {
+    let init = async {
+        let ev = timeout(IO_TO, A11yConn::new())
+            .await
+            .context("AT-SPI watcher connect timeout")??;
+        let b = ev.connection().clone();
+        let (rp, dp) = ("/org/a11y/atspi/registry", "/org/freedesktop/DBus");
+        for (e, ifc) in [("object:", "Object"), ("window:", "Window")] {
+            timeout(
+                IO_TO,
+                b.call_method(Some(REG), rp, Some(REG), "RegisterEvent", &(e,)),
+            )
+            .await
+            .with_context(|| format!("RegisterEvent({e}) timeout"))?
+            .with_context(|| format!("RegisterEvent({e})"))?;
+            let r =
+                format!("type='signal',interface='org.a11y.atspi.Event.{ifc}'");
+            timeout(
+                IO_TO,
+                b.call_method(Some(DBUS), dp, Some(DBUS), "AddMatch", &(r,)),
+            )
+            .await
+            .with_context(|| format!("AddMatch({ifc}) timeout"))?
+            .with_context(|| format!("AddMatch({ifc})"))?;
+        }
+        Ok::<_, anyhow::Error>((ev, b))
+    }
+    .await;
+    let (_ev, b) = match init {
+        Ok(pair) => {
+            let _ = ready_tx.send(Ok(()));
+            pair
+        }
+        Err(e) => {
+            let _ = ready_tx.send(Err(anyhow::anyhow!("{e:#}")));
+            return Err(e);
+        }
+    };
+    let mut s = MessageStream::from(&b);
+    loop {
+        let msg = tokio::select! {
+            _ = &mut stop_rx => break,
+            next = s.next() => match next {
+                Some(Ok(msg)) => msg,
+                _ => break,
+            },
+        };
+        let h = msg.header();
+        let ifc = h.interface().map(|i| i.as_str());
+        let win = ifc == Some("org.a11y.atspi.Event.Window");
+        if h.message_type() != MsgType::Signal
+            || (!win && ifc != Some("org.a11y.atspi.Event.Object"))
+        {
+            continue;
+        }
+        let mut g = w.mu.lock().unwrap_or_else(|e| e.into_inner());
+        g.dirty = true;
+        w.cv.notify_all();
+    }
+    let mut g = w.mu.lock().unwrap_or_else(|e| e.into_inner());
+    g.alive = false;
+    w.cv.notify_all();
+    Ok(())
 }
 
 type Raw = (String, String, Selector, Role, StateSet, InterfaceSet);
@@ -973,7 +1098,8 @@ async fn hydrate_one(
         showing: show,
         focused: st.contains(St::Focused),
         selected: st.contains(St::Selected),
-        editable: st.contains(St::Editable) || ifc.contains(Ifc::EditableText),
+        editable: !st.contains(St::ReadOnly)
+            && (st.contains(St::Editable) || ifc.contains(Ifc::EditableText)),
         checked,
         expanded,
         pressed,
