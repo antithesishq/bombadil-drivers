@@ -157,7 +157,9 @@ data class AndroidDriverConfig(
                 }
             }
 
-            val serials = (env(SERIALS_ENV) ?: env(ANDROID_SERIAL_ENV) ?: DEFAULT_SERIAL)
+            val serials = (env(SERIALS_ENV)?.takeIf { it.isNotBlank() }
+                ?: env(ANDROID_SERIAL_ENV)?.takeIf { it.isNotBlank() }
+                ?: DEFAULT_SERIAL)
                 .split(',').map(String::trim).filter(String::isNotEmpty)
 
             return AndroidDriverConfig(

@@ -85,6 +85,13 @@ class AndroidDriverConfigTest {
         )
         assertEquals(emptyList(), emptyAllow.activityControllerAllowlist)
         assertEquals(emptyList(), emptyAllow.allowedIntentActions)
+
+        // Blank BOMBADIL_ANDROID_SERIALS falls back cleanly to ANDROID_SERIAL or DEFAULT_SERIAL.
+        val blankSerials = AndroidDriverConfig.parse(
+            arrayOf("--package", "com.example.app"),
+            env = { name -> if (name == AndroidDriverConfig.SERIALS_ENV) "   " else null },
+        )
+        assertEquals(listOf(AndroidDriverConfig.DEFAULT_SERIAL), blankSerials.serials)
     }
 
     @Test

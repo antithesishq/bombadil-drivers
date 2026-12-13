@@ -145,6 +145,7 @@ class AdbAppDriver(
 
         val started = System.nanoTime()
         adb.shell(buildLaunchCommand(attachAgentArg, activity, launchUri, launchExtras))
+        oracle?.updateTargetPids(adb.resolvePids(packageName))
 
         val acted = System.nanoTime()
         val settleResponse = helper.request("settle", "quietMs" to quietMs, "timeoutMs" to settleTimeoutMs)
@@ -643,8 +644,9 @@ class AdbAppDriver(
     }
 
     override fun stop() {
-        controller?.close(); oracle?.close(); helper.close(); adb.resume(); jvmtiMonitor?.close(); httpProxy?.close()
+        controller?.close(); oracle?.close(); helper.close(); adb.resume(); jvmtiMonitor?.close()
         runCatching { adb.shell("am force-stop $packageName", timeoutSeconds = 3) }
+        httpProxy?.close()
     }
 
     private fun scroll(args: JsonObject, armArg: Pair<String, Any?>, forceSwipe: Boolean = false): JsonObject? {

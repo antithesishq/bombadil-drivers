@@ -93,25 +93,52 @@ boot() {
 
 # The adb server outlives this script: keep it off our output, or a caller
 # reading it (a pipe) would wait for the server to exit.
+if [[ ${NIA_SNAPSHOTS:-0} == 1 && ${EMULATORS:-1} -gt 1 ]]; then
+  echo "ERROR: NIA_SNAPSHOTS=1 cannot be used with EMULATORS=${EMULATORS} (writable snapshots cannot share one AVD)" >&2
+  exit 1
+fi
 adb start-server </dev/null >/dev/null 2>&1
 declare -A pids modes
 for ((i = 0; i < ${EMULATORS:-1}; i++)); do
   port=$((5554 + 2 * i))
-  if ! adb devices | grep -q "^emulator-$port"; then
+  if ! adb devices | grep -Eq "^emulator-$port[[:space:]]+device$"; then
     echo "booting emulator-$port ($gpu)" >&2
     boot "$port" "$gpu"
   fi
 done
+boot_timeout=${NIA_BOOT_TIMEOUT:-90}
 for ((i = 0; i < ${EMULATORS:-1}; i++)); do
   port=$((5554 + 2 * i))
   serial=emulator-$port
   start=$SECONDS
   until [[ $(adb -s "$serial" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r') == 1 ]]; do
-    if [[ -n ${pids[$serial]:-} ]] && ! kill -0 "${pids[$serial]}" 2>/dev/null; then
-      echo "$serial exited; see $ANDROID_AVD_HOME/$serial.log" >&2
-      tail -3 "$ANDROID_AVD_HOME/$serial.log" >&2
+    log=$ANDROID_AVD_HOME/$serial.log
+    renderer_failed=0
+    if [[ -n ${pids[$serial]:-} && ${modes[$serial]:-} == host && -f $log ]] &&
+      grep -Eq 'Could not start renderer|Failed to find exactly 1 GLES' "$log"; then
+      renderer_failed=1
+    fi
+    timed_out=0
+    if (( SECONDS - start >= boot_timeout )); then
+      timed_out=1
+    fi
+    if [[ $renderer_failed == 1 || $timed_out == 1 ]] ||
+      { [[ -n ${pids[$serial]:-} ]] && ! kill -0 "${pids[$serial]}" 2>/dev/null; }; then
+      if [[ -n ${pids[$serial]:-} ]] && kill -0 "${pids[$serial]}" 2>/dev/null; then
+        kill -- -"${pids[$serial]}" 2>/dev/null || kill -9 "${pids[$serial]}" 2>/dev/null || true
+        wait "${pids[$serial]}" 2>/dev/null || true
+      fi
+      if [[ $renderer_failed == 1 ]]; then
+        echo "$serial host renderer failed; see $log" >&2
+      elif [[ $timed_out == 1 ]]; then
+        echo "$serial timed out after ${boot_timeout}s; see $log" >&2
+      else
+        echo "$serial exited; see $log" >&2
+      fi
+      tail -5 "$log" >&2 || true
       if [[ ${NIA_GPU:-auto} == auto && ${modes[$serial]:-} == host ]]; then
         echo "booting $serial again with SwiftShader" >&2
+        start=$SECONDS
         boot "$port" swiftshader
         continue
       fi

@@ -145,6 +145,10 @@ class OsOracleTest {
                     |    fi
                     |    exit 0
                     |    ;;
+                    |  *"pidof com.example.app"*)
+                    |    echo 2003
+                    |    exit 0
+                    |    ;;
                     |  *"logcat -c"*) exit 0 ;;
                     |  *"logcat -v brief"*)
                     |    echo "--------- beginning of main"
@@ -217,6 +221,13 @@ class OsOracleTest {
     @Test
     fun filtersLogcatByTargetPidPackageTombstonesAndRuntimeFatalProcess() {
         val oracle = OsOracle(adb = Adb("test", "/bin/true"), packageName = "com.example.app")
+        // Before targetPids is populated, unrelated System.err / AndroidRuntime lines must NOT be ingested.
+        oracle.processLogcatLine("W/System.err(9999): unrelated boot warning")
+        oracle.processLogcatLine("E/AndroidRuntime(9999): FATAL EXCEPTION: boot")
+        oracle.processLogcatLine("E/AndroidRuntime(9999): java.lang.RuntimeException: boot")
+        assertTrue(oracle.drainLogcatErrors().isEmpty(), "empty targetPids must not ingest unrelated logcat lines")
+        assertFalse(oracle.consumeFatalLogcatSignal())
+
         oracle.updateTargetPids(setOf(5000))
 
         // Unrelated GMS / prefix-colliding package errors must NOT pollute logcatErrors or trip fatal signal.

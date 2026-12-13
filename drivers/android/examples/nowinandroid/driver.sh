@@ -6,8 +6,10 @@ repo=$(cd "$here/../.." && pwd)
 source "$here/env.sh"
 
 if [[ -z ${BOMBADIL_ANDROID_SERIALS:-} ]]; then
-  BOMBADIL_ANDROID_SERIALS=$(adb devices | awk '/^emulator-.*\tdevice$/ {print $1}' | paste -sd, -)
-  export BOMBADIL_ANDROID_SERIALS
+  detected=$(adb devices | awk '/^emulator-.*\tdevice$/ {print $1}' | paste -sd, -)
+  if [[ -n $detected ]]; then
+    export BOMBADIL_ANDROID_SERIALS=$detected
+  fi
 fi
 
 extra=()
@@ -19,4 +21,5 @@ exec "$repo/build/install/bombadil-compose/bin/bombadil-android" \
   --package "$NIA_PACKAGE" \
   --apk "$NIA_APK" \
   "${extra[@]}" \
-  --grant android.permission.POST_NOTIFICATIONS
+  --grant android.permission.POST_NOTIFICATIONS \
+  "$@"

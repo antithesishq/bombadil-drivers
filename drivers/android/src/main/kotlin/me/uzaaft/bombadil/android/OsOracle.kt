@@ -58,8 +58,8 @@ class OsOracle(
 
     private var tombstoneState = TombstoneState.IDLE
     private val tombstoneBuffer = ArrayList<String>()
-    private var pendingRuntimeFatal: Pair<Int?, String>? = null
-    private var ignoredRuntimePid: Int? = null
+    private val pendingRuntimeFatals = HashMap<Int?, String>()
+    private val ignoredRuntimePids = HashSet<Int>()
 
     @Volatile private var logcatProcess: Process? = null
     @Volatile private var logcatThread: Thread? = null
@@ -81,8 +81,8 @@ class OsOracle(
             logcatQueue.clear()
             tombstoneState = TombstoneState.IDLE
             tombstoneBuffer.clear()
-            pendingRuntimeFatal = null
-            ignoredRuntimePid = null
+            pendingRuntimeFatals.clear()
+            ignoredRuntimePids.clear()
         }
         synchronized(targetPidsLock) {
             knownTargetPids.clear()
@@ -131,7 +131,7 @@ class OsOracle(
                     val keep = when {
                         matchesTargetProcessMention(msg) -> true
                         pids.isNotEmpty() -> linePid != null && linePid in pids
-                        else -> !mentionsOtherProcess(msg)
+                        else -> false
                     }
                     if (keep) emitLogcatLineLocked(line, isFatal = isFatalLogcatLine(line))
                 }
@@ -173,8 +173,8 @@ class OsOracle(
 
     private fun handleAndroidRuntimeLineLocked(line: String, linePid: Int?, msg: String) {
         if ("FATAL EXCEPTION" in msg) {
-            pendingRuntimeFatal = linePid to line
-            if (ignoredRuntimePid == linePid) ignoredRuntimePid = null
+            pendingRuntimeFatals[linePid] = line
+            if (linePid != null) ignoredRuntimePids.remove(linePid)
             return
         }
         val procMatch = ANDROID_RUNTIME_PROC_RE.find(msg)
@@ -182,33 +182,27 @@ class OsOracle(
             val proc = procMatch.groupValues[1]
             val pid = procMatch.groupValues.getOrNull(2)?.toIntOrNull() ?: linePid
             val matches = matchesTargetProcess(proc) || (pid != null && pid in targetPids)
-            val pending = pendingRuntimeFatal
-            pendingRuntimeFatal = null
+            val pending = pendingRuntimeFatals.remove(linePid) ?: pendingRuntimeFatals.remove(null)
             if (matches) {
                 if (pid != null) updateTargetPids(setOf(pid))
                 if (linePid != null) updateTargetPids(setOf(linePid))
-                if (pending != null && (pending.first == null || pending.first == linePid)) {
-                    emitLogcatLineLocked(pending.second, isFatal = true)
-                }
+                if (pending != null) emitLogcatLineLocked(pending, isFatal = true)
                 emitLogcatLineLocked(line, isFatal = true)
-            } else {
-                ignoredRuntimePid = linePid
+            } else if (linePid != null) {
+                ignoredRuntimePids.add(linePid)
             }
             return
         }
-        if (linePid != null && linePid == ignoredRuntimePid) return
+        if (linePid != null && linePid in ignoredRuntimePids) return
         val pids = targetPids
         val keep = when {
             matchesTargetProcessMention(msg) -> true
             pids.isNotEmpty() -> linePid != null && linePid in pids
-            else -> true
+            else -> false
         }
         if (!keep) return
-        val pending = pendingRuntimeFatal
-        if (pending != null && (pending.first == null || pending.first == linePid)) {
-            pendingRuntimeFatal = null
-            emitLogcatLineLocked(pending.second, isFatal = true)
-        }
+        val pending = pendingRuntimeFatals.remove(linePid) ?: pendingRuntimeFatals.remove(null)
+        if (pending != null) emitLogcatLineLocked(pending, isFatal = true)
         emitLogcatLineLocked(line, isFatal = isFatalLogcatLine(line))
     }
 
@@ -223,15 +217,13 @@ class OsOracle(
     )
 
     private fun matchesTargetProcess(process: String): Boolean =
-        process == packageName || process.startsWith("$packageName:") || ":sandboxed_process" in process
+        process == packageName || process.startsWith("$packageName:") ||
+            ((process.startsWith("com.google.android.webview:") || process.startsWith("com.android.webview:")) &&
+                ":sandboxed_process" in process)
 
     private fun matchesTargetProcessMention(msg: String): Boolean =
-        targetPackageMentionRe.containsMatchIn(msg) || ":sandboxed_process" in msg
-
-    private fun mentionsOtherProcess(msg: String): Boolean {
-        val m = ANDROID_RUNTIME_PROC_RE.find(msg) ?: return false
-        return !matchesTargetProcess(m.groupValues[1])
-    }
+        targetPackageMentionRe.containsMatchIn(msg) ||
+            (("com.google.android.webview:" in msg || "com.android.webview:" in msg) && ":sandboxed_process" in msg)
 
     fun drainLogcatErrors(): List<String> = synchronized(logcatLock) { logcatQueue.toList().also { logcatQueue.clear() } }
     fun consumeFatalLogcatSignal(): Boolean = fatalLogcatObserved.getAndSet(false)
@@ -261,10 +253,13 @@ class OsOracle(
             put("timestamp", entry.timestamp); put("dropbox", excerpt)
         }
         for ((entry, excerpt) in newDropbox) {
-            if (entry.isAnr && !usedAnrDropbox && anrs.isEmpty() && alreadyReportedAnrPids.isEmpty()) {
+            val dropboxPid = DROPBOX_PID_RE.find(excerpt)?.groupValues?.get(1)?.toIntOrNull()
+            if (entry.isAnr && !usedAnrDropbox && anrs.isEmpty() &&
+                (dropboxPid == null || dropboxPid !in alreadyReportedAnrPids)
+            ) {
                 anrs.add(dropboxJson(entry, excerpt)); usedAnrDropbox = true
             } else if (!entry.isAnr && !usedCrashDropbox && crashes.isEmpty() &&
-                (entry.tag == "data_app_native_crash" || alreadyReportedCrashPids.isEmpty())
+                (entry.tag == "data_app_native_crash" || dropboxPid == null || dropboxPid !in alreadyReportedCrashPids)
             ) {
                 crashes.add(dropboxJson(entry, excerpt)); usedCrashDropbox = true
             }
@@ -272,12 +267,20 @@ class OsOracle(
         return PostMortem(crashes, anrs)
     }
 
+    private fun matchesDropboxContent(printed: String): Boolean =
+        printed.lineSequence().any { line ->
+            val trimmed = line.trim()
+            (trimmed.startsWith("Process:") || trimmed.startsWith("Package:") || trimmed.startsWith("Cmd line:") || ">>>" in trimmed) &&
+                matchesTargetProcessMention(trimmed)
+        }
+
     private fun collectNewDropboxExcerpts(): List<Pair<DropboxEntry, String>> {
         val listing = runCatching { adb.shell("dumpsys dropbox ${DROPBOX_TAGS.joinToString(" ")}", timeoutSeconds = 5) }.getOrNull()
             ?: return emptyList()
-        return parseDropboxList(listing).filter { seenDropboxKeys.add(it.key) }.takeLast(MAX_DROPBOX_FETCHES).mapNotNull { entry ->
+        return parseDropboxList(listing).filter { it.key !in seenDropboxKeys }.takeLast(MAX_DROPBOX_FETCHES).mapNotNull { entry ->
+            seenDropboxKeys.add(entry.key)
             val printed = runCatching { adb.shell("dumpsys dropbox --print ${entry.timestamp}", timeoutSeconds = 5) }.getOrNull()
-                ?.takeIf { packageName in it } ?: return@mapNotNull null
+                ?.takeIf(::matchesDropboxContent) ?: return@mapNotNull null
             entry to printed.take(maxDropboxExcerptChars).trim()
         }
     }
@@ -307,6 +310,7 @@ class OsOracle(
         private val LOGCAT_BRIEF_RE = Regex("""^([VDIWEFS])/([^\s(]+)\s*\(\s*(\d+)\):\s?(.*)$""")
         private val TOMBSTONE_PID_RE = Regex("""pid:\s*(\d+)\b.*>>>\s*([^\s<]+)\s*<<<""")
         private val ANDROID_RUNTIME_PROC_RE = Regex("""Process:\s*([^\s,]+)(?:,\s*PID:\s*(\d+))?""")
+        private val DROPBOX_PID_RE = Regex("""(?i)\bpid\s*[:=]\s*(\d+)\b""")
         private val TIMESTAMP_RE = Regex("""timestamp=([0-9]{4}-[0-9]{2}-[0-9]{2}\s+[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?)""")
         private val PID_RE = Regex("""\bpid=(\d+)""")
         private val PROCESS_RE = Regex("""\bprocess=(\S+)""")

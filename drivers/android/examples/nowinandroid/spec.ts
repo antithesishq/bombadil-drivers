@@ -199,7 +199,8 @@ export const articleTapOpensItsLink = always(() => {
     () =>
       tapped.current === null ||
       !cards.has(tapped.current) ||
-      blocked.current.some(isWebLink),
+      blocked.current.some(isWebLink) ||
+      !inApp(),
   );
 });
 
@@ -283,21 +284,35 @@ const scroll = actions(() =>
     : [],
 );
 
-/** Types into the search field when it's focused (replacing previous text) or submits via IME. */
+const SEARCH_TERMS = [
+  "android",
+  "compose",
+  "kotlin",
+  "jetpack",
+  "performance",
+  "news",
+  "testing",
+  "wear",
+];
+
+/** Types into the search field (focusing it if needed) with realistic + random queries, or submits via IME. */
 const typeText = actions(() => {
-  if (!inApp() || !nodes.current.some((n) => n.focused && n.editable)) {
-    return [];
-  }
-  return [
+  if (!inApp()) return [];
+  const editable = nodes.current.filter((n) => n.editable && n.enabled);
+  if (editable.length === 0) return [];
+  const focused = editable.find((n) => n.focused);
+  const target = focused ? undefined : { node: editable[0].id };
+  const queries = [
+    ...SEARCH_TERMS.map((text) => ({
+      TypeText: target ? { text, into: target, replace: true } : { text, replace: true },
+    })),
     {
-      TypeText: {
-        text: string({ Regexp: "[a-z]{1,8}( [a-z]{1,8})?" }),
-        replace: true,
-      },
+      TypeText: target
+        ? { text: string({ Regexp: "[a-z]{1,8}( [a-z]{1,8})?" }), into: target, replace: true }
+        : { text: string({ Regexp: "[a-z]{1,8}( [a-z]{1,8})?" }), replace: true },
     },
-    "ImeAction",
-    "Enter",
   ];
+  return focused ? [...queries, "ImeAction", "Enter"] : queries;
 });
 
 /** Back, except where it would close the app. */

@@ -24,8 +24,8 @@ import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
 import java.time.temporal.ChronoUnit
 import java.util.Base64
+import java.util.LinkedHashMap
 import java.util.Locale
-import java.util.concurrent.ConcurrentHashMap
 import javax.net.ssl.KeyManagerFactory
 import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLSocket
@@ -44,11 +44,18 @@ internal class MitmCertificateAuthority private constructor(
     val androidCertFile: File,
     private val log: (String) -> Unit,
 ) : Closeable {
-    private val leafContexts = ConcurrentHashMap<String, SSLContext>()
+    private val leafLock = Any()
+    private val leafContexts = object : LinkedHashMap<String, SSLContext>(64, 0.75f, true) {
+        override fun removeEldestEntry(eldest: Map.Entry<String, SSLContext>?): Boolean = size > MAX_CACHED_LEAF_CONTEXTS
+    }
     private val rng = SecureRandom()
 
-    fun sslContextForHost(rawHost: String): SSLContext =
-        leafContexts.computeIfAbsent(sanitizeHost(rawHost), ::generateLeafContext)
+    fun sslContextForHost(rawHost: String): SSLContext {
+        val key = sanitizeHost(rawHost)
+        synchronized(leafLock) { leafContexts[key]?.let { return it } }
+        val created = generateLeafContext(key)
+        synchronized(leafLock) { return leafContexts.getOrPut(key) { created } }
+    }
 
     fun wrapTransparentTlsSocket(client: Socket, consumedRecord: ByteArray, sniHost: String, soTimeoutMs: Int): SSLSocket =
         (sslContextForHost(sniHost).socketFactory.createSocket(client, ByteArrayInputStream(consumedRecord), true) as SSLSocket)
@@ -60,7 +67,7 @@ internal class MitmCertificateAuthority private constructor(
 
     private fun generateLeafContext(host: String): SSLContext {
         val now = Instant.now()
-        val subjectDer = derName(listOf(OID_CN to host))
+        val subjectDer = derName(listOf(OID_CN to host.take(MAX_CN_LENGTH)))
         val sanEntry = if (IPV4_REGEX.matches(host) || ':' in host) {
             val ipBytes = runCatching { InetAddress.getByName(host).address }.getOrNull()
             if (ipBytes != null) derTag(0x87, ipBytes) else derTag(0x82, host.toByteArray(Charsets.US_ASCII))
@@ -92,13 +99,15 @@ internal class MitmCertificateAuthority private constructor(
     }
 
     override fun close() {
-        leafContexts.clear()
+        synchronized(leafLock) { leafContexts.clear() }
         runCatching { tempDir.deleteRecursively() }.onFailure { log("Failed to delete temp CA directory ${tempDir.path}: ${it.message}") }
     }
 
     companion object {
         const val TLS_HANDSHAKE_RECORD_TYPE = 0x16
         private const val MAX_TLS_RECORD_LEN = 16384
+        private const val MAX_CACHED_LEAF_CONTEXTS = 256
+        private const val MAX_CN_LENGTH = 64
         private val IPV4_REGEX = Regex("""^\d{1,3}(\.\d{1,3}){3}$""")
         private val SAFE_HOST_REGEX = Regex("""^[a-zA-Z0-9._:-]+$""")
         private val UTC_TIME_FMT = DateTimeFormatter.ofPattern("yyMMddHHmmss'Z'").withZone(ZoneOffset.UTC)

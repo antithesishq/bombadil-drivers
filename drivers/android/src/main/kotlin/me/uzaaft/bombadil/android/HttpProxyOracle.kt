@@ -21,6 +21,7 @@ import java.net.http.HttpTimeoutException
 import java.security.cert.X509Certificate
 import java.time.Duration
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -70,6 +71,8 @@ class HttpProxyOracle(
     @Volatile internal var upstreamTargetResolver: ((String, String, Int) -> Pair<String, Int>)? = null
     private var cachedHttpClient: HttpClient? = null
     private var cachedHttpClientSsl: SSLContext? = null
+    private val activeSockets = ConcurrentHashMap.newKeySet<Socket>()
+    private var shutdownHook: Thread? = null
 
     val isActive: Boolean get() = active
     val localPort: Int? get() = boundPort
@@ -98,6 +101,7 @@ class HttpProxyOracle(
                     device.installGlobalProxy(port)
                 }
                 active = true
+                registerShutdownHookLocked()
                 return true
             } catch (e: Throwable) {
                 log("Failed to start HttpProxyOracle on ${adb.serial}: ${e.message}")
@@ -121,11 +125,27 @@ class HttpProxyOracle(
     fun cleanupStaleDeviceState() { if (enabled) device.cleanupStaleDeviceState() }
     override fun close() = synchronized(lifecycleLock) { closeLocked() }
 
+    private fun registerShutdownHookLocked() {
+        if (shutdownHook != null) return
+        val hook = Thread({ runCatching { close() } }, "bombadil-proxy-shutdown")
+        runCatching { Runtime.getRuntime().addShutdownHook(hook) }.onSuccess { shutdownHook = hook }
+    }
+
     private fun closeLocked() {
         closing = true; active = false; rootMitm = false
+        shutdownHook?.let { hook ->
+            shutdownHook = null
+            runCatching { Runtime.getRuntime().removeShutdownHook(hook) }
+        }
         runCatching { serverSocket?.close() }; serverSocket = null; boundPort = null
+        activeSockets.toList().forEach { runCatching { it.close() } }
+        activeSockets.clear()
         acceptThread?.interrupt(); acceptThread = null
         workers?.let { it.shutdownNow(); runCatching { it.awaitTermination(2, TimeUnit.SECONDS) } }; workers = null
+        synchronized(this) {
+            runCatching { (cachedHttpClient as? AutoCloseable)?.close() }
+            cachedHttpClient = null; cachedHttpClientSsl = null
+        }
         device.teardown()
         runCatching { ca?.close() }; ca = null
     }
@@ -153,6 +173,7 @@ class HttpProxyOracle(
     }
 
     private fun handleClient(client: Socket) {
+        activeSockets.add(client)
         try {
             client.soTimeout = CLIENT_SOCKET_TIMEOUT_MS; client.tcpNoDelay = true
             val rawIn = client.getInputStream()
@@ -178,6 +199,7 @@ class HttpProxyOracle(
         } catch (e: Throwable) {
             if (!closing) log("Proxy connection error: ${e.message}")
         } finally {
+            activeSockets.remove(client)
             runCatching { client.close() }
         }
     }
@@ -196,10 +218,14 @@ class HttpProxyOracle(
             val headers = readHttpHeaders(input) ?: return
 
             if (method == "CONNECT" && !isTls) { handleConnect(socket, output, target); return }
-            val bodyBytes = readHttpBody(input, headers)
             val resolved = resolveRequestTarget(target, headers, isTls, defaultHost, defaultPort)
                 ?: return writeSimpleResponse(output, 400, "Missing Host")
             if (blockIfDisallowed(method, resolved.host, resolved.fullUrl, output)) return
+            if (headers.any { it.first.equals("Expect", true) && it.second.contains("100-continue", true) }) {
+                output.write("HTTP/1.1 100 Continue\r\n\r\n".toByteArray(Charsets.US_ASCII))
+                output.flush()
+            }
+            val bodyBytes = readHttpBody(input, headers)
             if (isUpgradeRequest(headers)) {
                 handleUpgradeTunnel(socket, method, resolved, headers, bodyBytes, output)
                 return
@@ -318,7 +344,7 @@ class HttpProxyOracle(
                 clientSocket.soTimeout = TUNNEL_SOCKET_TIMEOUT_MS
                 tunnelBidirectional(clientSocket, up)
             } else {
-                val respBody = readHttpBody(upIn, respHeaders)
+                val respBody = readHttpBody(upIn, respHeaders, closeDelimited = statusCode != 204 && statusCode != 304 && statusCode !in 100..199 && method != "HEAD")
                 if (respBody.isNotEmpty()) { clientOutput.write(respBody); clientOutput.flush() }
             }
         }
@@ -329,8 +355,13 @@ class HttpProxyOracle(
         bodyBytes: ByteArray, clientOutput: OutputStream, closeAfterResponse: Boolean,
     ): Boolean {
         val (targetHost, targetPort) = upstreamTargetResolver?.invoke(target.scheme, target.host, target.port) ?: (target.host to target.port)
+        val uri = try {
+            URI.create(formatCanonicalUrl(target.scheme, targetHost, targetPort, if (target.pathAndQuery == "*") "/" else target.pathAndQuery))
+        } catch (e: IllegalArgumentException) {
+            writeSimpleResponse(clientOutput, 400, "Invalid Request URI: ${e.message}"); return false
+        }
         val reqBuilder = HttpRequest.newBuilder()
-            .uri(URI.create(formatCanonicalUrl(target.scheme, targetHost, targetPort, if (target.pathAndQuery == "*") "/" else target.pathAndQuery)))
+            .uri(uri)
             .timeout(Duration.ofMillis(upstreamTimeoutMs))
         for ((name, value) in headers) {
             if (name.lowercase(Locale.ROOT) !in RESTRICTED_REQUEST_HEADERS) runCatching { reqBuilder.header(name, value) }
@@ -563,23 +594,55 @@ class HttpProxyOracle(
             }
         }
 
-        private fun readHttpBody(input: InputStream, headers: List<Pair<String, String>>): ByteArray {
-            if (headers.firstOrNull { it.first.equals("Transfer-Encoding", true) }?.second?.contains("chunked", true) == true) {
+        private fun readHttpBody(
+            input: InputStream,
+            headers: List<Pair<String, String>>,
+            closeDelimited: Boolean = false,
+        ): ByteArray {
+            val isChunked = headers.any { it.first.equals("Transfer-Encoding", true) && it.second.contains("chunked", true) }
+            if (isChunked) {
                 val out = ByteArrayOutputStream()
                 while (true) {
-                    val size = readHttpLine(input)?.substringBefore(';')?.trim()?.toIntOrNull(16) ?: break
-                    if (size == 0) { while (!readHttpLine(input).isNullOrEmpty()) {}; break }
-                    check(out.size() + size <= MAX_BODY_BYTES) { "HTTP chunked body exceeded limit" }
+                    val sizeLine = readHttpLine(input) ?: throw EOFException("Truncated chunked body")
+                    val sizeLong = sizeLine.substringBefore(';').trim().toLongOrNull(16)
+                        ?: throw IllegalArgumentException("Invalid chunk size: $sizeLine")
+                    check(sizeLong >= 0L) { "Negative chunk size: $sizeLong" }
+                    if (sizeLong == 0L) {
+                        while (!readHttpLine(input).isNullOrEmpty()) {}
+                        break
+                    }
+                    check(sizeLong <= MAX_BODY_BYTES && out.size().toLong() + sizeLong <= MAX_BODY_BYTES) {
+                        "HTTP chunked body exceeded limit"
+                    }
+                    val size = sizeLong.toInt()
                     val chunk = input.readNBytes(size)
-                    if (chunk.size < size) break
-                    out.write(chunk); readHttpLine(input)
+                    if (chunk.size < size) throw EOFException("Truncated chunk payload")
+                    out.write(chunk)
+                    readHttpLine(input) ?: throw EOFException("Missing CRLF after chunk")
                 }
                 return out.toByteArray()
             }
-            val len = headers.firstOrNull { it.first.equals("Content-Length", true) }?.second?.trim()?.toIntOrNull() ?: 0
-            if (len <= 0) return ByteArray(0)
-            check(len <= MAX_BODY_BYTES) { "HTTP body exceeded limit: $len" }
-            return input.readNBytes(len).takeIf { it.size == len } ?: ByteArray(0)
+            val clHeader = headers.firstOrNull { it.first.equals("Content-Length", true) }?.second?.trim()
+            if (clHeader != null) {
+                val lenLong = clHeader.toLongOrNull() ?: throw IllegalArgumentException("Invalid Content-Length: $clHeader")
+                check(lenLong >= 0L) { "Negative Content-Length: $lenLong" }
+                if (lenLong == 0L) return ByteArray(0)
+                check(lenLong <= MAX_BODY_BYTES) { "HTTP body exceeded limit: $lenLong" }
+                val len = lenLong.toInt()
+                val body = input.readNBytes(len)
+                if (body.size < len) throw EOFException("Truncated HTTP body (expected $len, got ${body.size})")
+                return body
+            }
+            if (!closeDelimited) return ByteArray(0)
+            val out = ByteArrayOutputStream()
+            val buf = ByteArray(8192)
+            while (true) {
+                val n = input.read(buf)
+                if (n <= 0) break
+                check(out.size() + n <= MAX_BODY_BYTES) { "HTTP close-delimited body exceeded limit" }
+                out.write(buf, 0, n)
+            }
+            return out.toByteArray()
         }
 
         private fun reasonPhrase(status: Int): String = REASON_PHRASES[status] ?: if (status in 200..299) "OK" else "Error"

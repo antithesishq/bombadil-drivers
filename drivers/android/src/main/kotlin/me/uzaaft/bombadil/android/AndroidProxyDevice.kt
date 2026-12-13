@@ -44,6 +44,7 @@ internal class AndroidProxyDevice(
                 adb.shell("if [ -d '$APEX_CACERTS_DIR' ]; then echo '$APEX_CACERTS_DIR'; else echo '$LEGACY_CACERTS_DIR'; fi", 5).trim()
             }.getOrDefault(APEX_CACERTS_DIR).ifEmpty { APEX_CACERTS_DIR }
             val escapedPkg = shellSingleQuote(packageName)
+            conscryptMounted = true; mountedCacertsDir = targetCacerts
             adb.shell(
                 "set -e; TMP_CACERTS='$TMP_CACERTS_DIR'; APEX_CACERTS='$targetCacerts'; CERT_FILE='$deviceCert'; " +
                     "umount \"\$APEX_CACERTS\" 2>/dev/null || true; umount \"\$TMP_CACERTS\" 2>/dev/null || true; " +
@@ -58,12 +59,12 @@ internal class AndroidProxyDevice(
                     "nsenter --mount=/proc/\$ZPID/ns/mnt -- mount --bind \"\$TMP_CACERTS\" \"\$APEX_CACERTS\" 2>/dev/null || true; done",
                 timeoutSeconds = 15,
             )
-            conscryptMounted = true; mountedCacertsDir = targetCacerts
 
             val appUid = parsePackageUid(adb.shell("dumpsys package $escapedPkg", timeoutSeconds = 10))
             if (appUid != null) {
                 val ports = proxyPorts.ifEmpty { DEFAULT_PROXY_PORTS }
                 cleanupIptables()
+                iptablesInstalled = true
                 val natRules = buildString {
                     append("set -e; ")
                     append("iptables -t nat -N $IPTABLES_CHAIN; ")
@@ -83,7 +84,23 @@ internal class AndroidProxyDevice(
                         adb.shell(quicCmd, timeoutSeconds = 10)
                     }.onFailure { log("QUIC UDP 443 reject rule skipped: ${it.message}") }
                 }
-                iptablesInstalled = true
+                // Best-effort IPv6 containment so apps cannot bypass IPv4 NAT REDIRECT via AAAA records.
+                runCatching {
+                    val v6Cmd = buildString {
+                        append("set -e; ")
+                        append("ip6tables -t filter -N $IPTABLES_CHAIN; ")
+                        for (dport in ports) {
+                            append("(ip6tables -t filter -A $IPTABLES_CHAIN -m owner --uid-owner $appUid -p tcp --dport $dport ! -d ::1 -j REJECT 2>/dev/null || ")
+                            append("ip6tables -t filter -A $IPTABLES_CHAIN -m owner --uid-owner $appUid -p tcp --dport $dport ! -d ::1 -j DROP); ")
+                        }
+                        if (blockQuic && 443 in ports) {
+                            append("(ip6tables -t filter -A $IPTABLES_CHAIN -m owner --uid-owner $appUid -p udp --dport 443 ! -d ::1 -j REJECT 2>/dev/null || ")
+                            append("ip6tables -t filter -A $IPTABLES_CHAIN -m owner --uid-owner $appUid -p udp --dport 443 ! -d ::1 -j DROP); ")
+                        }
+                        append("ip6tables -t filter -I OUTPUT 1 -j $IPTABLES_CHAIN")
+                    }
+                    adb.shell(v6Cmd, timeoutSeconds = 10)
+                }.onFailure { log("IPv6 containment rule skipped: ${it.message}") }
             } else {
                 log("Could not resolve UID for $packageName; using global http_proxy with mounted MITM CA")
                 installGlobalProxy(port)
@@ -95,12 +112,15 @@ internal class AndroidProxyDevice(
     fun cleanupIptables() {
         runCatching {
             adb.shell(
-                "iptables -t nat -D OUTPUT -j $IPTABLES_CHAIN 2>/dev/null || true; " +
+                "while iptables -t nat -D OUTPUT -j $IPTABLES_CHAIN 2>/dev/null; do :; done; " +
                     "iptables -t nat -F $IPTABLES_CHAIN 2>/dev/null || true; " +
                     "iptables -t nat -X $IPTABLES_CHAIN 2>/dev/null || true; " +
-                    "iptables -t filter -D OUTPUT -j $IPTABLES_CHAIN 2>/dev/null || true; " +
+                    "while iptables -t filter -D OUTPUT -j $IPTABLES_CHAIN 2>/dev/null; do :; done; " +
                     "iptables -t filter -F $IPTABLES_CHAIN 2>/dev/null || true; " +
-                    "iptables -t filter -X $IPTABLES_CHAIN 2>/dev/null || true",
+                    "iptables -t filter -X $IPTABLES_CHAIN 2>/dev/null || true; " +
+                    "while ip6tables -t filter -D OUTPUT -j $IPTABLES_CHAIN 2>/dev/null; do :; done; " +
+                    "ip6tables -t filter -F $IPTABLES_CHAIN 2>/dev/null || true; " +
+                    "ip6tables -t filter -X $IPTABLES_CHAIN 2>/dev/null || true",
                 timeoutSeconds = 10,
             )
         }.onFailure { log("Failed to flush $IPTABLES_CHAIN iptables chain: ${it.message}") }
@@ -108,7 +128,16 @@ internal class AndroidProxyDevice(
 
     fun cleanupStaleDeviceState() {
         cleanupIptables()
-        runCatching { adb.shell("settings delete global http_proxy", timeoutSeconds = 5) }
+        runCatching {
+            adb.shell(
+                "settings delete global http_proxy 2>/dev/null || true; " +
+                    "umount '$APEX_CACERTS_DIR' 2>/dev/null || true; " +
+                    "umount '$LEGACY_CACERTS_DIR' 2>/dev/null || true; " +
+                    "umount '$TMP_CACERTS_DIR' 2>/dev/null || true; " +
+                    "rm -rf '$TMP_CACERTS_DIR'",
+                timeoutSeconds = 10,
+            )
+        }
     }
 
     fun teardownRootMitm() {
