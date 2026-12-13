@@ -15,7 +15,7 @@ use crate::{
     journal::{Journal, LogBatch, LogOptions},
     model::{
         Action, Input, LifecycleAction, MachineState, MouseButton, Node,
-        NotApplied, WindowAction, WindowInfo, resolve,
+        NotApplied, Segment, WindowAction, WindowInfo, resolve,
     },
     processes::{self, ProcessInfo, SignalAction},
     screenshot::{ScreenshotBlob, WaylandScreencast},
@@ -659,30 +659,13 @@ impl Backend for DesktopBackend {
                     (Instant::now() + IO_TO, Duration::from_millis(2));
                 loop {
                     let snap = self.snapshot()?;
-                    let hit_bounds = |n: &Node| {
-                        n.window_bounds.is_some_and(|[bx, by, bw, bh]| {
-                            let (x0, y0) = (f64::from(bx), f64::from(by));
-                            let (x1, y1) = (
-                                f64::from(bx.saturating_add(bw)),
-                                f64::from(by.saturating_add(bh)),
-                            );
-                            cx >= x0 && cx <= x1 && cy >= y0 && cy <= y1
-                        })
-                    };
-                    let focused = resolve(&snap, &action.target)
-                        .is_ok_and(|n| n.focused)
-                        || snap.iter().any(|n| {
-                            n.focused
-                                && (n.selector.starts_with(&action.target)
-                                    || (matches!(
-                                        action.input,
-                                        Input::ReplaceText { .. }
-                                    ) && n.editable
-                                        && Some(&n.selector)
-                                            != prev_focused.as_ref()
-                                        && hit_bounds(n)))
-                        });
-                    if focused {
+                    if is_target_focused(
+                        &snap,
+                        action,
+                        pos,
+                        (cx, cy),
+                        prev_focused.as_deref(),
+                    ) {
                         break;
                     }
                     let act = self.comp.active_window()?;
@@ -765,5 +748,203 @@ impl Backend for DesktopBackend {
         }
         let _ = self.child.wait();
         Ok(())
+    }
+}
+
+fn focus_scope(target: &[Segment], win_pos: usize) -> &[Segment] {
+    let pos = target
+        .iter()
+        .rposition(|s| {
+            matches!(s.role.as_str(), "Dialog" | "Alert" | "Frame" | "Window")
+        })
+        .unwrap_or(win_pos);
+    &target[..=pos]
+}
+
+fn is_target_focused(
+    snap: &[Node],
+    action: &Action,
+    win_pos: usize,
+    (cx, cy): (f64, f64),
+    prev_focused: Option<&[Segment]>,
+) -> bool {
+    if resolve(snap, &action.target).is_ok_and(|n| n.focused) {
+        return true;
+    }
+    let hit_bounds = |n: &Node| {
+        n.window_bounds.is_some_and(|[bx, by, bw, bh]| {
+            let (x0, y0) = (f64::from(bx), f64::from(by));
+            let (x1, y1) = (
+                f64::from(bx.saturating_add(bw)),
+                f64::from(by.saturating_add(bh)),
+            );
+            cx >= x0 && cx <= x1 && cy >= y0 && cy <= y1
+        })
+    };
+    if snap.iter().any(|n| {
+        n.focused
+            && (n.selector.starts_with(&action.target)
+                || (matches!(action.input, Input::ReplaceText { .. })
+                    && n.editable
+                    && prev_focused != Some(n.selector.as_slice())
+                    && hit_bounds(n)))
+    }) {
+        return true;
+    }
+    // WAI-ARIA comboboxes with aria-activedescendant (e.g. Electron/Chromium
+    // command palettes) expose AT-SPI STATE_FOCUSED on the active popup option
+    // while DOM keyboard focus stays on the expanded editable ComboBox input.
+    let aria_combobox = resolve(snap, &action.target).is_ok_and(|t| {
+        t.editable
+            && t.expanded == Some(true)
+            && t.selector.last().is_some_and(|s| s.role == "ComboBox")
+    });
+    if aria_combobox {
+        let scope = focus_scope(&action.target, win_pos);
+        return snap.iter().any(|n| {
+            n.focused
+                && n.selector.starts_with(scope)
+                && n.selector.last().is_some_and(|s| {
+                    matches!(
+                        s.role.as_str(),
+                        "ListItem" | "MenuItem" | "TreeItem" | "TableCell"
+                    )
+                })
+        });
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Expectation;
+
+    fn seg(role: &str, name: &str) -> Segment {
+        Segment {
+            role: role.into(),
+            name: name.into(),
+            index: None,
+        }
+    }
+
+    fn node(
+        selector: Vec<Segment>,
+        focused: bool,
+        editable: bool,
+        expanded: Option<bool>,
+        window_bounds: Option<[i32; 4]>,
+    ) -> Node {
+        Node {
+            selector,
+            enabled: true,
+            showing: true,
+            focused,
+            selected: false,
+            editable,
+            checked: None,
+            expanded,
+            pressed: None,
+            actions: Vec::new(),
+            window_bounds,
+            text: Some(String::new()),
+            value: None,
+            active: false,
+        }
+    }
+
+    #[test]
+    fn aria_combobox_activedescendant_focus_is_scoped_and_requires_expanded() {
+        let combo_sel = vec![
+            seg("Application", "electron"),
+            seg("Frame", "T3 Code"),
+            seg("Dialog", "Command palette"),
+            seg("ComboBox", "Search..."),
+        ];
+        let item_in_dlg = vec![
+            seg("Application", "electron"),
+            seg("Frame", "T3 Code"),
+            seg("Dialog", "Command palette"),
+            seg("ListBox", ""),
+            seg("ListItem", "New project"),
+        ];
+        let item_outside_dlg = vec![
+            seg("Application", "electron"),
+            seg("Frame", "T3 Code"),
+            seg("ListItem", "Sidebar item"),
+        ];
+        let action = Action {
+            target: combo_sel.clone(),
+            input: Input::ReplaceText {
+                text: "hello".into(),
+            },
+            expect: Expectation::Text {
+                target: combo_sel.clone(),
+                value: "hello".into(),
+            },
+        };
+
+        // Expanded editable ComboBox + focused ListItem inside same Dialog => focused.
+        let snap_ok = vec![
+            node(
+                combo_sel.clone(),
+                false,
+                true,
+                Some(true),
+                Some([345, 76, 556, 35]),
+            ),
+            node(
+                item_in_dlg.clone(),
+                true,
+                false,
+                None,
+                Some([345, 150, 552, 48]),
+            ),
+        ];
+        assert!(is_target_focused(
+            &snap_ok,
+            &action,
+            1,
+            (623.0, 93.0),
+            Some(&item_in_dlg)
+        ));
+
+        // Collapsed ComboBox must NOT match.
+        let snap_collapsed = vec![
+            node(
+                combo_sel.clone(),
+                false,
+                true,
+                Some(false),
+                Some([345, 76, 556, 35]),
+            ),
+            node(item_in_dlg, true, false, None, Some([345, 150, 552, 48])),
+        ];
+        assert!(!is_target_focused(
+            &snap_collapsed,
+            &action,
+            1,
+            (623.0, 93.0),
+            None
+        ));
+
+        // Focused ListItem outside the ComboBox's Dialog must NOT match.
+        let snap_outside = vec![
+            node(combo_sel, false, true, Some(true), Some([345, 76, 556, 35])),
+            node(
+                item_outside_dlg,
+                true,
+                false,
+                None,
+                Some([10, 100, 200, 30]),
+            ),
+        ];
+        assert!(!is_target_focused(
+            &snap_outside,
+            &action,
+            1,
+            (623.0, 93.0),
+            None
+        ));
     }
 }
