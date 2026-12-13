@@ -132,6 +132,9 @@ pub fn snapshot() -> Result<Vec<ProcessInfo>> {
                 read_stat(&p.join("stat"), &mut small)?;
             ensure!(sp == pid, "stat PID mismatch");
             let n = File::open(p.join("status"))?.read(&mut small)?;
+            if n == 0 {
+                return Err(io::Error::from(io::ErrorKind::NotFound).into());
+            }
             let uid = String::from_utf8_lossy(&small[..n])
                 .lines()
                 .find_map(|l| l.strip_prefix("Uid:"))

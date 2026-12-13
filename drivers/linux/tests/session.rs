@@ -507,3 +507,111 @@ fn cli_requires_explicit_input_before_touching_transport() {
         String::from_utf8_lossy(&refused.stderr).contains("input is disabled")
     );
 }
+
+#[test]
+fn vm_events_survive_intermediate_polls_and_windows_error_faults_cleanly() {
+    struct VmPollFixture {
+        inner: Fixture,
+        polls: usize,
+        events: Vec<Value>,
+        fail_windows: bool,
+    }
+    impl Backend for VmPollFixture {
+        fn observe(&mut self) -> Result<(bool, Vec<Node>)> {
+            self.polls += 1;
+            if self.polls == 2 {
+                self.events.push(json!({"event":"RESET"}));
+            }
+            if self.polls >= 4 {
+                self.inner.nodes[0].text = Some("done".into());
+            }
+            self.inner.observe()
+        }
+        fn windows(
+            &mut self,
+        ) -> Result<Vec<bombadil_linux::model::WindowInfo>> {
+            if self.fail_windows {
+                anyhow::bail!("guest windows disconnected");
+            }
+            Ok(Vec::new())
+        }
+        fn logs(&mut self) -> Result<Vec<LogBatch>> {
+            self.inner.logs()
+        }
+        fn apply(&mut self, _: &Action) -> Result<()> {
+            Ok(())
+        }
+        fn terminate(&mut self) -> Result<()> {
+            self.inner.terminate()
+        }
+        fn machine(&mut self) -> Result<Option<MachineState>> {
+            let mut m = self.inner.machine.clone().unwrap();
+            m.events = self.events.clone();
+            Ok(Some(m))
+        }
+        fn commit_observation(&mut self) {
+            self.events.clear();
+        }
+    }
+
+    let mut base = Fixture::new();
+    base.machine = Some(
+        serde_json::from_value(json!({
+            "power":"running", "agentConnected":true, "bootId":"b1",
+            "applicationGeneration":1, "transition":null, "events":[], "fault":null,
+        }))
+        .unwrap(),
+    );
+    let mut sess = Session::new(
+        VmPollFixture {
+            inner: base,
+            polls: 0,
+            events: Vec::new(),
+            fail_windows: false,
+        },
+        Duration::from_secs(1),
+    )
+    .unwrap();
+    let initial = sess.observe().unwrap();
+    let op: Operation = serde_json::from_value(text("done")).unwrap();
+    sess.apply(op, &initial).unwrap();
+    let observed = sess.observe().unwrap();
+    assert_eq!(observed.outcome, Some(true));
+    assert_eq!(
+        observed.machine.as_ref().unwrap().events,
+        vec![json!({"event":"RESET"})]
+    );
+    // Committed events were drained so the next observation sees no duplicates.
+    let next = sess.observe().unwrap();
+    assert!(next.machine.as_ref().unwrap().events.is_empty());
+
+    // Now test windows() failure in VM mode turns into a fault + outcome=false.
+    let mut base2 = Fixture::new();
+    base2.machine = Some(
+        serde_json::from_value(json!({
+            "power":"running", "agentConnected":true, "bootId":"b1",
+            "applicationGeneration":1, "transition":null, "events":[], "fault":null,
+        }))
+        .unwrap(),
+    );
+    let mut sess2 = Session::new(
+        VmPollFixture {
+            inner: base2,
+            polls: 10,
+            events: Vec::new(),
+            fail_windows: true,
+        },
+        Duration::from_secs(1),
+    )
+    .unwrap();
+    let init2 = sess2.observe().unwrap();
+    assert!(
+        init2
+            .machine
+            .as_ref()
+            .unwrap()
+            .fault
+            .as_deref()
+            .is_some_and(|f| f.contains("guest windows failed"))
+    );
+}

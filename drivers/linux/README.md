@@ -14,11 +14,10 @@ Build from the repository root with `nix build .#linux`, or enter
   AT-SPI2 tree over `org.a11y.Bus` via single-RTT `org.a11y.atspi.Cache.GetItems`
   (supporting both modern and Qt 6 legacy cache signatures, with automatic
   pipelined BFS fallback for Chromium/Electron or apps without a populated
-  cache), hydrates `Component.GetExtents`, `Action`, and `Text` concurrently
-  with an event-invalidated bounds cache (`object:bounds-changed`,
-  `object:children-changed`, `window:*`, and compositor window geometry
-  changes), and watches coalesced `org.a11y.atspi.Event.{Object,Window}` signals
-  on a dedicated bus connection for sub-millisecond settling. Apps that do not
+  cache), hydrates fresh `Component.GetExtents`, `Text`, and `Value` plus cached
+  `Action` names concurrently, and watches coalesced
+  `org.a11y.atspi.Event.{Object,Window}` signals on a dedicated bus thread for
+  sub-millisecond settling. Apps that do not
   expose an AT-SPI2 tree (such as native Wayland / GPUI / wgpu / SDL apps)
   automatically operate in window-only mode using live compositor window
   metadata (`state.windows`) and `WindowAction` inputs. Use
@@ -26,12 +25,13 @@ Build from the repository root with `nix build .#linux`, or enter
 - **Compositor IPC (`compositor.rs`)**: Auto-detects Hyprland
   (`$XDG_RUNTIME_DIR/hypr/$HYPRLAND_INSTANCE_SIGNATURE/.socket.sock`) or Sway
   (`$SWAYSOCK`, i3-IPC binary protocol) over direct Unix sockets. Single
-  unrotated scale-1 monitor at `(0, 0)` and printable ASCII text are supported.
+  unrotated scale-1 monitor at `(0, 0)` is supported.
 - **Input (`input.rs`)**: Persistent pure-Rust Wayland
   `zwlr_virtual_pointer_manager_v1` and `zwp_virtual_keyboard_manager_v1`
   client (works unprivileged on headless Sway / wlroots / Hyprland without
   `/dev/uinput`), supporting left/right/middle click, double-click, scroll,
-  hover, full keyboard keys, modifier chords, and ASCII text typing.
+  hover, full keyboard keys, modifier chords, multiline ASCII, and Unicode text
+  typing via dynamic XKB `FOUR_LEVEL` keymaps.
 - **Screenshots & Damage Settling (`screenshot.rs`)**: Enabled by default in
   local mode (matching `bombadil-browser`: JPEG Q=50, graceful fallback if
   screencopy is absent, `--no-screenshots` to disable). Runs an asynchronous
@@ -94,7 +94,7 @@ coordinates) for non-AT-SPI apps and wait up to `--settle-ms` before observing
 `state.windows` and liveness (`appAlive`). Observations always report
 `settled:false`; an expectation is not proof that background work is finished.
 Ambiguous or unavailable targets fail closed. Uncertain input is never retried.
-Invalid action data returns `not_applied`; backend failures end the session.
+Invalid action data or pre-input target preconditions return `not_applied`; backend failures end the session.
 
 ## Journals and VM control
 

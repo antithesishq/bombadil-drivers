@@ -194,6 +194,17 @@ impl<B: Backend> Session<B> {
         } else {
             None
         };
+        let windows = if ok(&m) && alive == Some(true) {
+            match self.backend.windows() {
+                Ok(ws) => ws,
+                Err(e) => {
+                    fault(&mut m, "guest windows failed", e)?;
+                    Vec::new()
+                }
+            }
+        } else {
+            Vec::new()
+        };
         if m.as_ref().is_some_and(|x| x.fault.is_some())
             && self.pending.is_some()
         {
@@ -201,11 +212,7 @@ impl<B: Backend> Session<B> {
         }
         let up = ok(&m) && alive == Some(true);
         let shot = if up { self.backend.screenshot()? } else { None };
-        let windows = if up {
-            self.backend.windows()?
-        } else {
-            Vec::new()
-        };
+        self.backend.commit_observation();
         Ok(Some((
             DesktopState {
                 timestamp: SystemTime::now(),

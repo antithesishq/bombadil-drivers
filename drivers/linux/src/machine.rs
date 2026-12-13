@@ -278,8 +278,10 @@ impl VmBackend {
                         eprintln!(
                             "[bombadil-linux] guest launch failed ({e:#})"
                         );
-                        self.st.fault =
-                            Some(format!("guest launch failed: {e:#}"));
+                        if self.st.transition.is_none() {
+                            self.st.fault =
+                                Some(format!("guest launch failed: {e:#}"));
+                        }
                     }
                 }
             }
@@ -376,9 +378,10 @@ impl Backend for VmBackend {
             self.st.fault = Some(format!("{e:#}"));
             self.st.agent_connected = false;
         }
-        let snap = self.st.clone();
+        Ok(Some(self.st.clone()))
+    }
+    fn commit_observation(&mut self) {
         self.st.events.clear();
-        Ok(Some(snap))
     }
     fn lifecycle(&mut self, a: &LifecycleAction) -> Result<()> {
         a.validate()?;

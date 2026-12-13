@@ -148,7 +148,7 @@ impl Journal {
                 let mut cmd = Command::new("journalctl");
                 cmd.args(["--boot", "--no-pager", "--output=json", "--all"]);
                 if opt.scope.user_unit.is_some() {
-                    cmd.arg("--user");
+                    cmd.args(["--user", "-q"]);
                 }
                 let mut ch = cmd
                     .args(args)
@@ -171,16 +171,10 @@ impl Journal {
                     "journal collection overflow"
                 );
                 ensure!(err.len() <= 65536, "journal diagnostic overflow");
-                let err_txt = String::from_utf8_lossy(&err);
-                let real_err: Vec<&str> = err_txt
-                    .lines()
-                    .map(str::trim)
-                    .filter(|l| !l.is_empty() && !l.starts_with("Hint:"))
-                    .collect();
                 ensure!(
-                    ch.wait().await?.success() && real_err.is_empty(),
+                    ch.wait().await?.success() && err.is_empty(),
                     "journalctl incomplete access: {}",
-                    real_err.join("; ")
+                    String::from_utf8_lossy(&err).trim()
                 );
                 out.split(|b| *b == b'\n')
                     .filter(|l| !l.is_empty())

@@ -185,7 +185,19 @@ impl Capturer {
                     revents: 0,
                 };
                 if unsafe { libc::poll(&mut p, 1, 50) } > 0 {
-                    let _ = g.read();
+                    if (p.revents & (libc::POLLERR | libc::POLLNVAL)) != 0 {
+                        bail!("Wayland screencopy connection closed");
+                    }
+                    if let Err(e) = g.read() {
+                        let would_block = matches!(
+                            &e,
+                            wayland_client::backend::WaylandError::Io(io)
+                                if io.kind() == std::io::ErrorKind::WouldBlock
+                        );
+                        if !would_block {
+                            return Err(e.into());
+                        }
+                    }
                 }
             }
         }

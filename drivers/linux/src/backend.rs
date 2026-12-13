@@ -54,6 +54,7 @@ pub trait Backend {
     fn machine(&mut self) -> Result<Option<MachineState>> {
         Ok(None)
     }
+    fn commit_observation(&mut self) {}
     fn lifecycle(&mut self, _: &LifecycleAction) -> Result<()> {
         bail!("requires VM")
     }

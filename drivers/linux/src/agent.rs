@@ -18,7 +18,7 @@ use crate::{
 };
 
 const MAX_MSG: u64 = 32 * 1024 * 1024;
-const AGENT_TIMEOUT: Duration = Duration::from_secs(20);
+const AGENT_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Serialize, Deserialize)]
 pub(crate) enum Req {
@@ -257,6 +257,12 @@ impl RemoteBackend {
                     rem.as_millis().min(i32::MAX as u128) as i32,
                 )
             };
+            if rc < 0
+                && std::io::Error::last_os_error().raw_os_error()
+                    == Some(libc::EINTR)
+            {
+                continue;
+            }
             ensure!(rc > 0, "agent timeout");
             let avail = self.out.fill_buf()?;
             if avail.is_empty() {
