@@ -52,14 +52,18 @@ object JvmtiHelper {
         appPackageName = packageName
         val prev = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { thread, t ->
-            val frame = t.stackTrace.firstOrNull()?.let { "${it.className}.${it.methodName}" } ?: ""
-            val json = JSONObject().put("type", t.javaClass.name).put("message", (t.message ?: "").take(160))
-                .put("frame", frame.take(160)).put("uncaught", true).toString()
-            synchronized(uncaughtLock) {
-                if (uncaughtQueue.size >= MAX_UNCAUGHT) uncaughtQueue.removeFirst()
-                uncaughtQueue.addLast(json)
+            try {
+                val frame = t.stackTrace.firstOrNull()?.let { "${it.className}.${it.methodName}" } ?: ""
+                val json = JSONObject().put("type", t.javaClass.name).put("message", (t.message ?: "").take(160))
+                    .put("frame", frame.take(160)).put("uncaught", true).toString()
+                synchronized(uncaughtLock) {
+                    if (uncaughtQueue.size >= MAX_UNCAUGHT) uncaughtQueue.removeFirst()
+                    uncaughtQueue.addLast(json)
+                }
+            } catch (_: Throwable) {
+            } finally {
+                prev?.uncaughtException(thread, t)
             }
-            prev?.uncaughtException(thread, t)
         }
         scheduleLifecycleAttach(0)
         Thread(::serve, "bombadil-jvmti-ipc").apply { isDaemon = true; start() }

@@ -89,6 +89,9 @@ class JvmtiMonitor(
     val isPrepared: Boolean get() = prepared
     val isConnected: Boolean get() = synchronized(ioLock) { socket?.isClosed == false && writer != null }
 
+    fun attachAgentArg(): String =
+        "--attach-agent '/data/data/$packageName/code_cache/$SO_NAME=/data/data/$packageName/code_cache/$DEX_NAME|$packageName'"
+
     fun prepare(): String? {
         closing = false; cancelled = false; prepared = false; reconnectAttempts = 0
         val debuggable = runCatching { adb.shell("run-as $packageName echo debuggable", 5).trim() == "debuggable" }.getOrDefault(false)
@@ -138,8 +141,9 @@ class JvmtiMonitor(
         val deadline = System.currentTimeMillis() + timeoutMs
         var lastPid: Int? = null
         while (!closing && !cancelled) {
-            val pid = adb.resolvePid(packageName)
-            if (pid != null) {
+            val pids = adb.resolvePids(packageName)
+            for (pid in pids) {
+                if (closing || cancelled) break
                 lastPid = pid; currentPid = pid
                 if (tryConnectSocket("bombadil-jvmti-$pid")) {
                     prepared = true; reconnectAttempts = 0; return true
@@ -207,13 +211,12 @@ class JvmtiMonitor(
     fun cancel() { cancelled = true; synchronized(ioLock) { runCatching { socket?.close() } } }
 
     fun disconnectForSnapshot() {
-        prepared = false
         closeSocket()
     }
 
     override fun close() {
         closing = true; prepared = false
-        closeSocket()
+        closeSocket(forceRemoveForward = true)
         restoreHiddenApiPolicy()
     }
 
@@ -247,9 +250,18 @@ class JvmtiMonitor(
             if (obj == null || obj["ok"] != JsonPrimitive(true)) {
                 runCatching { sock.close() }; if (owned) adb.removeForward(port); return false
             }
-            log("connected to @$socketName")
             sock.soTimeout = DEFAULT_SO_TIMEOUT_MS
-            synchronized(ioLock) { socket = sock; reader = r; writer = w; forwardedPort = port; ownedForward = owned }
+            val accepted = synchronized(ioLock) {
+                if (closing || cancelled) false
+                else {
+                    socket = sock; reader = r; writer = w; forwardedPort = port; ownedForward = owned
+                    true
+                }
+            }
+            if (!accepted) {
+                runCatching { sock.close() }; if (owned) adb.removeForward(port); return false
+            }
+            log("connected to @$socketName")
             return true
         } catch (_: Exception) {
             runCatching { sock.close() }; if (owned) adb.removeForward(port); return false
@@ -293,9 +305,9 @@ class JvmtiMonitor(
         return result
     }
 
-    private fun closeSocket() {
+    private fun closeSocket(forceRemoveForward: Boolean = false) {
         val port = synchronized(ioLock) { closeSocketLocked() }
-        port?.takeIf { !cancelled }?.let(adb::removeForward)
+        port?.takeIf { forceRemoveForward || !cancelled }?.let(adb::removeForward)
     }
 
     private fun closeSocketLocked(): Int? {

@@ -9,7 +9,7 @@ import android.util.Log
 import android.view.Choreographer
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
 internal data class IdleResult(
@@ -37,7 +37,8 @@ internal class IdleWaiter(
         val deadline = start + timeoutMs
         val latch = CountDownLatch(1)
         val resultRef = AtomicReference<IdleResult?>(null)
-        val actionDispatched = AtomicBoolean(false)
+        // 0 = pending, 1 = dispatched, 2 = cancelled before dispatch, 3 = refused
+        val actionState = AtomicInteger(0)
 
         val waiter = object : MessageQueue.IdleHandler, Choreographer.FrameCallback {
             var finished = false; var fastPath = false
@@ -61,17 +62,20 @@ internal class IdleWaiter(
                 if (preAction == null && fenceTracker.hasUnsettledDraw()) frames = 1
                 prevDrawSeq = fenceTracker.globalDrawSeq
                 if (preAction != null) {
+                    if (!actionState.compareAndSet(0, 1)) {
+                        finished = true; cleanup(); latch.countDown(); return
+                    }
                     val outcome = try { preAction.invoke() } catch (t: Throwable) {
                         Log.w("BombadilJvmti", "in-process act threw; falling back", t)
                         InProcessTree.ActOutcome(done = false, fallback = true, reason = "exception")
                     }
                     if (!outcome.done) {
+                        actionState.set(3)
                         finished = true; cleanup()
                         resultRef.set(IdleResult(true, "act_refused", (SystemClock.uptimeMillis() - start).coerceAtLeast(0L),
                             0, 0L, resumedActivities.isNotEmpty(), false, actOutcome = outcome))
                         latch.countDown(); return
                     }
-                    actionDispatched.set(true)
                 }
                 asyncHandler.postDelayed(deadlineRunnable, (deadline - SystemClock.uptimeMillis()).coerceAtLeast(1L))
                 checkState()
@@ -91,7 +95,9 @@ internal class IdleWaiter(
                 if (frames >= maxFrames) { maybeWaitRenderFenceThenFinish(false, "frame_cap", fences); return }
                 if (SystemClock.uptimeMillis() >= deadline) { finish(false, "timeout", fences); return }
 
-                val graceMs = if (frames == 0 && minIdleWaitMs > 0L) minOf(minIdleWaitMs, 35L) else 0L
+                val graceMs = if (frames == 0 && minIdleWaitMs > 0L) {
+                    minOf(35L, ((start + minIdleWaitMs) - SystemClock.uptimeMillis()).coerceAtLeast(0L))
+                } else 0L
                 val due = MainQueue.due(graceMs, internalCallbacks)
                 val scheduled = ChoreographerKick.isFrameScheduled()
                 if (due == null || scheduled == null) { fastPath = false; armFallbackIdle(); return }
@@ -237,12 +243,14 @@ internal class IdleWaiter(
 
         asyncHandler.post { waiter.startOnMain() }
         val completed = latch.await(timeoutMs + 50L, TimeUnit.MILLISECONDS)
+        val cancelledBeforeDispatch = !completed && preAction != null && actionState.compareAndSet(0, 2)
         val result = resultRef.get() ?: IdleResult(
             false, "timeout", (SystemClock.uptimeMillis() - start).coerceAtLeast(0L), 0, 0L, hasResumedSnapshot(), true,
             actOutcome = when {
                 preAction == null -> null
-                actionDispatched.get() -> InProcessTree.ActOutcome(done = true)
-                else -> InProcessTree.ActOutcome(done = false, fallback = true, reason = "timeout")
+                cancelledBeforeDispatch -> InProcessTree.ActOutcome(done = false, fallback = true, reason = "timeout")
+                actionState.get() == 1 -> InProcessTree.ActOutcome(done = true)
+                else -> InProcessTree.ActOutcome(done = false, fallback = false, reason = "timeout")
             },
         )
         if (!completed) asyncHandler.post { waiter.finish(false, "timeout") }

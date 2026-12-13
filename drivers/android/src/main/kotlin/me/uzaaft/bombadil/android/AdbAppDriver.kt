@@ -169,12 +169,16 @@ class AdbAppDriver(
         val initialResult = finish(JsonNull, started, initial = true, captured = captured, usePrefetchJpeg = false)
 
         if (snap != null && snapshots.supported) {
-            // Save snapshot without ephemeral controller or proxy state so restore never inherits stale daemons/chains/CAs.
+            // Save snapshot without ephemeral controller, proxy, or host-socket state so restore never inherits stale daemons/sockets.
             controller?.close()
             httpProxy?.close()
+            helper.close()
+            jvmtiMonitor?.disconnectForSnapshot()
             snapshots.save(snap)?.let { log("saved emulator snapshot '$snap' in ${it}ms") }
             httpProxy?.start()
+            helper.connect()
             controller?.start()
+            jvmtiMonitor?.connect(timeoutMs = 500, requirePrepared = false)
         }
         return initialResult
     }
@@ -192,6 +196,9 @@ class AdbAppDriver(
         httpProxy?.cleanupStaleDeviceState()
         httpProxy?.start(); helper.connect(); oracle?.start(); controller?.start()
         val jvmtiConnected = jvmtiMonitor?.connect(timeoutMs = 300, requirePrepared = false) == true
+        if (jvmtiConnected && lastAttachAgentArg == null) {
+            lastAttachAgentArg = jvmtiMonitor?.attachAgentArg()
+        }
         val acted = System.nanoTime()
         val primed = if (jvmtiConnected) jvmtiMonitor?.tree() else null
         val captured = if (primed != null && primed.inProcess && primed.state != null && primed.state.str("package") != null) {
@@ -233,6 +240,12 @@ class AdbAppDriver(
         } else null
         val validatedProgress: Double? = if (tag == "SetProgress") {
             requireNotNull(args.dbl("value") ?: args.dbl("progress")) { "SetProgress requires a numeric `value` argument: $args" }
+        } else null
+        val validatedSwipe: Pair<Pair<Int, Int>, Pair<Int, Int>>? = if (tag == "Swipe") {
+            val fromArr = args.getValue("from").jsonArray.map { it.jsonPrimitive.int }
+            val toArr = args.getValue("to").jsonArray.map { it.jsonPrimitive.int }
+            require(fromArr.size >= 2 && toArr.size >= 2) { "Swipe requires 2-element `from` and `to` arrays: $args" }
+            (fromArr[0] to fromArr[1]) to (toArr[0] to toArr[1])
         } else null
 
         val inAppBefore = state?.str("package") == packageName
@@ -311,12 +324,11 @@ class AdbAppDriver(
             }
             "Scroll" -> scroll(args, armArg, forceSwipe = fallbackScrollSwipe)
             "Swipe" -> {
-                val (x1, y1) = args.getValue("from").jsonArray.map { it.jsonPrimitive.int }
-                val (x2, y2) = args.getValue("to").jsonArray.map { it.jsonPrimitive.int }
+                val (fromPt, toPt) = validatedSwipe!!
                 val durationMs = args.long("durationMs") ?: 300L
                 val holdMs = args.long("holdMs") ?: 0L
                 helper.request(
-                    "swipe", "x1" to x1, "y1" to y1, "x2" to x2, "y2" to y2,
+                    "swipe", "x1" to fromPt.first, "y1" to fromPt.second, "x2" to toPt.first, "y2" to toPt.second,
                     "durationMs" to durationMs, "holdMs" to holdMs, armArg,
                 )
             }
@@ -366,8 +378,15 @@ class AdbAppDriver(
         armArg: Pair<String, Any?>,
     ): JsonObject? {
         if (focusPoint != null) {
-            helper.request("tap", "x" to focusPoint.first, "y" to focusPoint.second, "arm" to false)
-            return helper.request("setText", "text" to text, "replace" to replace, armArg)
+            val tapped = helper.request("tap", "x" to focusPoint.first, "y" to focusPoint.second, "arm" to false)
+            if (tapped["done"] == JsonPrimitive(false)) return tapped
+            Thread.sleep(50)
+            val setResp = helper.request("setText", "text" to text, "replace" to replace, armArg)
+            // Focus tap already injected input, so never misreport post-input refusal as not_applied.
+            return if (setResp["done"] == JsonPrimitive(false)) {
+                log("setText after focus tap refused (${setResp.str("reason")}); settling after tap")
+                JsonObject(setResp + ("done" to JsonPrimitive(true)))
+            } else setResp
         }
         val into = intoObj?.let { target(it) ?: return null }
         return helper.request("setText", "node" to into, "text" to text, "replace" to replace, armArg)
@@ -377,7 +396,15 @@ class AdbAppDriver(
         val activity = resolveLauncherActivity(required = true)!!
         val attach = if (adb.resolvePid(packageName) == null) lastAttachAgentArg else null
         val cmd = buildLaunchCommand(attach, activity, uri = null, extras = emptyList())
-        adb.shell(cmd)
+        val out = runCatching { adb.shell(cmd) }.getOrElse { e ->
+            if (e is IllegalStateException && e.message == "cancelled") throw e
+            log("LaunchApp failed: ${e.message}")
+            return finishNotAppliedTree(action, started, "activity not started", usePrefetchJpeg = false)
+        }
+        if ("Error:" in out || "Activity not started" in out) {
+            log("LaunchApp refused: ${out.trim()}")
+            return finishNotAppliedTree(action, started, "activity not started", usePrefetchJpeg = false)
+        }
         return settleAfterActivityLaunch(action, started)
     }
 
@@ -390,13 +417,27 @@ class AdbAppDriver(
             else -> packageName
         }
         val pkgArg = targetPkg?.let { " -p ${shellSingleQuote(it)}" } ?: ""
-        adb.shell("am start -W -a android.intent.action.VIEW -d ${shellSingleQuote(uri)}$pkgArg")
+        val out = runCatching {
+            adb.shell("am start -W -a android.intent.action.VIEW -d ${shellSingleQuote(uri)}$pkgArg")
+        }.getOrElse { e ->
+            if (e is IllegalStateException && e.message == "cancelled") throw e
+            log("OpenDeepLink failed: ${e.message}")
+            return finishNotAppliedTree(action, started, "activity not started", usePrefetchJpeg = false)
+        }
+        if ("Error:" in out || "Activity not started" in out) {
+            log("OpenDeepLink refused: ${out.trim()}")
+            return finishNotAppliedTree(action, started, "activity not started", usePrefetchJpeg = false)
+        }
         return settleAfterActivityLaunch(action, started)
     }
 
     private fun settleAfterActivityLaunch(action: JsonElement, started: Long): StateResult {
         val acted = System.nanoTime()
-        val response = helper.request("settle", "quietMs" to gapMs, "timeoutMs" to windowTimeoutMs)
+        val response = helper.request(
+            "settle",
+            "quietMs" to maxOf(gapMs, 150L),
+            "timeoutMs" to maxOf(windowTimeoutMs, settleTimeoutMs),
+        )
         record("settle", response, acted)
         lastTreeWasInProcess = false
         jvmtiMonitor?.ensureConnected()
@@ -454,7 +495,7 @@ class AdbAppDriver(
         return when {
             actResult == null -> {
                 agentDisconnectedThisStep = true
-                buildJvmtiFallback(spec, useJvmtiSettle = false)
+                SingleRttOutcome.Fallback(needsHelperTree = true, useJvmtiSettle = false)
             }
             !actResult.done && actResult.reason in NON_FALLBACK_REASONS -> {
                 // Never blind-tap when the target window is unfocused or detached: refresh tree and report notApplied.
@@ -540,7 +581,7 @@ class AdbAppDriver(
             renderFenceMs = renderFenceMs, earlyTriggered = earlyTriggered, appendJvmtiPath = true,
         )
         return when {
-            inProcess && freshState != null -> {
+            inProcess && freshState != null && freshState.str("package") != null -> {
                 lastTreeWasInProcess = true
                 if (StateAugmenter.canReuseScreenshot(canReuse, state, freshState)) reuseLastScreenshot = true
                 finish(action, started, false, StateResult(freshState, effectiveSettled, timestampUs = jvmtiMonitor!!.lastResponseTimestampUs), false)
@@ -558,12 +599,11 @@ class AdbAppDriver(
 
     private fun finishNotAppliedTree(action: JsonElement, started: Long, notApplied: String, usePrefetchJpeg: Boolean): StateResult {
         val acted = System.nanoTime()
-        val response = helper.request("tree")
-        record("tree", response, acted)
+        val (_, fresh) = captureHelperTreeWithNullRetry(acted, settleFallback = false)
         lastTreeWasInProcess = false
         return finish(
             action, started, false,
-            StateResult(response.getValue("state"), lastSettled, notApplied, helper.lastResponseTimestampUs),
+            StateResult(fresh, lastSettled, notApplied, helper.lastResponseTimestampUs),
             usePrefetchJpeg,
         )
     }
@@ -610,10 +650,11 @@ class AdbAppDriver(
     private fun scroll(args: JsonObject, armArg: Pair<String, Any?>, forceSwipe: Boolean = false): JsonObject? {
         val direction = args.str("direction") ?: "down"
         val id = args.str("node")
+        val explicitTarget = id != null || args.keys.any { it in selectorKeys }
         val node = when {
             id != null -> nodes().firstOrNull { it.id == id } ?: return null.also { log("no node $id; skipping") }
             args.keys.any { it in selectorKeys } -> select(args) ?: return null
-            else -> largestScrollable()
+            else -> largestScrollable(direction)
         }
         val percent = args.int("percent")
         val durationOverride = args.long("durationMs")
@@ -624,7 +665,9 @@ class AdbAppDriver(
         val horizontal = direction == "left" || direction == "right"
         val viewport = visibleSwipeViewport()
         val rawArea = node?.bounds ?: viewport
-        val area = intersectBounds(rawArea, viewport) ?: viewport
+        val area = intersectBounds(rawArea, viewport) ?: if (explicitTarget) {
+            return JsonObject(mapOf("ok" to JsonPrimitive(true), "done" to JsonPrimitive(false), "reason" to JsonPrimitive("obscured by ime")))
+        } else viewport
         val defaultPercent = if (horizontal) 65 else 50
         val share = (percent ?: defaultPercent).coerceIn(1, 100) / 100.0
         val left = if (horizontal) area[0] else area[0] + (area[2] - area[0]) / 10
@@ -685,9 +728,20 @@ class AdbAppDriver(
         return listOf(candidates.first())
     }
 
-    internal fun largestScrollable() = nodesIn(activeWindows(appOnly = true))
-        .filter { it.field("scrollable") == "true" }
-        .maxByOrNull { val (l, t, r, b) = it.bounds; (r - l).toLong() * (b - t) }
+    internal fun largestScrollable(direction: String? = null): Node? {
+        val scrollables = nodesIn(activeWindows(appOnly = true))
+            .filter { it.field("scrollable") == "true" }
+            .toList()
+        if (scrollables.isEmpty()) return null
+        fun area(n: Node): Long { val (l, t, r, b) = n.bounds; return (r - l).toLong() * (b - t) }
+        fun dirsOf(n: Node): List<String> = (n.fields["scrollDirs"] as? JsonArray)?.mapNotNull { it.jsonPrimitive.content }.orEmpty()
+        if (direction != null) {
+            scrollables.filter { direction in dirsOf(it) }.maxByOrNull(::area)?.let { return it }
+            val axis = if (direction == "left" || direction == "right") setOf("left", "right") else setOf("up", "down")
+            scrollables.filter { dirsOf(it).any { d -> d in axis } }.maxByOrNull(::area)?.let { return it }
+        }
+        return scrollables.maxByOrNull(::area)
+    }
 
     private fun screenBounds(): List<Int> =
         state?.get("windows")?.jsonArray?.mapNotNull { w ->
@@ -776,13 +830,14 @@ class AdbAppDriver(
             nodeId?.let { JvmtiActSpec("setText", it, text = "", replace = true) }
         }
         "Scroll" -> if (args.int("percent") != null || args.long("durationMs") != null || (args.long("holdMs") ?: 0L) != 0L) null else {
+            val direction = args.str("direction") ?: "down"
             val id = args.str("node")
             val node = when {
                 id != null -> nodes().firstOrNull { it.id == id }
                 args.keys.any { it in selectorKeys } -> select(args)
-                else -> largestScrollable()
+                else -> largestScrollable(direction)
             }
-            node?.let { JvmtiActSpec("scroll", it.id, direction = args.str("direction") ?: "down") }
+            node?.let { JvmtiActSpec("scroll", it.id, direction = direction) }
         }
         "SetProgress" -> target(args)?.let { JvmtiActSpec("setProgress", it, value = validatedProgress) }
         "ImeAction" -> {
@@ -802,7 +857,7 @@ class AdbAppDriver(
         val vp = visibleViewport()
         val clipped = intersectBounds(b, vp) ?: return null
         val winBounds = (node.window["bounds"] as? JsonArray)?.mapNotNull { it.jsonPrimitive.intOrNull }?.takeIf { it.size >= 4 }
-        val finalBounds = if (winBounds != null) intersectBounds(clipped, winBounds) ?: clipped else clipped
+        val finalBounds = if (winBounds != null) intersectBounds(clipped, winBounds) ?: return null else clipped
         return ((finalBounds[0] + finalBounds[2]) / 2) to ((finalBounds[1] + finalBounds[3]) / 2)
     }
 
@@ -1061,7 +1116,10 @@ class AdbAppDriver(
 
     companion object {
         private val selectorKeys = setOf("resourceId", "text", "desc", "label", "class")
-        private val NON_FALLBACK_REASONS = setOf("unfocused", "root_detached")
+        private val NON_FALLBACK_REASONS = setOf(
+            "unfocused", "root_detached", "not_resumed", "no_visible_windows",
+            "stale_node", "not_in_cache", "obscured by ime",
+        )
         private val PERMISSION_NAME_RE = Regex("""^[A-Za-z0-9._]+$""")
         private val PERM_ENTRY_RE = Regex("""^([A-Za-z0-9._]+)(?::\s*(.*))?$""")
 

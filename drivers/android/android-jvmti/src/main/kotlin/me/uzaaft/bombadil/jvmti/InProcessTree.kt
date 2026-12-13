@@ -87,6 +87,7 @@ internal object InProcessTree {
         } ?: return null
         val actualFocused = visible.firstOrNull { it.hasWindowFocus() } ?: focusable
 
+        val imeTop = imeTopPx(actualFocused)
         val windows = ArrayList<Tree.Window>()
         var activePackage: String? = null; var activeTitle: String? = null
         var topActivity: Activity? = null; var externalSurface = false
@@ -102,7 +103,7 @@ internal object InProcessTree {
             view.getLocationOnScreen(loc)
             val isFocused = view === actualFocused
             val walkState = WalkState()
-            val rootNode = try {
+            val rawRoot = try {
                 walkView(view, view, 0, walkState)
             } catch (t: TraversalFallbackException) {
                 Log.w(TAG, "in-process capture falling back to Helper: ${t.message}")
@@ -111,6 +112,7 @@ internal object InProcessTree {
                 Log.w(TAG, "in-process view/provider traversal failed: ${t.message}")
                 return null
             } ?: return null
+            val rootNode = if (imeTop != null) clipToIme(rawRoot, imeTop) else rawRoot
             val scaledW = (view.width * abs(view.scaleX)).roundToInt().coerceAtLeast(0)
             val scaledH = (view.height * abs(view.scaleY)).roundToInt().coerceAtLeast(0)
             windows.add(Tree.Window().apply {
@@ -130,21 +132,18 @@ internal object InProcessTree {
         }
         if (windows.isEmpty() || activePackage == null) return null
 
-        actualFocused.rootWindowInsets?.takeIf { it.isVisible(WindowInsets.Type.ime()) }?.let { insets ->
-            val h = insets.getInsets(WindowInsets.Type.ime()).bottom
-            if (h > 0) {
-                val wm = actualFocused.context?.getSystemService(WindowManager::class.java)
-                val displayBounds = runCatching { wm?.currentWindowMetrics?.bounds }.getOrNull()
-                val dm = actualFocused.resources?.displayMetrics
-                actualFocused.getLocationOnScreen(loc)
-                val dispLeft = displayBounds?.left ?: 0
-                val dispRight = displayBounds?.right ?: dm?.widthPixels ?: (loc[0] + actualFocused.width)
-                val dispBottom = displayBounds?.bottom ?: dm?.heightPixels ?: (loc[1] + actualFocused.height)
-                windows.add(0, Tree.Window().apply {
-                    type = "inputMethod"; layer = Int.MAX_VALUE
-                    left = dispLeft; right = dispRight; bottom = dispBottom; top = (dispBottom - h).coerceAtLeast(0)
-                })
-            }
+        if (imeTop != null) {
+            val wm = actualFocused.context?.getSystemService(WindowManager::class.java)
+            val displayBounds = runCatching { wm?.currentWindowMetrics?.bounds }.getOrNull()
+            val dm = actualFocused.resources?.displayMetrics
+            actualFocused.getLocationOnScreen(loc)
+            val dispLeft = displayBounds?.left ?: 0
+            val dispRight = displayBounds?.right ?: dm?.widthPixels ?: (loc[0] + actualFocused.width)
+            val dispBottom = displayBounds?.bottom ?: dm?.heightPixels ?: (loc[1] + actualFocused.height)
+            windows.add(0, Tree.Window().apply {
+                type = "inputMethod"; layer = Int.MAX_VALUE
+                left = dispLeft; right = dispRight; bottom = dispBottom; top = imeTop
+            })
         }
 
         val byId = Tree.build(windows).takeIf { it.isNotEmpty() } ?: return null
@@ -161,11 +160,16 @@ internal object InProcessTree {
     ): ActOutcome {
         if (resumedActivities.isEmpty() || resumedActivities.any { it.isFinishing || it.isDestroyed }) return ActOutcome(false, fallback = true, reason = "not_resumed")
         val visible = visibleWindowsTopFirst() ?: return ActOutcome(false, fallback = true, reason = "no_visible_windows")
-        if (visible.none { it.hasWindowFocus() }) return ActOutcome(false, fallback = true, reason = "unfocused")
+        val focusedView = visible.firstOrNull { it.hasWindowFocus() } ?: return ActOutcome(false, fallback = true, reason = "unfocused")
         if (nodeId.isEmpty()) return ActOutcome(false, fallback = true, reason = "missing_node")
         val handle = nodeCache[nodeId] ?: return ActOutcome(false, fallback = true, reason = "not_in_cache")
         if (handle.rootViewRef.get()?.let(::isWindowVisible) != true) return ActOutcome(false, fallback = true, reason = "root_detached")
         val info = handle.freshInfo() ?: return ActOutcome(false, fallback = true, reason = "stale_node")
+        val imeTop = imeTopPx(focusedView)
+        if (imeTop != null && action in setOf("click", "longClick", "scroll")) {
+            val r = Rect().also { info.getBoundsInScreen(it) }
+            if (!r.isEmpty && r.top >= imeTop) return ActOutcome(false, fallback = false, reason = "obscured by ime")
+        }
 
         return when (action) {
             "click" -> {
@@ -318,11 +322,16 @@ internal object InProcessTree {
             val packed = childIdFn.invoke(info, i) as Long
             val childVirt = virtualIdFn.invoke(null, packed) as Int
             if (childVirt != undefinedItemId && childVirt != AccessibilityNodeProvider.HOST_VIEW_ID) {
-                val childInfo = provider.createAccessibilityNodeInfo(childVirt)?.takeIf { it.isVisibleToUser } ?: continue
-                node.children.add(walkProviderNode(hostView, provider, childVirt, childInfo, rootView, embeddedChildren, depth + 1, walkState))
+                val childInfo = provider.createAccessibilityNodeInfo(childVirt) ?: continue
+                if (!childInfo.isVisibleToUser && childInfo.childCount == 0) continue
+                val childNode = walkProviderNode(hostView, provider, childVirt, childInfo, rootView, embeddedChildren, depth + 1, walkState)
+                if (!childInfo.isVisibleToUser) { childNode.left = 0; childNode.top = 0; childNode.right = 0; childNode.bottom = 0 }
+                node.children.add(childNode)
             } else if (viewIdFn != null) {
                 val embedded = embeddedChildren.value[viewIdFn.invoke(null, packed) as Int]?.takeIf { it.visibility == View.VISIBLE } ?: continue
                 walkView(embedded, rootView, depth + 1, walkState)?.let(node.children::add)
+            } else if (hostView is ViewGroup && hostView.childCount > 0) {
+                throw TraversalFallbackException("getAccessibilityViewId unavailable for embedded child in ${hostView.javaClass.name}")
             }
         }
         return node
@@ -378,6 +387,37 @@ internal object InProcessTree {
             if (editable && info.isShowingHintText) text = ""
             left = r.left; top = r.top; right = r.right; bottom = r.bottom
         }
+    }
+
+    private fun imeTopPx(focusedView: View): Int? {
+        val insets = focusedView.rootWindowInsets ?: return null
+        if (!insets.isVisible(WindowInsets.Type.ime())) return null
+        val h = insets.getInsets(WindowInsets.Type.ime()).bottom
+        if (h <= 0) return null
+        val wm = focusedView.context?.getSystemService(WindowManager::class.java)
+        val displayBounds = runCatching { wm?.currentWindowMetrics?.bounds }.getOrNull()
+        val dm = focusedView.resources?.displayMetrics
+        val loc = IntArray(2).also { focusedView.getLocationOnScreen(it) }
+        val dispBottom = displayBounds?.bottom ?: dm?.heightPixels ?: (loc[1] + focusedView.height)
+        return (dispBottom - h).coerceAtLeast(0)
+    }
+
+    /** Clips application nodes against the visible IME window so nodes hidden behind the keyboard are never exposed. */
+    private fun clipToIme(node: Tree.Node, imeTop: Int): Tree.Node? {
+        if (node.children.isNotEmpty()) {
+            val kept = ArrayList<Tree.Node>(node.children.size)
+            for (c in node.children) clipToIme(c, imeTop)?.let(kept::add)
+            node.children = kept
+        }
+        if (!node.isEmpty) {
+            if (node.top >= imeTop) {
+                if (node.children.isEmpty()) return null
+                node.left = 0; node.top = 0; node.right = 0; node.bottom = 0
+            } else if (node.bottom > imeTop) {
+                node.bottom = imeTop
+            }
+        }
+        return node
     }
 
     private fun windowZRank(v: View): Int {

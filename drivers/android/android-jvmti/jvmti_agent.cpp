@@ -53,9 +53,13 @@ void* bootstrap_thread(void*) {
                 if (!clear_exc(env, "loadClass JvmtiHelper") && helper_cls) {
                     jmethodID start_mid = env->GetStaticMethodID(helper_cls, "start", "(Ljava/lang/String;Ljava/lang/String;)V");
                     if (!clear_exc(env, "JvmtiHelper.start mid") && start_mid) {
-                        env->CallStaticVoidMethod(helper_cls, start_mid, j_dex, env->NewStringUTF(g_pkg_name));
-                        clear_exc(env, "JvmtiHelper.start");
-                        __android_log_print(ANDROID_LOG_INFO, kLogTag, "bootstrapped JvmtiHelper (dex=%s pkg=%s)", g_dex_path, g_pkg_name);
+                        jstring j_pkg = env->NewStringUTF(g_pkg_name);
+                        if (!clear_exc(env, "NewStringUTF pkg") && j_pkg) {
+                            env->CallStaticVoidMethod(helper_cls, start_mid, j_dex, j_pkg);
+                            if (!clear_exc(env, "JvmtiHelper.start")) {
+                                __android_log_print(ANDROID_LOG_INFO, kLogTag, "bootstrapped JvmtiHelper (dex=%s pkg=%s)", g_dex_path, g_pkg_name);
+                            }
+                        }
                     }
                 }
             }
