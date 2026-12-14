@@ -1,0 +1,25 @@
+{
+  "name": "bombadil-effect-ui",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Grey-box Bombadil external driver for Effect UI applications",
+  "license": "MIT",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "example:counter": "node examples/counter.ts"
+  },
+  "dependencies": {
+    "@effect/ui-devtools": "4.2.1",
+    "effect": "4.2.1"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "^5.9.3",
+    "vitest": "^4.1.0"
+  }
+}
