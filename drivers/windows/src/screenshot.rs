@@ -5,6 +5,7 @@
 //! watches compositor presents (filtered by dirty rects intersecting the app's
 //! windows). The observer selects a raw frame before encoding it.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
@@ -40,6 +41,7 @@ use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
 use windows::core::Interface;
 
 use crate::protocol::ScreenshotBlob;
+use crate::regions::Change;
 
 pub const DEFAULT_JPEG_QUALITY: u8 = 50;
 
@@ -77,15 +79,104 @@ struct SharedState {
     dxgi_active: bool,
 }
 
-struct RawFrame {
+pub(crate) struct RawFrame {
     seq: u64,
     crop: [i32; 4],
     w: u32,
     h: u32,
     copy_us: u128,
     bgra: Vec<u8>,
-    hash: u64,
-    changed_at: Instant,
+    origin: [i32; 2],
+    acquired: Instant,
+}
+
+impl RawFrame {
+    fn differs(
+        &self,
+        old: &Self,
+        [x, y, w, h]: [i32; 4],
+        opening: bool,
+    ) -> bool {
+        if (self.origin, self.w, self.h) != (old.origin, old.w, old.h) {
+            return true;
+        }
+        // UIA rounds logical coordinates to physical pixels. Ignore border
+        // noise without erasing controls smaller than the inset.
+        let span = |p: i32, size: i32, origin: i32, limit: u32| {
+            let inset = 3.min((i64::from(size) - 1) / 2);
+            let lo = i64::from(p) - i64::from(origin);
+            let clip = |v: i64| v.clamp(0, i64::from(limit)) as usize;
+            (clip(lo + inset), clip(lo + i64::from(size) - inset))
+        };
+        let (l, r) = span(x, w, self.origin[0], self.w);
+        let (t, b) = span(y, h, self.origin[1], self.h);
+        if l == r || t == b {
+            return false;
+        }
+        // A caret or pane divider behind a new dialog can change a narrow
+        // strip. Require at least 1/8 of samples to change, at any opacity.
+        if opening && (r - l) * (b - t) >= 4096 {
+            let mut changed = 0;
+            let mut samples = 0;
+            for row in (t..b).step_by(((b - t) / 32).max(1)) {
+                for col in (l..r).step_by(((r - l) / 32).max(1)) {
+                    let i = (row * self.w as usize + col) * 4;
+                    samples += 1;
+                    if self.bgra[i..i + 3] != old.bgra[i..i + 3] {
+                        changed += 1;
+                    }
+                }
+            }
+            return changed * 8 >= samples;
+        }
+        (t..b).any(|row| {
+            let base = row * self.w as usize;
+            let range = (base + l) * 4..(base + r) * 4;
+            self.bgra[range.clone()] != old.bgra[range]
+        })
+    }
+}
+
+#[derive(Default)]
+struct RegionWait {
+    closing: Option<Arc<RawFrame>>,
+}
+
+impl RegionWait {
+    fn ready_at(
+        &mut self,
+        frame: &Arc<RawFrame>,
+        previous: Option<&RawFrame>,
+        changes: &BTreeMap<[i32; 4], Change>,
+    ) -> Option<Instant> {
+        let Some(previous) = previous else {
+            return Some(frame.acquired);
+        };
+        let mut removed = false;
+        let mut moved = false;
+        for (&rect, &kind) in changes {
+            if std::ptr::eq(frame.as_ref(), previous)
+                || !frame.differs(previous, rect, kind == Change::DialogOpened)
+            {
+                self.closing = None;
+                return None;
+            }
+            if kind == Change::Disappeared {
+                removed = true;
+                moved |= self
+                    .closing
+                    .as_ref()
+                    .is_none_or(|last| frame.differs(last, rect, false));
+            }
+        }
+        if !removed {
+            return Some(frame.acquired);
+        }
+        if moved {
+            self.closing = Some(frame.clone());
+        }
+        Some(self.closing.as_ref()?.acquired + Duration::from_millis(34))
+    }
 }
 
 /// Background DXGI Desktop Duplication watcher with a
@@ -100,7 +191,7 @@ pub struct DesktopScreencast {
     format: ScreenshotFormat,
     quality: u8,
     gdi: GdiCapture,
-    pub(crate) last_capture_hash: Option<u64>,
+    pub(crate) last_capture: Option<Arc<RawFrame>>,
     min_seq: u64,
 }
 
@@ -151,7 +242,7 @@ impl DesktopScreencast {
             format,
             quality,
             gdi: GdiCapture::default(),
-            last_capture_hash: None,
+            last_capture: None,
             min_seq: 0,
         }
     }
@@ -172,11 +263,12 @@ impl DesktopScreencast {
     }
 
     /// Returns the screenshot and whether its freshness is uncertain.
-    pub fn capture_window(
+    pub(crate) fn capture_window(
         &mut self,
         hwnd: HWND,
-        previous: Option<u64>,
-        await_present: bool,
+        previous: Option<&RawFrame>,
+        changes: &BTreeMap<[i32; 4], Change>,
+        stacked: bool,
         deadline: Instant,
         prof: &mut ShotProfile,
     ) -> Result<(ScreenshotBlob, bool)> {
@@ -191,28 +283,30 @@ impl DesktopScreencast {
         ensure!(crop[2] > 0 && crop[3] > 0, "the window has no area");
         self.set_crop(Some(crop));
 
-        // A present may be a hover repaint or the start of a fade. After a
-        // tree change require different pixels and two quiet refresh intervals
-        // at 60 Hz. DXGI stops sending frames when the desktop is static.
+        let mut wait = RegionWait::default();
         let start = Instant::now();
         let mut g = lock_or_recover(&self.shared.0);
-        let target = self.min_seq.max(g.visual_seq + u64::from(await_present));
+        // A just-created window may still show the desktop. When dialogs
+        // overlap, the previous one's fade can also change the entire new
+        // region. Require a post-observation paint in both cases.
+        let target = self
+            .min_seq
+            .max(g.visual_seq + u64::from(previous.is_none() || stacked));
         while g.dxgi_active {
             let now = Instant::now();
             let mut wake = deadline;
             if let Some(raw) = &g.latest
                 && raw.crop == crop
                 && raw.seq >= target
-                && Some(raw.hash) != previous
             {
-                let quiet_at = raw.changed_at + Duration::from_millis(34);
-                let stable = raw.seq == g.visual_seq
-                    && quiet_at <= now
-                    && quiet_at <= deadline;
+                let quiet_at = wait.ready_at(raw, previous, changes);
+                let stable = quiet_at
+                    .is_some_and(|t| t <= now && t <= deadline)
+                    && (wait.closing.is_none() || raw.seq == g.visual_seq);
                 if stable || now >= deadline {
                     let raw = raw.clone();
                     drop(g);
-                    self.last_capture_hash = Some(raw.hash);
+                    self.last_capture = Some(raw.clone());
                     let enc = Instant::now();
                     if self.encoded.as_ref().is_none_or(|e| e.0 != raw.seq) {
                         let (bytes, w, h) = encode_bgra(
@@ -246,8 +340,10 @@ impl DesktopScreencast {
                     };
                     return Ok((blob.clone(), !stable));
                 }
-                if quiet_at > now {
-                    wake = wake.min(quiet_at);
+                if let Some(t) = quiet_at
+                    && t > now
+                {
+                    wake = wake.min(t);
                 }
             }
             if now >= deadline {
@@ -266,7 +362,16 @@ impl DesktopScreencast {
         let waited = start.elapsed().as_micros();
         let blob = self.gdi.capture(crop, self.format, self.quality, prof)?;
         prof.capture_us += waited;
-        self.last_capture_hash = self.gdi.last_hash;
+        self.last_capture = Some(Arc::new(RawFrame {
+            seq: 0,
+            crop,
+            w: crop[2] as u32,
+            h: crop[3] as u32,
+            origin: [crop[0], crop[1]],
+            acquired: Instant::now(),
+            bgra: std::mem::take(&mut self.gdi.bgra),
+            copy_us: prof.copy_us,
+        }));
         Ok((blob, true))
     }
 }
@@ -594,21 +699,18 @@ fn dxgi_loop(
                     };
 
                     if let Some((crop, w, h, copy_us)) = copied {
-                        let hash = frame_hash(&dup.bgra, w, h);
                         let mut g = lock_or_recover(&shared.0);
-                        let changed_at = g
-                            .latest
-                            .as_ref()
-                            .filter(|f| f.crop == crop && f.hash == hash)
-                            .map_or(acquired, |f| f.changed_at);
                         let old = g.latest.replace(Arc::new(RawFrame {
                             seq,
                             crop,
                             w,
                             h,
                             copy_us,
-                            hash,
-                            changed_at,
+                            acquired,
+                            origin: [
+                                crop[0].max(dup.desktop_rect.left),
+                                crop[1].max(dup.desktop_rect.top),
+                            ],
                             bgra: std::mem::take(&mut dup.bgra),
                         }));
                         if let Some(old) = old.and_then(Arc::into_inner) {
@@ -772,7 +874,7 @@ impl GdiCapture {
 
         let enc_t = Instant::now();
         let (bytes, out_w, out_h) = encode_bgra(
-            &mut self.bgra,
+            &self.bgra,
             width as u32,
             height as u32,
             format,
@@ -922,6 +1024,59 @@ fn frame_hash(bytes: &[u8], w: u32, h: u32) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_toolbar_repaint_cannot_confirm_a_dialog_or_restart_its_close() {
+        let start = Instant::now();
+        let frame = |ms, toolbar, dialog| {
+            let mut bgra = vec![0; 120 * 120 * 4];
+            bgra[..120 * 16 * 4].fill(toolbar);
+            bgra[120 * 32 * 4..].fill(dialog);
+            Arc::new(RawFrame {
+                seq: ms,
+                crop: [-10, 10, 120, 120],
+                w: 120,
+                h: 120,
+                origin: [-10, 10],
+                copy_us: 0,
+                bgra,
+                acquired: start + Duration::from_millis(ms),
+            })
+        };
+        let old = frame(0, 0, 0);
+        let toolbar = frame(10, 1, 0);
+        let fade = frame(20, 1, 2);
+        let rect = [0, 42, 100, 80];
+        let mut wait = RegionWait::default();
+        let open = BTreeMap::from([
+            (rect, Change::DialogOpened),
+            ([-10, 10, 120, 16], Change::Appeared),
+        ]);
+        assert_eq!(wait.ready_at(&toolbar, Some(&old), &open), None);
+        let mut divider = frame(15, 1, 0);
+        Arc::get_mut(&mut divider).unwrap().bgra[80 * 120 * 4..84 * 120 * 4]
+            .fill(255);
+        assert_eq!(wait.ready_at(&divider, Some(&old), &open), None);
+        assert_eq!(
+            wait.ready_at(&fade, Some(&old), &open),
+            Some(fade.acquired)
+        );
+        let close = BTreeMap::from([(rect, Change::Disappeared)]);
+        let quiet = wait.ready_at(&fade, Some(&old), &close).unwrap();
+        assert_eq!(quiet, fade.acquired + Duration::from_millis(34));
+        assert_eq!(
+            wait.ready_at(&frame(30, 2, 2), Some(&old), &close),
+            Some(quiet)
+        );
+        assert!(
+            wait.ready_at(&frame(40, 2, 3), Some(&old), &close).unwrap()
+                > quiet
+        );
+        assert_eq!(
+            wait.ready_at(&old, Some(&old), &BTreeMap::new()),
+            Some(start)
+        );
+    }
 
     #[test]
     fn fast_frame_hash_detects_single_byte_change() {

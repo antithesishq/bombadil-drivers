@@ -24,8 +24,8 @@ bombadil external fuzz --specification examples\calculator.spec.ts `
 
 Useful driver flags:
 
-- `--screenshots`: attach a window screenshot to each state (encoded on a
-  background DXGI Desktop Duplication thread with GDI fallback).
+- `--screenshots`: attach a window screenshot to each state. The driver
+  selects a raw DXGI frame before encoding it, with GDI as a fallback.
 - `--screenshot-format jpeg|png` (default `jpeg`) and `--screenshot-quality`
   (default `50`, matching `bombadil-browser`).
 - `--settle-timeout-ms` (default `40`; `0` skips the post-action wait).
@@ -78,10 +78,12 @@ animations don't stall fuzzing. If events are still arriving at the deadline,
 the state is sent with `settled: false`. When an action is `not_applied`, the
 post-action wait is skipped.
 
-With `--screenshots`, capture waits separately for up to 220 ms for the
-front window's pixels to stay unchanged for 34 ms. If its UIA tree changed,
-the pixels must also differ from the last screenshot. The driver reads UIA
-again after capture so dialogs that closed during a fade leave the tree.
+With `--screenshots`, the driver compares changed controls in the front
+window with the previous screenshot. A dialog can appear partway through
+its fade. Removed controls must repaint and stay quiet in their own bounds
+for 34 ms. Unchanged trees need no extra quiet period. The wait budget is
+90 ms, or 200 ms if the previous tree contained a dialog. The driver reads
+UIA again only when a frame or UIA event arrives during capture.
 It marks unconfirmed frames, including GDI fallbacks, with
 `screenshotPossiblyStale` and omits the screenshot if the front window changed.
 

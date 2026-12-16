@@ -82,8 +82,6 @@ enum ActionKind {
 struct SignalCounts {
     uia_seq: u64,
     visual_seq: u64,
-    /// True when a UIA event fired and no compositor present has followed yet.
-    uia_pending_frame: bool,
 }
 
 /// Shared wake signal driven by both UIA semantic events and DXGI compositor
@@ -111,21 +109,15 @@ impl EventSignal {
         (g.uia_seq, g.visual_seq)
     }
 
-    fn uia_pending_frame(&self) -> bool {
-        self.lock().uia_pending_frame
-    }
-
     pub(crate) fn notify_uia(&self) {
         let mut g = self.lock();
         g.uia_seq = g.uia_seq.wrapping_add(1);
-        g.uia_pending_frame = true;
         self.cv.notify_all();
     }
 
     fn notify_visual(&self) {
         let mut g = self.lock();
         g.visual_seq = g.visual_seq.wrapping_add(1);
-        g.uia_pending_frame = false;
         self.cv.notify_all();
     }
 
@@ -582,22 +574,40 @@ impl Backend for Desktop {
             ..ShotProfile::default()
         };
         let mut screenshot = None;
-        let previous = self.screencast.last_capture_hash;
-        let deadline = Instant::now() + Duration::from_millis(220);
+        let previous = self.screencast.last_capture.clone();
+        // A dismissed dialog can remain in UIA for most of its fade. Allow
+        // that animation to finish without charging other steps for it.
+        let closing_possible = self.config.screenshots
+            && self
+                .state
+                .as_ref()
+                .and_then(|s| s.windows.first())
+                .is_some_and(crate::regions::has_dialog);
+        let deadline = Instant::now()
+            + Duration::from_millis(if closing_possible { 200 } else { 90 });
         while self.config.screenshots
             && let Some(&hwnd) = snapshot.windows.first()
         {
             self.update_watch_rects(&snapshot.windows);
-            let changed = self.windows.first() != Some(&hwnd)
-                || self.state.as_ref().is_none_or(|prev| {
-                    prev.windows.first() != snapshot.state.windows.first()
-                });
+            let diff = |desktop: &Self, snap: &ReadSnapshot| {
+                let old = desktop
+                    .state
+                    .as_ref()
+                    .and_then(|s| s.windows.first())
+                    .filter(|_| desktop.windows.first() == Some(&hwnd));
+                crate::regions::changes(old, &snap.state.windows[0])
+            };
+            let changes = diff(self, &snapshot);
             let waited = shot_prof.capture_us;
             let capture_start = self.signal.snapshot();
             let (blob, uncertain) = match self.screencast.capture_window(
                 hwnd,
-                if changed { previous } else { None },
-                action_applied && self.signal.uia_pending_frame(),
+                previous.as_deref(),
+                &changes,
+                closing_possible
+                    && changes
+                        .values()
+                        .any(|c| *c == crate::regions::Change::DialogOpened),
                 deadline,
                 &mut shot_prof,
             ) {
@@ -617,7 +627,10 @@ impl Backend for Desktop {
                 reads += 1;
             }
             let same_window = snapshot.windows.first() == Some(&hwnd);
-            let raced = before != self.signal.snapshot();
+            let raced = before.0 != self.signal.snapshot().0
+                || (before != capture_start
+                    && same_window
+                    && diff(self, &snapshot) != changes);
             if (raced || !same_window)
                 && !uncertain
                 && Instant::now() < deadline
