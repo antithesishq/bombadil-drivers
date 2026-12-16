@@ -79,13 +79,28 @@ the state is sent with `settled: false`. When an action is `not_applied`, the
 post-action wait is skipped.
 
 With `--screenshots`, the driver compares changed controls in the front
-window with the previous screenshot. A dialog can appear partway through
-its fade. Removed controls must repaint and stay quiet in their own bounds
-for 34 ms. Unchanged trees need no extra quiet period. The wait budget is
-90 ms, or 200 ms if the previous tree contained a dialog. The driver reads
-UIA again only when a frame or UIA event arrives during capture.
-It marks unconfirmed frames, including GDI fallbacks, with
-`screenshotPossiblyStale` and omits the screenshot if the front window changed.
+window with the last screenshot. It checks physical pixels inside each
+rectangle, grouping dialog children together. New controls must repaint
+and stay unchanged for 17 ms, new dialogs for 30 ms and removed controls
+for 34 ms. New dialogs require a frame acquired after the tree read. At
+least one eighth of the samples in a large new dialog must change. An
+existing control changing in place only needs a repaint. Added or removed
+buttons that stay uniformly blank don't block another control's repaint,
+but can't confirm a screenshot on their own.
+
+Unchanged trees have no extra quiet period. The driver allows 90 ms for
+capture, or 200 ms if the previous tree contained a dialog. Only a pending
+local quiet interval and its frame copy can extend that wait, by up to
+34 ms, or 100 ms when opening a dialog. Repaints elsewhere don't restart
+the interval. The driver rereads UIA if a frame or UIA event arrives
+during capture.
+
+`screenshotPossiblyStale: true` means the driver could not confirm the
+frame before the deadline, the tree raced capture, or it used GDI. The
+image may still be correct. The flag is omitted on success. This checks
+observed changes, not whether the app will paint again after a pause.
+If the front window changes during capture, the driver retries within the
+budget or omits the screenshot.
 
 ## Actions
 

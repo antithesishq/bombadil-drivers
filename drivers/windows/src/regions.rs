@@ -5,7 +5,26 @@ use std::collections::BTreeMap;
 
 use crate::model::Node;
 
-type Rect = [i32; 4];
+pub type Rect = [i32; 4];
+
+/// Inset in physical pixels before clipping so a clipped edge doesn't
+/// discard more of the control. Keep at least one pixel on each axis.
+pub fn inset(
+    [x, y, w, h]: Rect,
+    origin: [i32; 2],
+    width: u32,
+    height: u32,
+) -> [usize; 4] {
+    let span = |p: i32, size: i32, origin: i32, limit: u32| {
+        let inset = 3.min((i64::from(size) - 1) / 2);
+        let lo = i64::from(p) - i64::from(origin);
+        let clip = |v: i64| v.clamp(0, i64::from(limit)) as usize;
+        (clip(lo + inset), clip(lo + i64::from(size) - inset))
+    };
+    let (l, r) = span(x, w, origin[0], width);
+    let (t, b) = span(y, h, origin[1], height);
+    [l, t, r, b]
+}
 
 pub fn has_dialog(root: &Node) -> bool {
     root.children
@@ -18,6 +37,9 @@ pub enum Change {
     Appeared,
     DialogOpened,
     Disappeared,
+    Changed,
+    ButtonAppeared,
+    ButtonDisappeared,
 }
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
@@ -86,16 +108,37 @@ pub fn changes(old: Option<&Node>, new: &Node) -> BTreeMap<Rect, Change> {
     }
     let mut regions = BTreeMap::new();
     for (node, count) in counts {
-        if count > 0 {
-            // A replacement in the same bounds only needs to paint once.
-            if node.identity.0 == "Window" {
-                regions.insert(node.region, Change::DialogOpened);
-            } else if regions.get(&node.region) != Some(&Change::DialogOpened) {
-                regions.insert(node.region, Change::Appeared);
-            }
-        } else if count < 0 {
-            regions.entry(node.region).or_insert(Change::Disappeared);
+        if count == 0 {
+            continue;
         }
+        let change = match (node.identity.0, count > 0) {
+            ("Window", true) => Change::DialogOpened,
+            ("Button", true) if node.region == node.identity.4 => {
+                Change::ButtonAppeared
+            }
+            ("Button", false) if node.region == node.identity.4 => {
+                Change::ButtonDisappeared
+            }
+            (_, true) => Change::Appeared,
+            (_, false) => Change::Disappeared,
+        };
+        regions
+            .entry(node.region)
+            .and_modify(|existing| {
+                use Change::*;
+                *existing = match (*existing, change) {
+                    (DialogOpened, _) | (_, DialogOpened) => DialogOpened,
+                    (Appeared | ButtonAppeared, Appeared | ButtonAppeared) => {
+                        Appeared
+                    }
+                    (
+                        Disappeared | ButtonDisappeared,
+                        Disappeared | ButtonDisappeared,
+                    ) => Disappeared,
+                    _ => Changed,
+                };
+            })
+            .or_insert(change);
     }
     regions
 }
@@ -105,25 +148,78 @@ mod tests {
     use super::*;
 
     #[test]
-    fn dialog_shifts_paths_and_groups_children() {
+    fn shifting_sibling_indices_does_not_invalidate_existing_nodes() {
         let mut old = Node::default();
         old.children.push(Node {
+            path: "windows/0/0".into(),
             bounds: Some([1, 2, 60, 80]),
             ..Node::default()
         });
         let mut new = old.clone();
         new.children[0].path = "windows/0/1".into();
-        assert!(changes(Some(&old), &new).is_empty());
+        let inserted = [71, 2, 60, 80];
+        new.children.insert(
+            0,
+            Node {
+                bounds: Some(inserted),
+                ..old.children[0].clone()
+            },
+        );
+        assert_eq!(
+            changes(Some(&old), &new),
+            BTreeMap::from([(inserted, Change::Appeared)])
+        );
+    }
+
+    #[test]
+    fn classifies_replacements_and_removals_by_bounds() {
+        let a = [0, 10, 48, 20];
+        let b = [0, 42, 48, 20];
+        let mut old = Node::default();
+        for rect in [a, b] {
+            old.children.push(Node {
+                bounds: Some(rect),
+                ..Node::default()
+            });
+        }
+        let mut new = old.clone();
+        new.children[0].value = Some("edited".into());
+        new.children[1].offscreen = true;
+        assert_eq!(
+            changes(Some(&old), &new),
+            BTreeMap::from([(a, Change::Changed), (b, Change::Disappeared)])
+        );
+    }
+
+    #[test]
+    fn dpi_inset_clips_to_the_capture_and_preserves_tiny_controls() {
+        assert_eq!(
+            inset([-16, 20, 40, 30], [-10, 10], 100, 32),
+            [0, 13, 31, 32]
+        );
+        assert_eq!(inset([11, 20, 3, 1], [0, 0], 100, 32), [12, 20, 13, 21]);
+    }
+
+    #[test]
+    fn dialog_and_children_share_one_rectangle() {
+        let old = Node::default();
+        let mut new = old.clone();
         let r = [10, 20, 300, 200];
         new.children.insert(
             0,
             Node {
                 control_type: "Window".into(),
                 bounds: Some(r),
-                children: vec![Node {
-                    bounds: Some([12, 24, 16, 12]),
-                    ..Node::default()
-                }],
+                children: vec![
+                    Node {
+                        bounds: Some([12, 24, 16, 12]),
+                        ..Node::default()
+                    },
+                    Node {
+                        bounds: Some([80, 92, 40, 16]),
+                        ..Node::default()
+                    },
+                ],
                 ..Node::default()
             },
         );

@@ -41,7 +41,7 @@ use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
 use windows::core::Interface;
 
 use crate::protocol::ScreenshotBlob;
-use crate::regions::Change;
+use crate::regions::{Change, Rect, inset};
 
 pub const DEFAULT_JPEG_QUALITY: u8 = 50;
 
@@ -91,25 +91,26 @@ pub(crate) struct RawFrame {
 }
 
 impl RawFrame {
-    fn differs(
-        &self,
-        old: &Self,
-        [x, y, w, h]: [i32; 4],
-        opening: bool,
-    ) -> bool {
+    fn blank(&self, rect: Rect) -> bool {
+        let [l, t, r, b] = inset(rect, self.origin, self.w, self.h);
+        if l == r || t == b {
+            return false;
+        }
+        let stride = self.w as usize;
+        let first = (t * stride + l) * 4;
+        let color = &self.bgra[first..first + 4];
+        (t..b).all(|y| {
+            self.bgra[(y * stride + l) * 4..(y * stride + r) * 4]
+                .chunks_exact(4)
+                .all(|px| px == color)
+        })
+    }
+
+    fn differs(&self, old: &Self, rect: Rect, opening: bool) -> bool {
         if (self.origin, self.w, self.h) != (old.origin, old.w, old.h) {
             return true;
         }
-        // UIA rounds logical coordinates to physical pixels. Ignore border
-        // noise without erasing controls smaller than the inset.
-        let span = |p: i32, size: i32, origin: i32, limit: u32| {
-            let inset = 3.min((i64::from(size) - 1) / 2);
-            let lo = i64::from(p) - i64::from(origin);
-            let clip = |v: i64| v.clamp(0, i64::from(limit)) as usize;
-            (clip(lo + inset), clip(lo + i64::from(size) - inset))
-        };
-        let (l, r) = span(x, w, self.origin[0], self.w);
-        let (t, b) = span(y, h, self.origin[1], self.h);
+        let [l, t, r, b] = inset(rect, self.origin, self.w, self.h);
         if l == r || t == b {
             return false;
         }
@@ -139,7 +140,9 @@ impl RawFrame {
 
 #[derive(Default)]
 struct RegionWait {
-    closing: Option<Arc<RawFrame>>,
+    last: Option<Arc<RawFrame>>,
+    quiet_at: Option<Instant>,
+    painted: bool,
 }
 
 impl RegionWait {
@@ -152,30 +155,58 @@ impl RegionWait {
         let Some(previous) = previous else {
             return Some(frame.acquired);
         };
-        let mut removed = false;
-        let mut moved = false;
-        for (&rect, &kind) in changes {
-            if std::ptr::eq(frame.as_ref(), previous)
-                || !frame.differs(previous, rect, kind == Change::DialogOpened)
-            {
-                self.closing = None;
-                return None;
-            }
-            if kind == Change::Disappeared {
-                removed = true;
-                moved |= self
-                    .closing
-                    .as_ref()
-                    .is_none_or(|last| frame.differs(last, rect, false));
-            }
-        }
-        if !removed {
+        if changes.is_empty() {
             return Some(frame.acquired);
         }
-        if moved {
-            self.closing = Some(frame.clone());
+        if self
+            .last
+            .as_ref()
+            .is_none_or(|last| !Arc::ptr_eq(last, frame))
+        {
+            let mut any = false;
+            let mut pending = false;
+            for (&rect, &kind) in changes {
+                if std::ptr::eq(frame.as_ref(), previous)
+                    || !frame.differs(
+                        previous,
+                        rect,
+                        kind == Change::DialogOpened,
+                    )
+                {
+                    // Hover-only buttons can occupy solid background in both
+                    // trees. They cannot confirm a repaint on their own.
+                    if !matches!(
+                        kind,
+                        Change::ButtonAppeared | Change::ButtonDisappeared
+                    ) || !frame.blank(rect)
+                    {
+                        pending = true;
+                    }
+                    continue;
+                }
+                any = true;
+                let ms = match kind {
+                    Change::Disappeared | Change::ButtonDisappeared => 34,
+                    // A missed present during a fade can leave a gap >24 ms.
+                    Change::DialogOpened => 30,
+                    Change::Appeared | Change::ButtonAppeared => 17,
+                    Change::Changed => continue,
+                };
+                if self
+                    .last
+                    .as_ref()
+                    .is_none_or(|last| frame.differs(last, rect, false))
+                {
+                    self.quiet_at = self
+                        .quiet_at
+                        .max(Some(frame.acquired + Duration::from_millis(ms)));
+                }
+            }
+            self.last = Some(frame.clone());
+            self.painted = any && !pending;
         }
-        Some(self.closing.as_ref()?.acquired + Duration::from_millis(34))
+        self.painted
+            .then_some(self.quiet_at.unwrap_or(frame.acquired))
     }
 }
 
@@ -268,7 +299,6 @@ impl DesktopScreencast {
         hwnd: HWND,
         previous: Option<&RawFrame>,
         changes: &BTreeMap<[i32; 4], Change>,
-        stacked: bool,
         deadline: Instant,
         prof: &mut ShotProfile,
     ) -> Result<(ScreenshotBlob, bool)> {
@@ -286,12 +316,14 @@ impl DesktopScreencast {
         let mut wait = RegionWait::default();
         let start = Instant::now();
         let mut g = lock_or_recover(&self.shared.0);
-        // A just-created window may still show the desktop. When dialogs
-        // overlap, the previous one's fade can also change the entire new
-        // region. Require a post-observation paint in both cases.
+        // A preceding tab switch or an underlying dialog's fade can already
+        // have changed the new dialog's rectangle before UIA reported it.
+        let opening = changes.values().any(|&c| c == Change::DialogOpened);
+        let limit =
+            deadline + Duration::from_millis(if opening { 100 } else { 34 });
         let target = self
             .min_seq
-            .max(g.visual_seq + u64::from(previous.is_none() || stacked));
+            .max(g.visual_seq + u64::from(previous.is_none() || opening));
         while g.dxgi_active {
             let now = Instant::now();
             let mut wake = deadline;
@@ -300,10 +332,18 @@ impl DesktopScreencast {
                 && raw.seq >= target
             {
                 let quiet_at = wait.ready_at(raw, previous, changes);
+                // Only a region still painting earns extra time. A missing
+                // repaint or an unrelated present cannot prolong the wait.
+                // Allow an in-flight copy to reach the observer as well.
+                let pending_deadline = quiet_at
+                    .filter(|_| wait.quiet_at.is_some())
+                    .map_or(deadline, |t| {
+                        deadline.max((t + Duration::from_millis(10)).min(limit))
+                    });
                 let stable = quiet_at
-                    .is_some_and(|t| t <= now && t <= deadline)
-                    && (wait.closing.is_none() || raw.seq == g.visual_seq);
-                if stable || now >= deadline {
+                    .is_some_and(|t| t <= now && t <= pending_deadline)
+                    && (changes.is_empty() || raw.seq == g.visual_seq);
+                if stable || now >= pending_deadline {
                     let raw = raw.clone();
                     drop(g);
                     self.last_capture = Some(raw.clone());
@@ -340,13 +380,11 @@ impl DesktopScreencast {
                     };
                     return Ok((blob.clone(), !stable));
                 }
-                if let Some(t) = quiet_at
-                    && t > now
-                {
-                    wake = wake.min(t);
-                }
+                wake = quiet_at
+                    .filter(|&t| t > now)
+                    .map_or(pending_deadline, |t| pending_deadline.min(t));
             }
-            if now >= deadline {
+            if now >= wake {
                 break;
             }
             g = self
@@ -1059,8 +1097,23 @@ mod tests {
         assert_eq!(wait.ready_at(&divider, Some(&old), &open), None);
         assert_eq!(
             wait.ready_at(&fade, Some(&old), &open),
-            Some(fade.acquired)
+            Some(fade.acquired + Duration::from_millis(30))
         );
+        let painted = frame(36, 1, 6);
+        let ready = wait.ready_at(&painted, Some(&old), &open);
+        assert_eq!(ready, Some(painted.acquired + Duration::from_millis(30)));
+        assert_eq!(wait.ready_at(&frame(47, 1, 6), Some(&old), &open), ready);
+        let blank_button = BTreeMap::from([(rect, Change::ButtonAppeared)]);
+        let mut wait = RegionWait::default();
+        assert_eq!(wait.ready_at(&toolbar, Some(&old), &blank_button), None);
+        let mut with_repaint = blank_button;
+        with_repaint.insert([-10, 10, 120, 16], Change::Appeared);
+        let mut wait = RegionWait::default();
+        assert_eq!(
+            wait.ready_at(&toolbar, Some(&old), &with_repaint),
+            Some(toolbar.acquired + Duration::from_millis(17))
+        );
+        let mut wait = RegionWait::default();
         let close = BTreeMap::from([(rect, Change::Disappeared)]);
         let quiet = wait.ready_at(&fade, Some(&old), &close).unwrap();
         assert_eq!(quiet, fade.acquired + Duration::from_millis(34));

@@ -541,6 +541,9 @@ impl Backend for Desktop {
             && self.last_action_kind != ActionKind::Wait
             && !budget.is_zero();
         let mut reads = 0;
+        let mut read_us = 0;
+        let mut reread_us = 0;
+        let mut diff_us = 0;
         let mut settle_us = 0;
         let (mut snapshot, settled, wake) = loop {
             let settle_t = Instant::now();
@@ -555,7 +558,13 @@ impl Backend for Desktop {
             };
             settle_us += settle_t.elapsed().as_micros();
             let before_read = self.signal.snapshot().0;
+            let t = Instant::now();
             let snapshot = self.read(false)?;
+            let elapsed = t.elapsed().as_micros();
+            read_us += elapsed;
+            if reads > 0 {
+                reread_us += elapsed;
+            }
             reads += 1;
             if !should_wait
                 || !settled
@@ -589,25 +598,26 @@ impl Backend for Desktop {
             && let Some(&hwnd) = snapshot.windows.first()
         {
             self.update_watch_rects(&snapshot.windows);
-            let diff = |desktop: &Self, snap: &ReadSnapshot| {
+            let mut diff = |desktop: &Self, snap: &ReadSnapshot| {
+                let t = Instant::now();
                 let old = desktop
                     .state
                     .as_ref()
                     .and_then(|s| s.windows.first())
                     .filter(|_| desktop.windows.first() == Some(&hwnd));
-                crate::regions::changes(old, &snap.state.windows[0])
+                let changes =
+                    crate::regions::changes(old, &snap.state.windows[0]);
+                diff_us += t.elapsed().as_micros();
+                changes
             };
             let changes = diff(self, &snapshot);
             let waited = shot_prof.capture_us;
+            let encoded = shot_prof.encode_us;
             let capture_start = self.signal.snapshot();
             let (blob, uncertain) = match self.screencast.capture_window(
                 hwnd,
                 previous.as_deref(),
                 &changes,
-                closing_possible
-                    && changes
-                        .values()
-                        .any(|c| *c == crate::regions::Change::DialogOpened),
                 deadline,
                 &mut shot_prof,
             ) {
@@ -618,12 +628,17 @@ impl Backend for Desktop {
                 }
             };
             shot_prof.capture_us += waited;
+            shot_prof.encode_us += encoded;
             // A closing dialog can stay in UIA throughout its fade. Read the
             // tree and live targets again, retrying a racing paint only within
             // the original capture budget.
             let before = self.signal.snapshot();
             if before != capture_start {
+                let t = Instant::now();
                 snapshot = self.read(false)?;
+                let elapsed = t.elapsed().as_micros();
+                read_us += elapsed;
+                reread_us += elapsed;
                 reads += 1;
             }
             let same_window = snapshot.windows.first() == Some(&hwnd);
@@ -656,6 +671,7 @@ impl Backend for Desktop {
         let profile = self.config.profile.then(|| {
             format!(
                 "settled={settled} wake={wake} reads={reads} nodes={} \
+                 read_us={read_us} reread_us={reread_us} diff_us={diff_us} \
                  launch_wait_us={launch_wait_us} launch_polls={launch_polls} \
                  apply_point_us={} apply_fg_us={} apply_input_us={} \
                  settle_us={settle_us} processes_us={} app_windows_us={} \
