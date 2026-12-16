@@ -155,13 +155,22 @@ impl EventSignal {
         scroll: bool,
     ) -> (bool, &'static str) {
         let started = Instant::now();
-        let quiet = Duration::from_millis(if scroll { 16 } else { 10 });
+        let initial_uia = since.0;
         let mut waiting_for_first = !scroll;
         loop {
             let remaining = budget.saturating_sub(started.elapsed());
             if remaining.is_zero() {
                 break;
             }
+            // Keep the full delivery grace after a frame alone. Once UIA
+            // responds, only the rest of the mutation burst needs coalescing.
+            let quiet = Duration::from_millis(if scroll {
+                16
+            } else if since.0 == initial_uia {
+                10
+            } else {
+                4
+            });
             let wait = if waiting_for_first {
                 remaining
             } else {
@@ -785,11 +794,16 @@ mod tests {
         let signal = EventSignal::new();
         let before = signal.snapshot();
         signal.notify_visual();
-        let short = Duration::from_millis(3);
+        let short = Duration::from_millis(7);
         assert_eq!(signal.wait_for_quiet(before, short, false), (false, "cap"));
+        signal.notify_uia();
         assert_eq!(
-            signal.wait_for_quiet(signal.snapshot(), short, true),
+            signal.wait_for_quiet(before, short, true),
             (false, "scroll_cap")
+        );
+        assert_eq!(
+            signal.wait_for_quiet(before, short, false),
+            (true, "quiet")
         );
     }
 }
