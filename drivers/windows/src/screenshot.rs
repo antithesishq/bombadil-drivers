@@ -682,6 +682,7 @@ fn dxgi_loop(
 ) {
     let mut consecutive_errs = 0u8;
     let mut watch_rects_scratch: Vec<[i32; 4]> = Vec::new();
+    let mut retired = None;
     while !stop.load(Ordering::Acquire) {
         let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut resource = None;
@@ -751,7 +752,11 @@ fn dxgi_loop(
                             ],
                             bgra: std::mem::take(&mut dup.bgra),
                         }));
-                        if let Some(old) = old.and_then(Arc::into_inner) {
+                        // The observer holds the last frame to compare local
+                        // animation. Reclaim its buffer one present later.
+                        if let Some(old) = std::mem::replace(&mut retired, old)
+                            .and_then(Arc::into_inner)
+                        {
                             dup.bgra = old.bgra;
                         }
                         shared.1.notify_all();
@@ -972,17 +977,21 @@ fn downscale_bgra_2x(
         let r0 = &src[(y * 2) * src_stride..];
         let r1 = &src[(y * 2 + 1) * src_stride..];
         let out_row = &mut dst[y * dst_stride..(y + 1) * dst_stride];
-        for x in 0..out_w as usize {
-            let sx = x * 8;
-            let dx = x * 4;
+        for ((pixel, top), bottom) in out_row
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(r0.as_chunks::<8>().0)
+            .zip(r1.as_chunks::<8>().0)
+        {
             for c in 0..3 {
-                let sum = u16::from(r0[sx + c])
-                    + u16::from(r0[sx + 4 + c])
-                    + u16::from(r1[sx + c])
-                    + u16::from(r1[sx + 4 + c]);
-                out_row[dx + c] = ((sum + 2) >> 2) as u8;
+                let sum = u16::from(top[c])
+                    + u16::from(top[4 + c])
+                    + u16::from(bottom[c])
+                    + u16::from(bottom[4 + c]);
+                pixel[c] = ((sum + 2) >> 2) as u8;
             }
-            out_row[dx + 3] = 255;
+            pixel[3] = 255;
         }
     }
     (out_w, out_h)
