@@ -52,7 +52,7 @@ pub struct State {
 /// Picks out one element. `path` is the element's path in the last state.
 /// When `controlType`, `name` or `automationId` are given too, the element
 /// at `path` must match them; if it doesn't (the tree moved), the driver
-/// uses the first element in the tree that does.
+/// accepts a fallback only if exactly one element matches.
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Query {
@@ -278,10 +278,19 @@ pub fn resolve<'a>(windows: &'a [Node], query: &Query) -> Option<&'a Node> {
     {
         return Some(node);
     }
-    if query.has_attributes() {
-        return find(windows, &|node| query.matches(node));
+    if !query.has_attributes() {
+        return None;
     }
-    None
+    let first = find(windows, &|node| query.matches(node))?;
+    if query.path.is_some()
+        && find(windows, &|node| {
+            node.path != first.path && query.matches(node)
+        })
+        .is_some()
+    {
+        return None;
+    }
+    Some(first)
 }
 
 fn find<'a>(
@@ -395,6 +404,28 @@ mod tests {
         assert_eq!(virtual_key("é"), None);
         assert!(is_extended(virtual_key("delete").unwrap()));
         assert!(!is_extended(virtual_key("enter").unwrap()));
+    }
+
+    #[test]
+    fn stale_paths_cannot_redirect_to_another_pane() {
+        let mut window = node("windows/0", "Window", "App");
+        window.children = vec![
+            node("windows/0/0", "Button", "Close Pane"),
+            node("windows/0/1", "Button", "Minimize Floating Window"),
+            node("windows/0/2", "Button", "Close Pane"),
+        ];
+        let windows = [window];
+        let mut query = Query {
+            name: Some("Close Pane".into()),
+            ..Query::default()
+        };
+        assert_eq!(resolve(&windows, &query).unwrap().path, "windows/0/0");
+        query.path = Some("windows/0/1".into());
+        assert!(resolve(&windows, &query).is_none());
+        query.path = Some("windows/0/3".into());
+        assert!(resolve(&windows, &query).is_none());
+        query.path = Some("windows/0/2".into());
+        assert_eq!(resolve(&windows, &query).unwrap().path, "windows/0/2");
     }
 
     #[test]

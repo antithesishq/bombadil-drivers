@@ -70,8 +70,8 @@ and, where the element has the pattern, `value`, `readOnly`, `toggleState`,
 `selected` and `expanded`. A state holds at most 3000 nodes.
 
 After each applied action the driver waits up to `--settle-timeout-ms` (40 ms
-by default) for a UI Automation semantic event or DXGI compositor present,
-coalesces back-to-back mutations briefly, and reads the tree once. Semantic
+by default) for UI Automation events and DXGI presents to go quiet. A semantic
+change during the tree read triggers one retry if time remains. Semantic
 subscriptions intentionally ignore `BoundingRectangle` so WinUI ease-out
 animations don't stall fuzzing. If events are still arriving at the deadline,
 the state is sent with `settled: false`. When an action is `not_applied`, the
@@ -80,9 +80,12 @@ post-action wait is skipped.
 ## Actions
 
 A query is an object with `path`, `controlType`, `name` or `automationId`.
-When the element at `path` no longer matches the other fields, the first
-element in the tree that does is used. A target is a query or `{x, y}` in
-physical screen pixels, which must fall inside one of the app's windows.
+When `path` is missing from the tree or no longer matches, the other fields
+must identify exactly one element. Queries without a path use the first match.
+Element targets must pass a live UI Automation hit test before pointer input.
+A target is a query or `{x, y}` in physical screen pixels, which must fall
+inside one of the app's windows. Targeted `TypeText` verifies keyboard focus
+before sending text.
 
 | Action | Does |
 | --- | --- |

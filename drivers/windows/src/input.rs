@@ -21,22 +21,22 @@ use crate::model::{Modifier, State, Target, is_extended, resolve};
 
 /// Resolves `target` to a physical screen point inside one of the app's
 /// windows, bringing that window to the front if another window covers the
-/// point. Returns `(x, y, window_index)` and updates `point_us` / `fg_us`.
-pub(crate) fn resolve_point(
-    state: Option<&State>,
+/// point. Keep the resolved path for live hit testing after activation.
+pub(crate) fn resolve_point<'a>(
+    state: Option<&'a State>,
     windows: &[HWND],
     target: &Target,
     point_us: &mut u128,
     fg_us: &mut u128,
-) -> Result<(i32, i32, usize), String> {
+) -> Result<(i32, i32, Option<&'a str>), String> {
     let t = Instant::now();
     let state = state.ok_or("no state yet")?;
-    let (x, y) = match target {
+    let (x, y, path) = match target {
         Target::Point { x, y } => {
             if !x.is_finite() || !y.is_finite() {
                 return Err("`x` and `y` must be finite numbers".into());
             }
-            (x.round() as i32, y.round() as i32)
+            (x.round() as i32, y.round() as i32, None)
         }
         Target::Element(query) => {
             let node =
@@ -45,7 +45,7 @@ pub(crate) fn resolve_point(
                 return Err("element is offscreen".into());
             }
             let [x, y, w, h] = node.bounds.ok_or("element has no bounds")?;
-            (x + w / 2, y + h / 2)
+            (x + w / 2, y + h / 2, Some(node.path.as_str()))
         }
     };
     let window = windows
@@ -72,7 +72,7 @@ pub(crate) fn resolve_point(
         }
     }
     *point_us += t.elapsed().as_micros();
-    Ok((x, y, window))
+    Ok((x, y, path))
 }
 
 /// Brings a window to the front, for keyboard input. Windows lets the process
