@@ -24,8 +24,8 @@ bombadil external fuzz --specification examples\calculator.spec.ts `
 
 Useful driver flags:
 
-- `--screenshots`: attach a window screenshot to each state (encoded on a
-  background DXGI Desktop Duplication thread with GDI fallback).
+- `--screenshots`: attach a window screenshot to each state. The driver
+  selects a raw DXGI frame before encoding it, with GDI as a fallback.
 - `--screenshot-format jpeg|png` (default `jpeg`) and `--screenshot-quality`
   (default `50`, matching `bombadil-browser`).
 - `--settle-timeout-ms` (default `40`; `0` skips the post-action wait).
@@ -58,6 +58,7 @@ type WindowsState = {
   responsive: boolean;       // every window answered within 500 ms
   foreground: boolean;       // one of its windows is in the foreground
   actionError: string | null; // why the last action was not applied
+  screenshotPossiblyStale?: true; // screenshot freshness could not be confirmed
   windows: Node[];           // visible top-level windows, in z-order
 };
 ```
@@ -70,19 +71,46 @@ and, where the element has the pattern, `value`, `readOnly`, `toggleState`,
 `selected` and `expanded`. A state holds at most 3000 nodes.
 
 After each applied action the driver waits up to `--settle-timeout-ms` (40 ms
-by default) for a UI Automation semantic event or DXGI compositor present,
-coalesces back-to-back mutations briefly, and reads the tree once. Semantic
+by default) for UI Automation events and DXGI presents to go quiet. A semantic
+change during the tree read triggers one retry if time remains. Semantic
 subscriptions intentionally ignore `BoundingRectangle` so WinUI ease-out
 animations don't stall fuzzing. If events are still arriving at the deadline,
 the state is sent with `settled: false`. When an action is `not_applied`, the
 post-action wait is skipped.
 
+With `--screenshots`, the driver compares changed controls in the front
+window with the last screenshot. It checks physical pixels inside each
+rectangle, grouping dialog children together. New controls must repaint
+and stay unchanged for 17 ms, new dialogs for 30 ms and removed controls
+for 34 ms. New dialogs require a frame acquired after the tree read. At
+least one eighth of the samples in a large new dialog must change. An
+existing control changing in place only needs a repaint. Added or removed
+buttons that stay uniformly blank don't block another control's repaint,
+but can't confirm a screenshot on their own.
+
+Unchanged trees have no extra quiet period. The driver allows 90 ms for
+capture, or 200 ms if the previous tree contained a dialog. Only a pending
+local quiet interval and its frame copy can extend that wait, by up to
+34 ms, or 100 ms when opening a dialog. Repaints elsewhere don't restart
+the interval. The driver rereads UIA if a frame or UIA event arrives
+during capture.
+
+`screenshotPossiblyStale: true` means the driver could not confirm the
+frame before the deadline, the tree raced capture, or it used GDI. The
+image may still be correct. The flag is omitted on success. This checks
+observed changes, not whether the app will paint again after a pause.
+If the front window changes during capture, the driver retries within the
+budget or omits the screenshot.
+
 ## Actions
 
 A query is an object with `path`, `controlType`, `name` or `automationId`.
-When the element at `path` no longer matches the other fields, the first
-element in the tree that does is used. A target is a query or `{x, y}` in
-physical screen pixels, which must fall inside one of the app's windows.
+When `path` is missing from the tree or no longer matches, the other fields
+must identify exactly one element. Queries without a path use the first match.
+Element targets must pass a live UI Automation hit test before pointer input.
+A target is a query or `{x, y}` in physical screen pixels, which must fall
+inside one of the app's windows. Targeted `TypeText` verifies keyboard focus
+before sending text.
 
 | Action | Does |
 | --- | --- |

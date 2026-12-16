@@ -11,6 +11,8 @@ pub mod platform;
 mod process;
 pub mod protocol;
 #[cfg(windows)]
+mod regions;
+#[cfg(windows)]
 pub mod screenshot;
 #[cfg(windows)]
 mod uia;

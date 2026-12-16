@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{Context, Result};
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, CoCreateInstance, SAFEARRAY,
 };
@@ -158,6 +158,37 @@ impl UiaClient {
 
     pub(crate) fn is_watching(&self) -> bool {
         self.watching
+    }
+
+    pub(crate) fn verify_hit(
+        &self,
+        target: &IUIAutomationElement,
+        x: i32,
+        y: i32,
+    ) -> Result<()> {
+        unsafe {
+            let hit = self.automation.ElementFromPoint(POINT { x, y })?;
+            anyhow::ensure!(
+                self.automation.CompareElements(target, &hit)?.as_bool(),
+                "({x}, {y}) does not hit the requested element"
+            );
+        }
+        Ok(())
+    }
+
+    pub(crate) fn focus_for_typing(
+        &self,
+        target: &IUIAutomationElement,
+    ) -> Result<()> {
+        unsafe {
+            target.SetFocus().context("could not focus text target")?;
+            let focused = self.automation.GetFocusedElement()?;
+            anyhow::ensure!(
+                self.automation.CompareElements(target, &focused)?.as_bool(),
+                "text target does not have keyboard focus"
+            );
+        }
+        Ok(())
     }
 
     /// Attaches UIA semantic event handlers to every visible app window so

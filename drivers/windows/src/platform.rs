@@ -73,21 +73,15 @@ struct ApplyProfile {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ActionKind {
-    None,
+    Input,
     Wait,
     Scroll,
-    Hover,
-    Click,
-    Keyboard,
-    Pattern,
 }
 
 #[derive(Default)]
 struct SignalCounts {
     uia_seq: u64,
     visual_seq: u64,
-    /// True when a UIA event fired and no compositor present has followed yet.
-    uia_pending_frame: bool,
 }
 
 /// Shared wake signal driven by both UIA semantic events and DXGI compositor
@@ -115,21 +109,15 @@ impl EventSignal {
         (g.uia_seq, g.visual_seq)
     }
 
-    fn uia_pending_frame(&self) -> bool {
-        self.lock().uia_pending_frame
-    }
-
     pub(crate) fn notify_uia(&self) {
         let mut g = self.lock();
         g.uia_seq = g.uia_seq.wrapping_add(1);
-        g.uia_pending_frame = true;
         self.cv.notify_all();
     }
 
     fn notify_visual(&self) {
         let mut g = self.lock();
         g.visual_seq = g.visual_seq.wrapping_add(1);
-        g.uia_pending_frame = false;
         self.cv.notify_all();
     }
 
@@ -139,11 +127,7 @@ impl EventSignal {
         since_uia: u64,
         since_visual: u64,
         max_wait: Duration,
-    ) -> (bool, bool) {
-        if max_wait.is_zero() {
-            let (u, v) = self.snapshot();
-            return (u != since_uia, v != since_visual);
-        }
+    ) -> bool {
         let g = self.lock();
         let (g, _) = self
             .cv
@@ -151,7 +135,55 @@ impl EventSignal {
                 c.uia_seq == since_uia && c.visual_seq == since_visual
             })
             .unwrap_or_else(|e| e.into_inner());
-        (g.uia_seq != since_uia, g.visual_seq != since_visual)
+        g.uia_seq != since_uia || g.visual_seq != since_visual
+    }
+
+    // A present can precede the UIA change it paints. Restart the quiet
+    // interval on either signal, without moving the action's deadline.
+    fn wait_for_quiet(
+        &self,
+        mut since: (u64, u64),
+        budget: Duration,
+        scroll: bool,
+    ) -> (bool, &'static str) {
+        let started = Instant::now();
+        let initial_uia = since.0;
+        let mut waiting_for_first = !scroll;
+        loop {
+            let remaining = budget.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                break;
+            }
+            // Keep the full delivery grace after a frame alone. Once UIA
+            // responds, only the rest of the mutation burst needs coalescing.
+            let quiet = Duration::from_millis(if scroll {
+                16
+            } else if since.0 == initial_uia {
+                10
+            } else {
+                4
+            });
+            let wait = if waiting_for_first {
+                remaining
+            } else {
+                remaining.min(quiet)
+            };
+            if !self.wait_any(since.0, since.1, wait) {
+                if waiting_for_first {
+                    return (true, "timeout_quiet");
+                }
+                if wait == quiet {
+                    return (
+                        true,
+                        if scroll { "scroll_quiet" } else { "quiet" },
+                    );
+                }
+                break;
+            }
+            waiting_for_first = false;
+            since = self.snapshot();
+        }
+        (false, if scroll { "scroll_cap" } else { "cap" })
     }
 
     /// Waits up to `max_wait` specifically for a UIA semantic event.
@@ -270,7 +302,7 @@ impl Desktop {
             screencast,
             pre_uia_seq: 0,
             pre_visual_seq: 0,
-            last_action_kind: ActionKind::None,
+            last_action_kind: ActionKind::Input,
             state: None,
             windows: Vec::new(),
             elements: HashMap::new(),
@@ -359,6 +391,7 @@ impl Desktop {
             responsive,
             foreground,
             action_error: None,
+            screenshot_possibly_stale: false,
             windows,
         };
         Ok(ReadSnapshot {
@@ -371,11 +404,7 @@ impl Desktop {
 
     /// Bounded event/frame quiescence after an applied action (following
     /// `bombadil-browser` and `bombadil-linux`). Returns `(settled, wake_reason)`.
-    fn settle_after_action(&self) -> (bool, &'static str) {
-        let budget = self.config.settle_timeout;
-        if budget.is_zero() || self.last_action_kind == ActionKind::Wait {
-            return (true, "skip");
-        }
+    fn settle_after_action(&self, budget: Duration) -> (bool, &'static str) {
         let has_dxgi = self.screencast.has_damage_watch();
         let has_uia = self.uia.is_watching();
         if !has_dxgi && !has_uia {
@@ -383,72 +412,11 @@ impl Desktop {
             return (true, "fixed");
         }
 
-        let started = Instant::now();
-        if self.last_action_kind == ActionKind::Scroll {
-            let scroll_budget = budget.max(Duration::from_millis(60));
-            let quiet = Duration::from_millis(16);
-            let mut cur_u = self.pre_uia_seq;
-            let mut cur_v = self.pre_visual_seq;
-            while started.elapsed() < scroll_budget {
-                let rem = scroll_budget.saturating_sub(started.elapsed());
-                let (u, v) = self.signal.wait_any(cur_u, cur_v, rem.min(quiet));
-                if !u && !v {
-                    return (true, "scroll_quiet");
-                }
-                (cur_u, cur_v) = self.signal.snapshot();
-            }
-            return (false, "scroll_cap");
-        }
-
-        // Wait for the first UIA semantic event or dirty-rect-verified DWM
-        // present strictly after the action was dispatched.
-        let (uia_hit, vis_hit) =
-            self.signal
-                .wait_any(self.pre_uia_seq, self.pre_visual_seq, budget);
-        if !uia_hit && !vis_hit {
-            // No event within budget — either a no-op action or already quiet.
-            return (true, "timeout_quiet");
-        }
-
-        // If a compositor frame fired before any UIA callback arrived, give
-        // cross-process UIA COM delivery a brief action-appropriate grace
-        // window. If no UIA event arrives during that grace window, return
-        // immediately without entering the UIA burst-coalesce loop.
-        let mut got_uia = uia_hit;
-        if !got_uia && has_uia {
-            let grace = match self.last_action_kind {
-                ActionKind::Hover => Duration::ZERO,
-                ActionKind::Keyboard => Duration::from_millis(2),
-                ActionKind::Click | ActionKind::Pattern | ActionKind::None => {
-                    Duration::from_millis(4)
-                }
-                ActionKind::Wait | ActionKind::Scroll => Duration::ZERO,
-            };
-            let rem = budget.saturating_sub(started.elapsed()).min(grace);
-            if !rem.is_zero() {
-                got_uia = self.signal.wait_uia(self.pre_uia_seq, rem);
-            }
-        }
-        if !got_uia {
-            return (true, "frame");
-        }
-
-        // Coalesce back-to-back UIA updates raised inside the same input
-        // handler (e.g. dialog open, tab insert, display+expression update)
-        // before reading the tree once.
-        let mut cur_u = self.signal.snapshot().0;
-        let coalesce = Duration::from_millis(1);
-        while started.elapsed() < budget {
-            let rem = budget.saturating_sub(started.elapsed()).min(coalesce);
-            if rem.is_zero() {
-                return (false, "cap");
-            }
-            if !self.signal.wait_uia(cur_u, rem) {
-                return (true, if uia_hit { "uia" } else { "frame_uia" });
-            }
-            cur_u = self.signal.snapshot().0;
-        }
-        (false, "cap")
+        self.signal.wait_for_quiet(
+            (self.pre_uia_seq, self.pre_visual_seq),
+            budget,
+            self.last_action_kind == ActionKind::Scroll,
+        )
     }
 
     fn element(
@@ -462,14 +430,23 @@ impl Desktop {
         Ok((node, element.clone()))
     }
 
-    fn point(&mut self, target: &Target) -> Result<(i32, i32, usize), String> {
-        input::resolve_point(
+    fn point(&mut self, target: &Target) -> Result<(i32, i32), String> {
+        let (x, y, path) = input::resolve_point(
             self.state.as_ref(),
             &self.windows,
             target,
             &mut self.last_apply.point_us,
             &mut self.last_apply.fg_us,
-        )
+        )?;
+        if let Some(path) = path {
+            let element = self.elements.get(path).ok_or("element is gone")?;
+            let t = Instant::now();
+            self.uia
+                .verify_hit(element, x, y)
+                .map_err(|e| e.to_string())?;
+            self.last_apply.point_us += t.elapsed().as_micros();
+        }
+        Ok((x, y))
     }
 
     fn bring_to_front(&mut self, window: Option<usize>) -> Result<(), String> {
@@ -483,28 +460,22 @@ impl Desktop {
         up: MOUSE_EVENT_FLAGS,
         times: usize,
     ) -> Result<(), String> {
-        let (x, y, _) = self.point(target)?;
-        let t = Instant::now();
-        // Snapshot right before sending the atomic move+click so pre-action
-        // focus/hover repaints never falsely wake post-click settling.
-        self.mark_action_start();
-        let move_abs = input::mouse_move_abs(x, y);
-        if move_abs.is_none() {
-            unsafe { SetCursorPos(x, y) }.map_err(|e| e.to_string())?;
-        }
         for i in 0..times {
             if i > 0 {
                 sleep(Duration::from_millis(40));
             }
-            if i == 0
-                && let Some(mv) = move_abs
-            {
+            // The first click can replace the control under the cursor.
+            let (x, y) = self.point(target)?;
+            let t = Instant::now();
+            self.mark_action_start();
+            if let Some(mv) = input::mouse_move_abs(x, y) {
                 input::send(&[mv, input::mouse(down, 0), input::mouse(up, 0)])?;
             } else {
+                unsafe { SetCursorPos(x, y) }.map_err(|e| e.to_string())?;
                 input::send(&[input::mouse(down, 0), input::mouse(up, 0)])?;
             }
+            self.last_apply.input_us += t.elapsed().as_micros();
         }
-        self.last_apply.input_us += t.elapsed().as_micros();
         Ok(())
     }
 
@@ -564,64 +535,148 @@ impl Backend for Desktop {
             self.started = true;
         }
 
-        let settle_t = Instant::now();
-        let (settled, wake) = if action_applied {
-            self.settle_after_action()
-        } else {
-            (true, "fast")
+        let started = Instant::now();
+        let budget = self.config.settle_timeout;
+        let should_wait = action_applied
+            && self.last_action_kind != ActionKind::Wait
+            && !budget.is_zero();
+        let mut reads = 0;
+        let mut read_us = 0;
+        let mut reread_us = 0;
+        let mut diff_us = 0;
+        let mut settle_us = 0;
+        let (mut snapshot, settled, wake) = loop {
+            let settle_t = Instant::now();
+            let (settled, wake) = if should_wait {
+                self.settle_after_action(
+                    budget.saturating_sub(started.elapsed()),
+                )
+            } else if action_applied {
+                (true, "skip")
+            } else {
+                (true, "fast")
+            };
+            settle_us += settle_t.elapsed().as_micros();
+            let before_read = self.signal.snapshot().0;
+            let t = Instant::now();
+            let snapshot = self.read(false)?;
+            let elapsed = t.elapsed().as_micros();
+            read_us += elapsed;
+            if reads > 0 {
+                reread_us += elapsed;
+            }
+            reads += 1;
+            if !should_wait
+                || !settled
+                || self.signal.snapshot().0 == before_read
+            {
+                break (snapshot, settled, wake);
+            }
+            // A semantic update raced the cache read. Retry once within the
+            // original deadline, never extending it on a busy tree.
+            if reads == 2 || started.elapsed() >= budget {
+                break (snapshot, false, "uia_during_read");
+            }
         };
-        let settle_us = settle_t.elapsed().as_micros();
-
-        // Single UIA read after quiescence.
+        let mut shot_prof = ShotProfile {
+            mode: "off",
+            ..ShotProfile::default()
+        };
+        let mut screenshot = None;
+        let previous = self.screencast.last_capture.clone();
+        // A dismissed dialog can remain in UIA for most of its fade. Allow
+        // that animation to finish without charging other steps for it.
+        let closing_possible = self.config.screenshots
+            && self
+                .state
+                .as_ref()
+                .and_then(|s| s.windows.first())
+                .is_some_and(crate::regions::has_dialog);
+        let deadline = Instant::now()
+            + Duration::from_millis(if closing_possible { 200 } else { 90 });
+        while self.config.screenshots
+            && let Some(&hwnd) = snapshot.windows.first()
+        {
+            self.update_watch_rects(&snapshot.windows);
+            let mut diff = |desktop: &Self, snap: &ReadSnapshot| {
+                let t = Instant::now();
+                let old = desktop
+                    .state
+                    .as_ref()
+                    .and_then(|s| s.windows.first())
+                    .filter(|_| desktop.windows.first() == Some(&hwnd));
+                let changes =
+                    crate::regions::changes(old, &snap.state.windows[0]);
+                diff_us += t.elapsed().as_micros();
+                changes
+            };
+            let changes = diff(self, &snapshot);
+            let waited = shot_prof.capture_us;
+            let encoded = shot_prof.encode_us;
+            let capture_start = self.signal.snapshot();
+            let (blob, uncertain) = match self.screencast.capture_window(
+                hwnd,
+                previous.as_deref(),
+                &changes,
+                deadline,
+                &mut shot_prof,
+            ) {
+                Ok(shot) => shot,
+                Err(e) => {
+                    eprintln!("bombadil-windows: screenshot: {e:#}");
+                    break;
+                }
+            };
+            shot_prof.capture_us += waited;
+            shot_prof.encode_us += encoded;
+            // A closing dialog can stay in UIA throughout its fade. Read the
+            // tree and live targets again, retrying a racing paint only within
+            // the original capture budget.
+            let before = self.signal.snapshot();
+            if before != capture_start {
+                let t = Instant::now();
+                snapshot = self.read(false)?;
+                let elapsed = t.elapsed().as_micros();
+                read_us += elapsed;
+                reread_us += elapsed;
+                reads += 1;
+            }
+            let same_window = snapshot.windows.first() == Some(&hwnd);
+            let raced = before.0 != self.signal.snapshot().0
+                || (before != capture_start
+                    && same_window
+                    && diff(self, &snapshot) != changes);
+            if (raced || !same_window)
+                && !uncertain
+                && Instant::now() < deadline
+            {
+                continue;
+            }
+            if same_window {
+                snapshot.state.screenshot_possibly_stale = uncertain || raced;
+                screenshot = Some(blob);
+            }
+            break;
+        }
         let ReadSnapshot {
             state,
             windows,
             elements,
             prof: read_prof,
-        } = self.read(false)?;
+        } = snapshot;
         self.uia.ensure_watch(&windows, &self.signal);
         self.update_watch_rects(&windows);
-
-        let cur_shot_seq = self.screencast.visual_seq();
-        let (min_shot_seq, await_present) =
-            if action_applied && self.signal.uia_pending_frame() {
-                // A UIA mutation fired (during settle or during the UIA read)
-                // and no DWM frame has presented since. Wait briefly for the
-                // post-UIA vsync present so the screenshot matches UIA.
-                (cur_shot_seq.wrapping_add(1), true)
-            } else {
-                (cur_shot_seq, false)
-            };
-
-        let mut shot_prof = ShotProfile {
-            mode: "off",
-            ..ShotProfile::default()
-        };
-        let screenshot = match (self.config.screenshots, windows.first()) {
-            (true, Some(&hwnd)) => self
-                .screencast
-                .capture_window(
-                    hwnd,
-                    min_shot_seq,
-                    await_present,
-                    &mut shot_prof,
-                )
-                .inspect_err(|e| {
-                    eprintln!("bombadil-windows: screenshot: {e:#}")
-                })
-                .ok(),
-            _ => None,
-        };
 
         let apply = std::mem::take(&mut self.last_apply);
         let profile = self.config.profile.then(|| {
             format!(
-                "settled={settled} wake={wake} reads=1 nodes={} \
+                "settled={settled} wake={wake} reads={reads} nodes={} \
+                 read_us={read_us} reread_us={reread_us} diff_us={diff_us} \
                  launch_wait_us={launch_wait_us} launch_polls={launch_polls} \
                  apply_point_us={} apply_fg_us={} apply_input_us={} \
                  settle_us={settle_us} processes_us={} app_windows_us={} \
                  uia_cache_us={} uia_walk_us={} responsive_us={} \
-                 shot_mode={} shot_cap_us={} shot_enc_us={} shot_dim={}x{}",
+                 shot_mode={} shot_cap_us={} shot_enc_us={} copy_us={} shot_dim={}x{}",
                 read_prof.nodes,
                 apply.point_us,
                 apply.fg_us,
@@ -634,6 +689,7 @@ impl Backend for Desktop {
                 shot_prof.mode,
                 shot_prof.capture_us,
                 shot_prof.encode_us,
+                shot_prof.copy_us,
                 shot_prof.width,
                 shot_prof.height,
             )
@@ -655,21 +711,7 @@ impl Backend for Desktop {
         self.last_action_kind = match action {
             Action::Wait { .. } => ActionKind::Wait,
             Action::Scroll { .. } => ActionKind::Scroll,
-            Action::Hover(_) => ActionKind::Hover,
-            Action::Click(_)
-            | Action::DoubleClick(_)
-            | Action::RightClick(_)
-            | Action::CloseWindow(_) => ActionKind::Click,
-            Action::TypeText { .. } | Action::Key { .. } | Action::Escape => {
-                ActionKind::Keyboard
-            }
-            Action::Invoke(_)
-            | Action::Toggle(_)
-            | Action::Expand(_)
-            | Action::Collapse(_)
-            | Action::Select(_)
-            | Action::Focus(_)
-            | Action::SetValue { .. } => ActionKind::Pattern,
+            _ => ActionKind::Input,
         };
         if self.state.as_ref().is_some_and(|state| !state.running) {
             return Err("the app is not running".into());
@@ -688,7 +730,7 @@ impl Backend for Desktop {
                 1,
             ),
             Action::Hover(target) => {
-                let (x, y, _) = self.point(target)?;
+                let (x, y) = self.point(target)?;
                 self.mark_action_start();
                 unsafe { SetCursorPos(x, y) }.map_err(|e| e.to_string())
             }
@@ -709,7 +751,9 @@ impl Backend for Desktop {
                     let (node, element) = self.element(query)?;
                     let win = window_index(&node.path);
                     self.bring_to_front(win)?;
-                    unsafe { element.SetFocus() }.map_err(|e| e.message())?;
+                    self.uia
+                        .focus_for_typing(&element)
+                        .map_err(|e| format!("{e:#}"))?;
                 }
                 self.mark_action_start();
                 input::type_text(text)
@@ -755,7 +799,7 @@ impl Backend for Desktop {
                     .checked_mul(-120)
                     .ok_or("`deltaY` is out of range")?
                     as u32;
-                let (x, y, _) = self.point(&target)?;
+                let (x, y) = self.point(&target)?;
                 unsafe { SetCursorPos(x, y) }.map_err(|e| e.to_string())?;
                 self.mark_action_start();
                 // A positive mouseData turns the wheel away from the user.
@@ -791,5 +835,28 @@ impl Drop for Desktop {
                 t.elapsed().as_micros()
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_frame_or_scroll_needs_a_full_quiet_interval() {
+        let signal = EventSignal::new();
+        let before = signal.snapshot();
+        signal.notify_visual();
+        let short = Duration::from_millis(7);
+        assert_eq!(signal.wait_for_quiet(before, short, false), (false, "cap"));
+        signal.notify_uia();
+        assert_eq!(
+            signal.wait_for_quiet(before, short, true),
+            (false, "scroll_cap")
+        );
+        assert_eq!(
+            signal.wait_for_quiet(before, short, false),
+            (true, "quiet")
+        );
     }
 }
