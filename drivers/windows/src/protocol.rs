@@ -246,6 +246,7 @@ mod tests {
                     responsive: true,
                     foreground: true,
                     action_error: None,
+                    screenshot_possibly_stale: false,
                     windows: vec![Node {
                         path: "windows/0".into(),
                         name: self.applied.to_string(),

@@ -78,8 +78,24 @@ struct SharedState {
     encoded_crop: Option<[i32; 4]>,
     latest: Option<ScreenshotBlob>,
     last_hash: Option<u64>,
+    pixels_changed_at: Option<Instant>,
     last_prof: ShotProfile,
     dxgi_active: bool,
+}
+
+impl SharedState {
+    // Duplicate presents don't restart the quiet period. DXGI may stop
+    // presenting altogether once the desktop is static.
+    fn quiet_at(
+        &self,
+        start: Instant,
+        previous: Option<u64>,
+    ) -> Option<Instant> {
+        if self.encoded_seq != self.visual_seq || self.last_hash == previous {
+            return None;
+        }
+        Some(self.pixels_changed_at?.max(start) + Duration::from_millis(34))
+    }
 }
 
 struct RawFrame {
@@ -111,6 +127,8 @@ pub struct DesktopScreencast {
     format: ScreenshotFormat,
     quality: u8,
     gdi: GdiCapture,
+    pub(crate) last_capture_hash: Option<u64>,
+    min_seq: u64,
 }
 
 impl DesktopScreencast {
@@ -175,15 +193,13 @@ impl DesktopScreencast {
             format,
             quality,
             gdi: GdiCapture::default(),
+            last_capture_hash: None,
+            min_seq: 0,
         }
     }
 
     pub fn has_damage_watch(&self) -> bool {
         lock_or_recover(&self.shared.0).dxgi_active
-    }
-
-    pub fn visual_seq(&self) -> u64 {
-        lock_or_recover(&self.shared.0).visual_seq
     }
 
     pub fn set_crop(&self, rect: Option<[i32; 4]>) {
@@ -197,21 +213,15 @@ impl DesktopScreencast {
         lock_or_recover(&self.shared.0).watch_rects = rects;
     }
 
-    /// Returns a screenshot of `hwnd`: reuses the DXGI encoder thread's
-    /// pre-encoded blob if its `encoded_seq >= min_seq` and its crop matches
-    /// `hwnd`, otherwise falls back to the reusable-DC GDI capturer.
-    ///
-    /// When `await_present` is `true` (e.g. settle woke on UIA before the next
-    /// 60 Hz DWM vsync landed), waits up to 25 ms for `min_seq` to present and
-    /// encode so the screenshot matches the post-action UI state instead of
-    /// returning a stale pre-action frame.
+    /// Returns the screenshot and whether its freshness is uncertain.
     pub fn capture_window(
         &mut self,
         hwnd: HWND,
-        min_seq: u64,
+        previous: Option<u64>,
         await_present: bool,
+        deadline: Instant,
         prof: &mut ShotProfile,
-    ) -> Result<ScreenshotBlob> {
+    ) -> Result<(ScreenshotBlob, bool)> {
         let mut rect = RECT::default();
         unsafe { GetWindowRect(hwnd, &mut rect) }?;
         let crop = [
@@ -223,53 +233,57 @@ impl DesktopScreencast {
         ensure!(crop[2] > 0 && crop[3] > 0, "the window has no area");
         self.set_crop(Some(crop));
 
-        {
-            let g = lock_or_recover(&self.shared.0);
-            if g.dxgi_active {
-                let target_seq = if await_present {
-                    min_seq
-                } else {
-                    min_seq.min(g.visual_seq)
-                };
-                let timeout = if await_present && g.visual_seq < target_seq {
-                    Duration::from_millis(25)
-                } else {
-                    Duration::from_millis(120)
-                };
-                let wait_t = Instant::now();
-                let g = if target_seq > 0 && g.encoded_seq < target_seq {
-                    self.shared
-                        .1
-                        .wait_timeout_while(g, timeout, |s| {
-                            s.dxgi_active && s.encoded_seq < target_seq
-                        })
-                        .unwrap_or_else(|e| e.into_inner())
-                        .0
-                } else {
-                    g
-                };
-                if g.encoded_crop == Some(crop)
-                    && let Some(blob) = &g.latest
-                {
-                    let mode = if g.encoded_seq >= target_seq {
-                        "dxgi_cached"
-                    } else {
-                        "dxgi_stale"
-                    };
+        // A present may be a hover repaint or the start of a fade. After a
+        // tree change require different pixels and two quiet refresh intervals
+        // at 60 Hz. DXGI stops sending frames when the desktop is static.
+        let start = Instant::now();
+        let mut g = lock_or_recover(&self.shared.0);
+        let target = self.min_seq.max(g.visual_seq + u64::from(await_present));
+        while g.dxgi_active {
+            let now = Instant::now();
+            let mut wake = deadline;
+            if g.encoded_crop == Some(crop)
+                && g.encoded_seq >= target
+                && let Some(blob) = &g.latest
+            {
+                let quiet_at = g.quiet_at(start, previous);
+                let stable =
+                    quiet_at.is_some_and(|t| t <= now && t <= deadline);
+                if stable || (now >= deadline && g.last_hash != previous) {
+                    self.last_capture_hash = g.last_hash;
                     *prof = ShotProfile {
-                        mode,
-                        capture_us: wait_t.elapsed().as_micros(),
-                        encode_us: g.last_prof.encode_us,
-                        width: g.last_prof.width,
-                        height: g.last_prof.height,
+                        mode: if stable {
+                            "dxgi_cached"
+                        } else {
+                            "dxgi_unconfirmed"
+                        },
+                        capture_us: start.elapsed().as_micros(),
+                        ..g.last_prof
                     };
-                    return Ok(blob.clone());
+                    return Ok((blob.clone(), !stable));
+                }
+                if let Some(t) = quiet_at {
+                    wake = wake.min(t);
                 }
             }
+            if now >= deadline {
+                break;
+            }
+            g = self
+                .shared
+                .1
+                .wait_timeout(g, wake - now)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
         }
-
-        // Fast reusable-DC GDI capture + JPEG/PNG encode (with hash cache).
-        self.gdi.capture(crop, self.format, self.quality, prof)
+        // Never go back to a cached DXGI frame that predates this live copy.
+        self.min_seq = g.visual_seq + 1;
+        drop(g);
+        let waited = start.elapsed().as_micros();
+        let blob = self.gdi.capture(crop, self.format, self.quality, prof)?;
+        prof.capture_us += waited;
+        self.last_capture_hash = self.gdi.last_hash;
+        Ok((blob, true))
     }
 }
 
@@ -721,6 +735,7 @@ fn encode_loop(
                             bytes: Arc::new(bytes),
                         });
                         g.last_hash = Some(hash);
+                        g.pixels_changed_at = Some(Instant::now());
                         g.encoded_seq = raw.seq;
                         g.encoded_crop = Some(raw.crop);
                         g.last_prof = ShotProfile {
@@ -1015,6 +1030,30 @@ fn frame_hash(bytes: &[u8], w: u32, h: u32) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_present_alone_does_not_confirm_a_changed_tree() {
+        let start = Instant::now();
+        let mut frame = SharedState {
+            visual_seq: 5,
+            encoded_seq: 5,
+            last_hash: Some(42),
+            pixels_changed_at: Some(start),
+            ..SharedState::default()
+        };
+        assert_eq!(frame.quiet_at(start, Some(42)), None);
+        let first = frame.quiet_at(start, None).unwrap();
+        frame.visual_seq += 1;
+        assert_eq!(frame.quiet_at(start, None), None);
+        frame.encoded_seq += 1;
+        assert_eq!(frame.quiet_at(start, None), Some(first));
+        frame.last_hash = Some(43);
+        frame.pixels_changed_at = Some(start + Duration::from_millis(16));
+        assert_eq!(
+            frame.quiet_at(start, Some(42)),
+            Some(first + Duration::from_millis(16))
+        );
+    }
 
     #[test]
     fn fast_frame_hash_detects_single_byte_change() {

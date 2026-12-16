@@ -46,6 +46,9 @@ pub struct State {
     pub foreground: bool,
     /// Why the last action was not applied, if it wasn't.
     pub action_error: Option<String>,
+    /// The screenshot could not be confirmed before the capture deadline.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub screenshot_possibly_stale: bool,
     pub windows: Vec<Node>,
 }
 

@@ -58,6 +58,7 @@ type WindowsState = {
   responsive: boolean;       // every window answered within 500 ms
   foreground: boolean;       // one of its windows is in the foreground
   actionError: string | null; // why the last action was not applied
+  screenshotPossiblyStale?: true; // screenshot freshness could not be confirmed
   windows: Node[];           // visible top-level windows, in z-order
 };
 ```
@@ -76,6 +77,13 @@ subscriptions intentionally ignore `BoundingRectangle` so WinUI ease-out
 animations don't stall fuzzing. If events are still arriving at the deadline,
 the state is sent with `settled: false`. When an action is `not_applied`, the
 post-action wait is skipped.
+
+With `--screenshots`, capture waits separately for up to 220 ms for the
+front window's pixels to stay unchanged for 34 ms. If its UIA tree changed,
+the pixels must also differ from the last screenshot. The driver reads UIA
+again after capture so dialogs that closed during a fade leave the tree.
+It marks unconfirmed frames, including GDI fallbacks, with
+`screenshotPossiblyStale` and omits the screenshot if the front window changed.
 
 ## Actions
 

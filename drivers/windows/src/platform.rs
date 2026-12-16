@@ -399,6 +399,7 @@ impl Desktop {
             responsive,
             foreground,
             action_error: None,
+            screenshot_possibly_stale: false,
             windows,
         };
         Ok(ReadSnapshot {
@@ -549,7 +550,7 @@ impl Backend for Desktop {
             && !budget.is_zero();
         let mut reads = 0;
         let mut settle_us = 0;
-        let (snapshot, settled, wake) = loop {
+        let (mut snapshot, settled, wake) = loop {
             let settle_t = Instant::now();
             let (settled, wake) = if should_wait {
                 self.settle_after_action(
@@ -576,6 +577,56 @@ impl Backend for Desktop {
                 break (snapshot, false, "uia_during_read");
             }
         };
+        let mut shot_prof = ShotProfile {
+            mode: "off",
+            ..ShotProfile::default()
+        };
+        let mut screenshot = None;
+        let previous = self.screencast.last_capture_hash;
+        let deadline = Instant::now() + Duration::from_millis(220);
+        while self.config.screenshots
+            && let Some(&hwnd) = snapshot.windows.first()
+        {
+            self.update_watch_rects(&snapshot.windows);
+            let changed = self.windows.first() != Some(&hwnd)
+                || self.state.as_ref().is_none_or(|prev| {
+                    prev.windows.first() != snapshot.state.windows.first()
+                });
+            let waited = shot_prof.capture_us;
+            let (blob, uncertain) = match self.screencast.capture_window(
+                hwnd,
+                if changed { previous } else { None },
+                action_applied && self.signal.uia_pending_frame(),
+                deadline,
+                &mut shot_prof,
+            ) {
+                Ok(shot) => shot,
+                Err(e) => {
+                    eprintln!("bombadil-windows: screenshot: {e:#}");
+                    break;
+                }
+            };
+            shot_prof.capture_us += waited;
+            // A closing dialog can stay in UIA throughout its fade. Read the
+            // tree and live targets again, retrying a racing paint only within
+            // the original capture budget.
+            let before = self.signal.snapshot();
+            snapshot = self.read(false)?;
+            reads += 1;
+            let same_window = snapshot.windows.first() == Some(&hwnd);
+            let raced = before != self.signal.snapshot();
+            if (raced || !same_window)
+                && !uncertain
+                && Instant::now() < deadline
+            {
+                continue;
+            }
+            if same_window {
+                snapshot.state.screenshot_possibly_stale = uncertain || raced;
+                screenshot = Some(blob);
+            }
+            break;
+        }
         let ReadSnapshot {
             state,
             windows,
@@ -584,37 +635,6 @@ impl Backend for Desktop {
         } = snapshot;
         self.uia.ensure_watch(&windows, &self.signal);
         self.update_watch_rects(&windows);
-
-        let cur_shot_seq = self.screencast.visual_seq();
-        let (min_shot_seq, await_present) =
-            if action_applied && self.signal.uia_pending_frame() {
-                // A UIA mutation fired (during settle or during the UIA read)
-                // and no DWM frame has presented since. Wait briefly for the
-                // post-UIA vsync present so the screenshot matches UIA.
-                (cur_shot_seq.wrapping_add(1), true)
-            } else {
-                (cur_shot_seq, false)
-            };
-
-        let mut shot_prof = ShotProfile {
-            mode: "off",
-            ..ShotProfile::default()
-        };
-        let screenshot = match (self.config.screenshots, windows.first()) {
-            (true, Some(&hwnd)) => self
-                .screencast
-                .capture_window(
-                    hwnd,
-                    min_shot_seq,
-                    await_present,
-                    &mut shot_prof,
-                )
-                .inspect_err(|e| {
-                    eprintln!("bombadil-windows: screenshot: {e:#}")
-                })
-                .ok(),
-            _ => None,
-        };
 
         let apply = std::mem::take(&mut self.last_apply);
         let profile = self.config.profile.then(|| {
