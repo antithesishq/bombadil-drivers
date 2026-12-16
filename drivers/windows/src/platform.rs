@@ -593,6 +593,7 @@ impl Backend for Desktop {
                     prev.windows.first() != snapshot.state.windows.first()
                 });
             let waited = shot_prof.capture_us;
+            let capture_start = self.signal.snapshot();
             let (blob, uncertain) = match self.screencast.capture_window(
                 hwnd,
                 if changed { previous } else { None },
@@ -611,8 +612,10 @@ impl Backend for Desktop {
             // tree and live targets again, retrying a racing paint only within
             // the original capture budget.
             let before = self.signal.snapshot();
-            snapshot = self.read(false)?;
-            reads += 1;
+            if before != capture_start {
+                snapshot = self.read(false)?;
+                reads += 1;
+            }
             let same_window = snapshot.windows.first() == Some(&hwnd);
             let raced = before != self.signal.snapshot();
             if (raced || !same_window)
@@ -644,7 +647,7 @@ impl Backend for Desktop {
                  apply_point_us={} apply_fg_us={} apply_input_us={} \
                  settle_us={settle_us} processes_us={} app_windows_us={} \
                  uia_cache_us={} uia_walk_us={} responsive_us={} \
-                 shot_mode={} shot_cap_us={} shot_enc_us={} shot_dim={}x{}",
+                 shot_mode={} shot_cap_us={} shot_enc_us={} copy_us={} shot_dim={}x{}",
                 read_prof.nodes,
                 apply.point_us,
                 apply.fg_us,
@@ -657,6 +660,7 @@ impl Backend for Desktop {
                 shot_prof.mode,
                 shot_prof.capture_us,
                 shot_prof.encode_us,
+                shot_prof.copy_us,
                 shot_prof.width,
                 shot_prof.height,
             )

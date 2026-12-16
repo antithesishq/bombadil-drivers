@@ -3,9 +3,7 @@
 //!
 //! Follows `bombadil-browser` and `bombadil-linux`: a fast DXGI acquire thread
 //! watches compositor presents (filtered by dirty rects intersecting the app's
-//! windows) to signal frame quiescence immediately, while a separate encoder
-//! thread hashes and JPEG-encodes the latest window crop in parallel with UIA
-//! tree reads.
+//! windows). The observer selects a raw frame before encoding it.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -63,6 +61,7 @@ impl ScreenshotFormat {
 #[derive(Clone, Copy, Default)]
 pub struct ShotProfile {
     pub mode: &'static str,
+    pub copy_us: u128,
     pub capture_us: u128,
     pub encode_us: u128,
     pub width: i32,
@@ -72,30 +71,10 @@ pub struct ShotProfile {
 #[derive(Default)]
 struct SharedState {
     visual_seq: u64,
-    encoded_seq: u64,
     crop: Option<[i32; 4]>,
     watch_rects: Vec<[i32; 4]>,
-    encoded_crop: Option<[i32; 4]>,
-    latest: Option<ScreenshotBlob>,
-    last_hash: Option<u64>,
-    pixels_changed_at: Option<Instant>,
-    last_prof: ShotProfile,
+    latest: Option<Arc<RawFrame>>,
     dxgi_active: bool,
-}
-
-impl SharedState {
-    // Duplicate presents don't restart the quiet period. DXGI may stop
-    // presenting altogether once the desktop is static.
-    fn quiet_at(
-        &self,
-        start: Instant,
-        previous: Option<u64>,
-    ) -> Option<Instant> {
-        if self.encoded_seq != self.visual_seq || self.last_hash == previous {
-            return None;
-        }
-        Some(self.pixels_changed_at?.max(start) + Duration::from_millis(34))
-    }
 }
 
 struct RawFrame {
@@ -104,26 +83,20 @@ struct RawFrame {
     w: u32,
     h: u32,
     copy_us: u128,
-}
-
-/// Latest-wins raw BGRA mailbox between the DXGI acquire thread and the
-/// background encoder thread. Swapping `Vec<u8>` avoids per-frame allocations
-/// and drops superseded intermediate frames automatically.
-#[derive(Default)]
-struct PendingState {
-    frame: Option<RawFrame>,
     bgra: Vec<u8>,
+    hash: u64,
+    changed_at: Instant,
 }
 
-/// Background DXGI Desktop Duplication watcher + async encoder, with a
+/// Background DXGI Desktop Duplication watcher with a
 /// reusable-DC GDI fallback for environments where DXGI output duplication is
 /// unavailable or the window resized after the last DXGI frame.
 pub struct DesktopScreencast {
     shared: Arc<(Mutex<SharedState>, Condvar)>,
-    pending: Arc<(Mutex<PendingState>, Condvar)>,
     stop: Arc<AtomicBool>,
     acquire_worker: Option<JoinHandle<()>>,
-    encode_worker: Option<JoinHandle<()>>,
+    encoded: Option<(u64, ScreenshotBlob, i32, i32)>,
+    scaled: Vec<u8>,
     format: ScreenshotFormat,
     quality: u8,
     gdi: GdiCapture,
@@ -144,52 +117,37 @@ impl DesktopScreencast {
         let quality = quality.clamp(1, 100);
         let shared =
             Arc::new((Mutex::new(SharedState::default()), Condvar::new()));
-        let pending =
-            Arc::new((Mutex::new(PendingState::default()), Condvar::new()));
         let stop = Arc::new(AtomicBool::new(false));
 
-        let (acquire_worker, encode_worker) = match DxgiDuplicator::new() {
+        let acquire_worker = match DxgiDuplicator::new() {
             Ok(mut dup) => {
                 lock_or_recover(&shared.0).dxgi_active = true;
-                let encode_worker = if encode {
-                    let sh = shared.clone();
-                    let pend = pending.clone();
-                    let st = stop.clone();
-                    Some(thread::spawn(move || {
-                        encode_loop(format, quality, &sh, &pend, &st);
-                    }))
-                } else {
-                    None
-                };
                 let sh = shared.clone();
-                let pend = pending.clone();
                 let st = stop.clone();
-                let acquire_worker = Some(thread::spawn(move || {
+                Some(thread::spawn(move || {
                     dxgi_loop(
                         &mut dup,
                         encode,
                         &sh,
-                        &pend,
                         &st,
                         on_present.as_deref(),
                     );
-                }));
-                (acquire_worker, encode_worker)
+                }))
             }
             Err(err) => {
                 eprintln!(
                     "bombadil-windows: DXGI duplication unavailable ({err:#}); using GDI"
                 );
-                (None, None)
+                None
             }
         };
 
         Self {
             shared,
-            pending,
             stop,
             acquire_worker,
-            encode_worker,
+            encoded: None,
+            scaled: Vec::new(),
             format,
             quality,
             gdi: GdiCapture::default(),
@@ -242,15 +200,38 @@ impl DesktopScreencast {
         while g.dxgi_active {
             let now = Instant::now();
             let mut wake = deadline;
-            if g.encoded_crop == Some(crop)
-                && g.encoded_seq >= target
-                && let Some(blob) = &g.latest
+            if let Some(raw) = &g.latest
+                && raw.crop == crop
+                && raw.seq >= target
+                && Some(raw.hash) != previous
             {
-                let quiet_at = g.quiet_at(start, previous);
-                let stable =
-                    quiet_at.is_some_and(|t| t <= now && t <= deadline);
-                if stable || (now >= deadline && g.last_hash != previous) {
-                    self.last_capture_hash = g.last_hash;
+                let quiet_at = raw.changed_at + Duration::from_millis(34);
+                let stable = raw.seq == g.visual_seq
+                    && quiet_at <= now
+                    && quiet_at <= deadline;
+                if stable || now >= deadline {
+                    let raw = raw.clone();
+                    drop(g);
+                    self.last_capture_hash = Some(raw.hash);
+                    let enc = Instant::now();
+                    if self.encoded.as_ref().is_none_or(|e| e.0 != raw.seq) {
+                        let (bytes, w, h) = encode_bgra(
+                            &raw.bgra,
+                            raw.w,
+                            raw.h,
+                            self.format,
+                            self.quality,
+                            &mut self.scaled,
+                        )?;
+                        let blob = ScreenshotBlob {
+                            media_type: self.format.media_type(),
+                            bytes: Arc::new(bytes),
+                        };
+                        self.encoded =
+                            Some((raw.seq, blob, w as i32, h as i32));
+                    }
+                    let (_, blob, width, height) =
+                        self.encoded.as_ref().unwrap();
                     *prof = ShotProfile {
                         mode: if stable {
                             "dxgi_cached"
@@ -258,12 +239,15 @@ impl DesktopScreencast {
                             "dxgi_unconfirmed"
                         },
                         capture_us: start.elapsed().as_micros(),
-                        ..g.last_prof
+                        encode_us: enc.elapsed().as_micros(),
+                        copy_us: raw.copy_us,
+                        width: *width,
+                        height: *height,
                     };
                     return Ok((blob.clone(), !stable));
                 }
-                if let Some(t) = quiet_at {
-                    wake = wake.min(t);
+                if quiet_at > now {
+                    wake = wake.min(quiet_at);
                 }
             }
             if now >= deadline {
@@ -291,11 +275,7 @@ impl Drop for DesktopScreencast {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
         self.shared.1.notify_all();
-        self.pending.1.notify_all();
         if let Some(h) = self.acquire_worker.take() {
-            let _ = h.join();
-        }
-        if let Some(h) = self.encode_worker.take() {
             let _ = h.join();
         }
     }
@@ -554,7 +534,6 @@ fn dxgi_loop(
     dup: &mut DxgiDuplicator,
     encode: bool,
     shared: &Arc<(Mutex<SharedState>, Condvar)>,
-    pending: &Arc<(Mutex<PendingState>, Condvar)>,
     stop: &Arc<AtomicBool>,
     on_present: Option<&(dyn Fn() + Send + Sync)>,
 ) {
@@ -569,6 +548,7 @@ fn dxgi_loop(
         };
         match res {
             Ok(()) => {
+                let acquired = Instant::now();
                 consecutive_errs = 0;
                 // LastPresentTime == 0 means only mouse pointer shape/position
                 // moved — not a real compositor frame change.
@@ -614,26 +594,31 @@ fn dxgi_loop(
                     };
 
                     if let Some((crop, w, h, copy_us)) = copied {
-                        let mut p = lock_or_recover(&pending.0);
-                        std::mem::swap(&mut p.bgra, &mut dup.bgra);
-                        p.frame = Some(RawFrame {
+                        let hash = frame_hash(&dup.bgra, w, h);
+                        let mut g = lock_or_recover(&shared.0);
+                        let changed_at = g
+                            .latest
+                            .as_ref()
+                            .filter(|f| f.crop == crop && f.hash == hash)
+                            .map_or(acquired, |f| f.changed_at);
+                        let old = g.latest.replace(Arc::new(RawFrame {
                             seq,
                             crop,
                             w,
                             h,
                             copy_us,
-                        });
-                        pending.1.notify_one();
-                    } else {
-                        // Crop was unset/off-screen or copy failed; advance
-                        // encoded_seq so capture_window falls back to GDI
-                        // immediately instead of stalling on the condvar.
-                        let mut g = lock_or_recover(&shared.0);
-                        if g.encoded_seq < seq {
-                            g.encoded_seq = seq;
-                            g.encoded_crop = None;
-                            shared.1.notify_all();
+                            hash,
+                            changed_at,
+                            bgra: std::mem::take(&mut dup.bgra),
+                        }));
+                        if let Some(old) = old.and_then(Arc::into_inner) {
+                            dup.bgra = old.bgra;
                         }
+                        shared.1.notify_all();
+                    } else {
+                        let mut g = lock_or_recover(&shared.0);
+                        g.latest = None;
+                        shared.1.notify_all();
                     }
                     continue;
                 }
@@ -657,105 +642,6 @@ fn dxgi_loop(
                     break;
                 }
                 thread::sleep(Duration::from_millis(50));
-            }
-        }
-    }
-}
-
-fn encode_loop(
-    format: ScreenshotFormat,
-    quality: u8,
-    shared: &Arc<(Mutex<SharedState>, Condvar)>,
-    pending: &Arc<(Mutex<PendingState>, Condvar)>,
-    stop: &Arc<AtomicBool>,
-) {
-    let mut local_bgra: Vec<u8> = Vec::new();
-    let mut scaled: Vec<u8> = Vec::new();
-    loop {
-        let raw = {
-            let g = lock_or_recover(&pending.0);
-            let mut g = pending
-                .1
-                .wait_while(g, |p| {
-                    p.frame.is_none() && !stop.load(Ordering::Acquire)
-                })
-                .unwrap_or_else(|e| e.into_inner());
-            if stop.load(Ordering::Acquire) && g.frame.is_none() {
-                break;
-            }
-            let Some(raw) = g.frame.take() else {
-                continue;
-            };
-            std::mem::swap(&mut local_bgra, &mut g.bgra);
-            raw
-        };
-
-        let expected = (raw.w as usize) * (raw.h as usize) * 4;
-        if local_bgra.len() < expected {
-            continue;
-        }
-        let pixels = &mut local_bgra[..expected];
-        let hash = frame_hash(pixels, raw.w, raw.h);
-        let reuse = {
-            let g = lock_or_recover(&shared.0);
-            g.last_hash == Some(hash)
-                && g.encoded_crop == Some(raw.crop)
-                && g.latest.is_some()
-        };
-        if reuse {
-            let mut g = lock_or_recover(&shared.0);
-            if raw.seq >= g.encoded_seq {
-                g.encoded_seq = raw.seq;
-                g.encoded_crop = Some(raw.crop);
-                g.last_prof = ShotProfile {
-                    mode: "dxgi_dedup",
-                    capture_us: raw.copy_us,
-                    encode_us: 0,
-                    width: g.last_prof.width,
-                    height: g.last_prof.height,
-                };
-                shared.1.notify_all();
-            }
-        } else {
-            let enc_t = Instant::now();
-            match encode_bgra(
-                pixels,
-                raw.w,
-                raw.h,
-                format,
-                quality,
-                &mut scaled,
-            ) {
-                Ok((bytes, out_w, out_h)) => {
-                    let enc_us = enc_t.elapsed().as_micros();
-                    let mut g = lock_or_recover(&shared.0);
-                    if raw.seq >= g.encoded_seq {
-                        g.latest = Some(ScreenshotBlob {
-                            media_type: format.media_type(),
-                            bytes: Arc::new(bytes),
-                        });
-                        g.last_hash = Some(hash);
-                        g.pixels_changed_at = Some(Instant::now());
-                        g.encoded_seq = raw.seq;
-                        g.encoded_crop = Some(raw.crop);
-                        g.last_prof = ShotProfile {
-                            mode: "dxgi",
-                            capture_us: raw.copy_us,
-                            encode_us: enc_us,
-                            width: out_w as i32,
-                            height: out_h as i32,
-                        };
-                        shared.1.notify_all();
-                    }
-                }
-                Err(_) => {
-                    let mut g = lock_or_recover(&shared.0);
-                    if raw.seq > g.encoded_seq {
-                        g.encoded_seq = raw.seq;
-                        g.encoded_crop = None;
-                        shared.1.notify_all();
-                    }
-                }
             }
         }
     }
@@ -875,6 +761,7 @@ impl GdiCapture {
         {
             *prof = ShotProfile {
                 mode: "gdi_dedup",
+                copy_us: capture_us,
                 capture_us,
                 encode_us: 0,
                 width: self.last_dim.0,
@@ -902,6 +789,7 @@ impl GdiCapture {
         self.last_dim = (out_w as i32, out_h as i32);
         *prof = ShotProfile {
             mode: "gdi",
+            copy_us: capture_us,
             capture_us,
             encode_us,
             width: out_w as i32,
@@ -961,7 +849,7 @@ fn downscale_bgra_2x(
 }
 
 fn encode_bgra(
-    bgra: &mut [u8],
+    bgra: &[u8],
     width: u32,
     height: u32,
     format: ScreenshotFormat,
@@ -972,7 +860,7 @@ fn encode_bgra(
         && height >= 2
         && (width > HIDPI_DOWNSCALE_THRESHOLD
             || height > HIDPI_DOWNSCALE_THRESHOLD);
-    let (pixels, w, h): (&mut [u8], u32, u32) = if should_downscale {
+    let (pixels, w, h): (&[u8], u32, u32) = if should_downscale {
         let (sw, sh) = downscale_bgra_2x(bgra, width, height, scaled);
         (scaled.as_mut_slice(), sw, sh)
     } else {
@@ -991,7 +879,11 @@ fn encode_bgra(
             out
         }
         ScreenshotFormat::Png => {
-            for pixel in pixels.as_chunks_mut::<4>().0 {
+            if !should_downscale {
+                scaled.clear();
+                scaled.extend_from_slice(bgra);
+            }
+            for pixel in scaled.as_chunks_mut::<4>().0 {
                 pixel.swap(0, 2);
                 pixel[3] = 255;
             }
@@ -1000,7 +892,7 @@ fn encode_bgra(
             encoder.set_color(png::ColorType::Rgba);
             encoder.set_depth(png::BitDepth::Eight);
             encoder.set_compression(png::Compression::Fast);
-            encoder.write_header()?.write_image_data(pixels)?;
+            encoder.write_header()?.write_image_data(scaled)?;
             out
         }
     };
@@ -1030,30 +922,6 @@ fn frame_hash(bytes: &[u8], w: u32, h: u32) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_present_alone_does_not_confirm_a_changed_tree() {
-        let start = Instant::now();
-        let mut frame = SharedState {
-            visual_seq: 5,
-            encoded_seq: 5,
-            last_hash: Some(42),
-            pixels_changed_at: Some(start),
-            ..SharedState::default()
-        };
-        assert_eq!(frame.quiet_at(start, Some(42)), None);
-        let first = frame.quiet_at(start, None).unwrap();
-        frame.visual_seq += 1;
-        assert_eq!(frame.quiet_at(start, None), None);
-        frame.encoded_seq += 1;
-        assert_eq!(frame.quiet_at(start, None), Some(first));
-        frame.last_hash = Some(43);
-        frame.pixels_changed_at = Some(start + Duration::from_millis(16));
-        assert_eq!(
-            frame.quiet_at(start, Some(42)),
-            Some(first + Duration::from_millis(16))
-        );
-    }
 
     #[test]
     fn fast_frame_hash_detects_single_byte_change() {
