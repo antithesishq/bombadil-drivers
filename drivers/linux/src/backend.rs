@@ -736,9 +736,11 @@ impl DesktopBackend {
             self.coords(&win, cx, cy, false)?;
         }
         let switched = self.last_win.as_deref() != Some(win.id.as_str());
-        if !win.focused {
+        let had_focus = win.focused;
+        if !had_focus {
             self.focus(&win.id)?;
         }
+        let mut waited_active = false;
         if switched {
             let (sel, dl) = (
                 &action.target[..=pos],
@@ -747,15 +749,16 @@ impl DesktopBackend {
             while !self.nodes.iter().any(|n| n.selector == sel && n.active)
                 && Instant::now() < dl
             {
+                waited_active = true;
                 self.wait_for_change(Duration::from_millis(5))?;
                 let _ = self.snapshot();
             }
-            if self.seen.insert(win.id.clone()) {
+            if self.seen.insert(win.id.clone()) && !self.host.is_headless() {
                 sleep(Duration::from_millis(20));
             }
             self.last_win = Some(win.id.clone());
         }
-        if !win.focused || switched {
+        if !had_focus || waited_active {
             win = self.find_win(Some(name))?;
             let snap =
                 self.snapshot().map_err(|e| not_applied(format!("{e:#}")))?;

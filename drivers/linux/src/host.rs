@@ -78,6 +78,10 @@ impl WaylandHost {
         })
     }
 
+    pub(crate) fn is_headless(&self) -> bool {
+        matches!(self, Self::Headless(_))
+    }
+
     pub(crate) fn configure_child(&self, cmd: &mut Command) {
         if let Self::Headless(hc) = self {
             hc.configure_child(cmd);

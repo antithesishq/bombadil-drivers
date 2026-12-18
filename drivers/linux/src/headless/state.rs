@@ -1,6 +1,9 @@
 use std::{
     collections::HashMap,
-    sync::{Arc, Condvar, Mutex},
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -71,14 +74,25 @@ use smithay::{
 use super::render::{CaptureResult, PixmanCapture};
 use crate::{compositor::Monitor, model::WindowInfo};
 
-#[derive(Default)]
 pub(crate) struct ClientState {
     pub(crate) compositor_state: CompositorClientState,
+    pub(crate) dirty: Arc<AtomicBool>,
+}
+
+impl ClientState {
+    pub(crate) fn new(dirty: Arc<AtomicBool>) -> Self {
+        Self {
+            compositor_state: CompositorClientState::default(),
+            dirty,
+        }
+    }
 }
 
 impl ClientData for ClientState {
     fn initialized(&self, _client_id: ClientId) {}
-    fn disconnected(&self, _client_id: ClientId, _reason: DisconnectReason) {}
+    fn disconnected(&self, _client_id: ClientId, _reason: DisconnectReason) {
+        self.dirty.store(true, Ordering::Release);
+    }
 }
 
 pub(crate) struct VisualState {
@@ -114,6 +128,7 @@ pub(crate) struct HeadlessState {
     epoch: Instant,
     pub(crate) monitor: Monitor,
     visual: Arc<(Mutex<VisualState>, Condvar)>,
+    dirty: Arc<AtomicBool>,
 }
 
 impl HeadlessState {
@@ -124,6 +139,7 @@ impl HeadlessState {
         screenshots_enabled: bool,
         screenshot_quality: u8,
         visual: Arc<(Mutex<VisualState>, Condvar)>,
+        dirty: Arc<AtomicBool>,
     ) -> Result<Self> {
         let compositor_state = CompositorState::new::<Self>(&dh);
         let shm_state = ShmState::new::<Self>(&dh, vec![]);
@@ -214,6 +230,7 @@ impl HeadlessState {
             epoch: Instant::now(),
             monitor,
             visual,
+            dirty,
         };
         this.upload_keymap(&[])?;
         Ok(this)
@@ -250,10 +267,13 @@ impl HeadlessState {
         self.monitor
     }
 
-    pub(crate) fn capture_screenshot(&mut self) -> Result<CaptureResult> {
+    pub(crate) fn capture_screenshot(
+        &mut self,
+    ) -> Result<(CaptureResult, u64)> {
         self.prune_dead();
         let seq = self.current_visual_seq();
-        self.capture.capture(&self.output, &self.space, seq)
+        let res = self.capture.capture(&self.output, &self.space, seq)?;
+        Ok((res, seq))
     }
 
     pub(crate) fn refresh_and_windows(&mut self) -> Vec<WindowInfo> {
@@ -381,6 +401,9 @@ impl HeadlessState {
     }
 
     fn prune_dead(&mut self) {
+        if !self.dirty.swap(false, Ordering::AcqRel) {
+            return;
+        }
         self.space.refresh();
         self.popups.cleanup();
         self.pending_windows.retain(Window::alive);
@@ -503,6 +526,7 @@ impl CompositorHandler for HeadlessState {
                     if removed_buffer {
                         self.space.unmap_elem(&win);
                         self.pending_windows.push(win);
+                        self.dirty.store(true, Ordering::Release);
                         self.restore_focus();
                     }
                     // Frame callbacks are paced by the 60 Hz timer in `mod.rs`
@@ -700,11 +724,13 @@ impl XdgShellHandler for HeadlessState {
         if self.focused_surface.as_ref() == Some(wl) {
             self.focused_surface = None;
         }
+        self.dirty.store(true, Ordering::Release);
         self.restore_focus();
         self.notify_visual();
     }
 
     fn popup_destroyed(&mut self, _surface: PopupSurface) {
+        self.dirty.store(true, Ordering::Release);
         self.popups.cleanup();
         self.notify_visual();
     }

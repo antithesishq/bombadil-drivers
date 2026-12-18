@@ -17,7 +17,7 @@ use smithay::{
     utils::Size,
 };
 
-use crate::screenshot::{ScreenshotBlob, encode_jpeg, frame_hash};
+use crate::screenshot::{ScreenshotBlob, encode_jpeg_with_cap, frame_hash};
 
 /// Encapsulated Pixman offscreen screenshot capture with:
 /// - `visual_seq` fast-path (skips rendering & encoding when no surface committed)
@@ -35,6 +35,7 @@ pub(crate) struct PixmanCapture {
     last_seq: Option<u64>,
     last_hash: Option<u64>,
     last_blob: Option<ScreenshotBlob>,
+    last_jpeg_cap: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -65,6 +66,7 @@ impl PixmanCapture {
             last_seq: None,
             last_hash: None,
             last_blob: None,
+            last_jpeg_cap: 32 * 1024,
         })
     }
 
@@ -175,13 +177,17 @@ impl PixmanCapture {
             });
         }
 
-        let blob = encode_jpeg(
+        let blob = encode_jpeg_with_cap(
             pixels,
             self.width,
             self.height,
             ColorType::Rgba,
             self.quality,
+            self.last_jpeg_cap,
         )?;
+        self.last_jpeg_cap = self
+            .last_jpeg_cap
+            .max(blob.bytes.len().saturating_add(4096));
         self.last_hash = Some(hash);
         self.last_blob = Some(blob.clone());
         Ok(CaptureResult {

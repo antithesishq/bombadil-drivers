@@ -10,7 +10,7 @@ anyhow = "1.0.99"
 atspi = { version = "0.30", default-features = false, features = ["connection", "tokio"] }
 clap = { version = "4.5.46", features = ["derive"] }
 futures = "0.3.31"
-jpeg-encoder = "0.6"
+jpeg-encoder = { version = "0.6", features = ["simd"] }
 libc = "0.2"
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.145"

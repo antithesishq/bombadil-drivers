@@ -324,7 +324,18 @@ pub(crate) fn encode_jpeg(
     ct: ColorType,
     quality: u8,
 ) -> Result<ScreenshotBlob> {
-    let mut out = Vec::with_capacity(32 * 1024);
+    encode_jpeg_with_cap(pixels, w, h, ct, quality, 32 * 1024)
+}
+
+pub(crate) fn encode_jpeg_with_cap(
+    pixels: &[u8],
+    w: u32,
+    h: u32,
+    ct: ColorType,
+    quality: u8,
+    initial_cap: usize,
+) -> Result<ScreenshotBlob> {
+    let mut out = Vec::with_capacity(initial_cap);
     let mut enc = Encoder::new(&mut out, quality);
     enc.set_sampling_factor(SamplingFactor::F_2_2);
     enc.encode(pixels, w as u16, h as u16, ct)?;

@@ -7,7 +7,11 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::Command,
-    sync::{Arc, Condvar, Mutex, mpsc},
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
@@ -83,17 +87,30 @@ pub fn parse_size(raw: &str) -> Result<(u32, u32)> {
 }
 
 enum Cmd {
-    Windows(mpsc::SyncSender<Vec<WindowInfo>>),
-    ActiveWindow(mpsc::SyncSender<Option<String>>),
-    FocusWindow(String, mpsc::SyncSender<bool>),
-    Hover(i64, i64, mpsc::SyncSender<Result<()>>),
-    Click(i64, i64, MouseButton, bool, mpsc::SyncSender<Result<()>>),
-    Scroll(i64, i64, f64, f64, mpsc::SyncSender<Result<()>>),
-    PressChord(Vec<Key>, mpsc::SyncSender<Result<()>>),
-    TypeText(String, mpsc::SyncSender<Result<()>>),
-    ReplaceText(String, mpsc::SyncSender<Result<()>>),
-    Screenshot(mpsc::SyncSender<Result<CaptureResult>>),
+    Windows,
+    ActiveWindow,
+    FocusWindow(String),
+    Hover(i64, i64),
+    Click(i64, i64, MouseButton, bool),
+    Scroll(i64, i64, f64, f64),
+    PressChord([Key; 5], u8),
+    TypeText(String),
+    ReplaceText(String),
+    Screenshot,
     Shutdown,
+}
+
+enum Reply {
+    Windows(Vec<WindowInfo>),
+    ActiveWindow(Option<String>),
+    Bool(bool),
+    Unit(Result<()>),
+    Screenshot(Result<(CaptureResult, u64)>),
+}
+
+struct RpcChannel {
+    tx: Option<Sender<Cmd>>,
+    rx: mpsc::Receiver<Reply>,
 }
 
 /// Embedded in-process Smithay headless Wayland compositor.
@@ -106,9 +123,11 @@ pub struct HeadlessCompositor {
     runtime_dir: TempDir,
     socket_name: String,
     monitor: Monitor,
+    screenshots_enabled: bool,
     isolate_xdg: bool,
     timings: HeadlessStartupTimings,
-    tx: Option<Sender<Cmd>>,
+    rpc: Mutex<RpcChannel>,
+    shot_cache: Mutex<Option<(u64, ScreenshotBlob)>>,
     loop_signal: LoopSignal,
     visual: Arc<(Mutex<VisualState>, Condvar)>,
     bus: Option<PrivateBus>,
@@ -119,6 +138,8 @@ struct LoopData {
     display: Display<HeadlessState>,
     state: HeadlessState,
     signal: LoopSignal,
+    reply_tx: mpsc::SyncSender<Reply>,
+    dirty: Arc<AtomicBool>,
 }
 
 impl HeadlessCompositor {
@@ -155,6 +176,7 @@ impl HeadlessCompositor {
         // Spawn the Smithay compositor thread FIRST so its XKB + socket setup
         // overlaps concurrently with PrivateBus startup.
         let (tx, rx) = channel::channel::<Cmd>();
+        let (reply_tx, reply_rx) = mpsc::sync_channel::<Reply>(1);
         let (ready_tx, ready_rx) =
             mpsc::sync_channel::<Result<(Monitor, LoopSignal, f64)>>(1);
         let vis_bg = visual.clone();
@@ -173,6 +195,7 @@ impl HeadlessCompositor {
                     shots,
                     qual,
                     rx,
+                    reply_tx,
                     vis_bg.clone(),
                     ready_tx,
                 );
@@ -220,12 +243,17 @@ impl HeadlessCompositor {
             runtime_dir,
             socket_name: WAYLAND_SOCKET_NAME.into(),
             monitor,
+            screenshots_enabled: cfg.screenshots,
             isolate_xdg: cfg.isolate_xdg,
             timings: HeadlessStartupTimings {
                 private_bus_ms,
                 compositor_ms,
             },
-            tx: Some(tx),
+            rpc: Mutex::new(RpcChannel {
+                tx: Some(tx),
+                rx: reply_rx,
+            }),
+            shot_cache: Mutex::new(None),
             loop_signal,
             visual,
             bus,
@@ -297,36 +325,45 @@ impl HeadlessCompositor {
         }
     }
 
-    fn call<T>(
-        &self,
-        build: impl FnOnce(mpsc::SyncSender<T>) -> Cmd,
-    ) -> Result<T> {
-        let tx = self
+    fn call(&self, cmd: Cmd) -> Result<Reply> {
+        let rpc = self.rpc.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = rpc
             .tx
             .as_ref()
             .ok_or_else(|| anyhow!("headless compositor shut down"))?;
-        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        tx.send(build(reply_tx))
+        tx.send(cmd)
             .map_err(|_| anyhow!("headless compositor stopped"))?;
-        reply_rx
+        rpc.rx
             .recv_timeout(CMD_TIMEOUT)
             .map_err(|_| anyhow!("headless compositor request timed out"))
     }
 
     pub fn windows(&self) -> Result<Vec<WindowInfo>> {
-        self.call(Cmd::Windows)
+        match self.call(Cmd::Windows)? {
+            Reply::Windows(ws) => Ok(ws),
+            _ => unreachable!(),
+        }
     }
 
     pub fn active_window(&self) -> Result<Option<String>> {
-        self.call(Cmd::ActiveWindow)
+        match self.call(Cmd::ActiveWindow)? {
+            Reply::ActiveWindow(w) => Ok(w),
+            _ => unreachable!(),
+        }
     }
 
     pub fn focus_window(&self, id: &str) -> Result<bool> {
-        self.call(|tx| Cmd::FocusWindow(id.to_owned(), tx))
+        match self.call(Cmd::FocusWindow(id.to_owned()))? {
+            Reply::Bool(b) => Ok(b),
+            _ => unreachable!(),
+        }
     }
 
     pub fn hover(&self, x: i64, y: i64) -> Result<()> {
-        self.call(|tx| Cmd::Hover(x, y, tx))?
+        match self.call(Cmd::Hover(x, y))? {
+            Reply::Unit(r) => r,
+            _ => unreachable!(),
+        }
     }
 
     pub fn click(
@@ -336,23 +373,41 @@ impl HeadlessCompositor {
         btn: MouseButton,
         dbl: bool,
     ) -> Result<()> {
-        self.call(|tx| Cmd::Click(x, y, btn, dbl, tx))?
+        match self.call(Cmd::Click(x, y, btn, dbl))? {
+            Reply::Unit(r) => r,
+            _ => unreachable!(),
+        }
     }
 
     pub fn scroll(&self, x: i64, y: i64, dx: f64, dy: f64) -> Result<()> {
-        self.call(|tx| Cmd::Scroll(x, y, dx, dy, tx))?
+        match self.call(Cmd::Scroll(x, y, dx, dy))? {
+            Reply::Unit(r) => r,
+            _ => unreachable!(),
+        }
     }
 
     pub fn press_chord(&self, keys: &[Key]) -> Result<()> {
-        self.call(|tx| Cmd::PressChord(keys.to_vec(), tx))?
+        ensure!(keys.len() <= 5, "chord too long");
+        let mut buf = [Key::Escape; 5];
+        buf[..keys.len()].copy_from_slice(keys);
+        match self.call(Cmd::PressChord(buf, keys.len() as u8))? {
+            Reply::Unit(r) => r,
+            _ => unreachable!(),
+        }
     }
 
     pub fn type_text(&self, text: &str) -> Result<()> {
-        self.call(|tx| Cmd::TypeText(text.to_owned(), tx))?
+        match self.call(Cmd::TypeText(text.to_owned()))? {
+            Reply::Unit(r) => r,
+            _ => unreachable!(),
+        }
     }
 
     pub fn replace_text(&self, text: &str) -> Result<()> {
-        self.call(|tx| Cmd::ReplaceText(text.to_owned(), tx))?
+        match self.call(Cmd::ReplaceText(text.to_owned()))? {
+            Reply::Unit(r) => r,
+            _ => unreachable!(),
+        }
     }
 
     pub fn screenshot(&self) -> Result<Option<ScreenshotBlob>> {
@@ -363,7 +418,29 @@ impl HeadlessCompositor {
     pub fn screenshot_with_meta(
         &self,
     ) -> Result<(Option<ScreenshotBlob>, bool)> {
-        let res = self.call(Cmd::Screenshot)??;
+        if !self.screenshots_enabled {
+            return Ok((None, false));
+        }
+        // Zero-alloc caller-side fast path: if no Wayland commit happened
+        // since our last screenshot, skip the compositor roundtrip entirely.
+        let seq = self.visual_seq();
+        if let Some((cached_seq, blob)) = self
+            .shot_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            && *cached_seq == seq
+        {
+            return Ok((Some(blob.clone()), true));
+        }
+        let (res, rendered_seq) = match self.call(Cmd::Screenshot)? {
+            Reply::Screenshot(r) => r?,
+            _ => unreachable!(),
+        };
+        if let Some(blob) = &res.blob {
+            *self.shot_cache.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some((rendered_seq, blob.clone()));
+        }
         Ok((res.blob, res.cached))
     }
 
@@ -393,7 +470,9 @@ impl HeadlessCompositor {
 
 impl Drop for HeadlessCompositor {
     fn drop(&mut self) {
-        if let Some(tx) = self.tx.take() {
+        if let Some(tx) =
+            self.rpc.lock().unwrap_or_else(|e| e.into_inner()).tx.take()
+        {
             let _ = tx.send(Cmd::Shutdown);
         }
         self.loop_signal.stop();
@@ -411,6 +490,7 @@ fn run_compositor_loop(
     screenshots: bool,
     screenshot_quality: u8,
     rx: channel::Channel<Cmd>,
+    reply_tx: mpsc::SyncSender<Reply>,
     visual: Arc<(Mutex<VisualState>, Condvar)>,
     ready_tx: mpsc::SyncSender<Result<(Monitor, LoopSignal, f64)>>,
 ) -> Result<()> {
@@ -434,6 +514,7 @@ fn run_compositor_loop(
         }
     };
 
+    let dirty = Arc::new(AtomicBool::new(false));
     let dh = display.handle();
     let state = match HeadlessState::new(
         dh.clone(),
@@ -442,6 +523,7 @@ fn run_compositor_loop(
         screenshots,
         screenshot_quality,
         visual,
+        dirty.clone(),
     ) {
         Ok(s) => s,
         Err(e) => {
@@ -467,10 +549,11 @@ fn run_compositor_loop(
     handle
         .insert_source(sock_source, |_, sock, data: &mut LoopData| {
             while let Some(stream) = sock.accept()? {
-                let _ = data
-                    .display
-                    .handle()
-                    .insert_client(stream, Arc::new(ClientState::default()));
+                data.dirty.store(true, Ordering::Release);
+                let _ = data.display.handle().insert_client(
+                    stream,
+                    Arc::new(ClientState::new(data.dirty.clone())),
+                );
             }
             Ok(PostAction::Continue)
         })
@@ -517,6 +600,8 @@ fn run_compositor_loop(
         display,
         state,
         signal: signal.clone(),
+        reply_tx,
+        dirty,
     };
     let _ = ready_tx.send(Ok((mon, signal, init_ms)));
 
@@ -531,39 +616,23 @@ fn run_compositor_loop(
 
 fn handle_cmd(cmd: Cmd, data: &mut LoopData) {
     let st = &mut data.state;
-    match cmd {
-        Cmd::Windows(tx) => {
-            let _ = tx.send(st.refresh_and_windows());
+    let reply = match cmd {
+        Cmd::Windows => Reply::Windows(st.refresh_and_windows()),
+        Cmd::ActiveWindow => Reply::ActiveWindow(st.active_window()),
+        Cmd::FocusWindow(id) => Reply::Bool(st.focus_window(&id)),
+        Cmd::Hover(x, y) => Reply::Unit(st.hover(x, y)),
+        Cmd::Click(x, y, btn, dbl) => Reply::Unit(st.click(x, y, btn, dbl)),
+        Cmd::Scroll(x, y, dx, dy) => Reply::Unit(st.scroll(x, y, dx, dy)),
+        Cmd::PressChord(buf, len) => {
+            Reply::Unit(st.press_chord(&buf[..usize::from(len)]))
         }
-        Cmd::ActiveWindow(tx) => {
-            let _ = tx.send(st.active_window());
-        }
-        Cmd::FocusWindow(id, tx) => {
-            let _ = tx.send(st.focus_window(&id));
-        }
-        Cmd::Hover(x, y, tx) => {
-            let _ = tx.send(st.hover(x, y));
-        }
-        Cmd::Click(x, y, btn, dbl, tx) => {
-            let _ = tx.send(st.click(x, y, btn, dbl));
-        }
-        Cmd::Scroll(x, y, dx, dy, tx) => {
-            let _ = tx.send(st.scroll(x, y, dx, dy));
-        }
-        Cmd::PressChord(keys, tx) => {
-            let _ = tx.send(st.press_chord(&keys));
-        }
-        Cmd::TypeText(text, tx) => {
-            let _ = tx.send(st.type_text(&text));
-        }
-        Cmd::ReplaceText(text, tx) => {
-            let _ = tx.send(st.replace_text(&text));
-        }
-        Cmd::Screenshot(tx) => {
-            let _ = tx.send(st.capture_screenshot());
-        }
+        Cmd::TypeText(text) => Reply::Unit(st.type_text(&text)),
+        Cmd::ReplaceText(text) => Reply::Unit(st.replace_text(&text)),
+        Cmd::Screenshot => Reply::Screenshot(st.capture_screenshot()),
         Cmd::Shutdown => {
             data.signal.stop();
+            return;
         }
-    }
+    };
+    let _ = data.reply_tx.send(reply);
 }
