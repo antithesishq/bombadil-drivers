@@ -49,6 +49,7 @@ struct PointerButtonLog {
     surface: Option<ObjectId>,
     button: u32,
     state: u32,
+    time: u32,
     pos: (f64, f64),
 }
 
@@ -64,6 +65,7 @@ struct ClientApp {
     keyboard: Option<WlKeyboard>,
     configured_sizes: Vec<(i32, i32)>,
     configured_states: Vec<Vec<u8>>,
+    toplevel_activated_log: Vec<(ObjectId, bool)>,
     decoration_modes: Vec<u32>,
     configure_count: usize,
     popup_configs: Vec<(i32, i32, i32, i32)>,
@@ -73,6 +75,7 @@ struct ClientApp {
     pointer_focus: Option<ObjectId>,
     last_pointer_pos: (f64, f64),
     pointer_motions: Vec<(f64, f64)>,
+    pointer_motion_events: Vec<(Option<ObjectId>, u32, (f64, f64))>,
     pointer_buttons: Vec<(u32, u32)>,
     pointer_buttons_with_pos: Vec<PointerButtonLog>,
     pointer_axes: Vec<(u32, f64)>,
@@ -162,7 +165,7 @@ impl Dispatch<XdgSurface, ()> for ClientApp {
 impl Dispatch<XdgToplevel, ()> for ClientApp {
     fn event(
         st: &mut Self,
-        _: &XdgToplevel,
+        tl: &XdgToplevel,
         ev: xdg_toplevel::Event,
         _: &(),
         _: &Connection,
@@ -174,6 +177,10 @@ impl Dispatch<XdgToplevel, ()> for ClientApp {
             states,
         } = ev
         {
+            let activated = states.as_chunks::<4>().0.iter().any(|&b| {
+                u32::from_ne_bytes(b) == xdg_toplevel::State::Activated as u32
+            });
+            st.toplevel_activated_log.push((tl.id(), activated));
             st.configured_sizes.push((width, height));
             st.configured_states.push(states);
         }
@@ -276,15 +283,22 @@ impl Dispatch<WlPointer, ()> for ClientApp {
                 st.pointer_focus = None;
             }
             wl_pointer::Event::Motion {
+                time,
                 surface_x,
                 surface_y,
                 ..
             } => {
                 st.last_pointer_pos = (surface_x, surface_y);
                 st.pointer_motions.push((surface_x, surface_y));
+                st.pointer_motion_events.push((
+                    st.pointer_focus.clone(),
+                    time,
+                    (surface_x, surface_y),
+                ));
             }
             wl_pointer::Event::Button {
                 serial,
+                time,
                 button,
                 state,
                 ..
@@ -295,6 +309,7 @@ impl Dispatch<WlPointer, ()> for ClientApp {
                     surface: st.pointer_focus.clone(),
                     button,
                     state: u32::from(state),
+                    time,
                     pos: st.last_pointer_pos,
                 });
             }
@@ -1061,7 +1076,7 @@ fn map_popup(
     constraints: Option<xdg_positioner::ConstraintAdjustment>,
 ) -> TestPopup {
     let qh = queue.handle();
-    let wm = st.wm_base.as_ref().unwrap();
+    let wm = st.wm_base.clone().unwrap();
     let pos = wm.create_positioner(&qh, ());
     pos.set_size(w, h);
     pos.set_anchor_rect(anchor_x, anchor_y, 1, 1);
@@ -1967,4 +1982,389 @@ fn headless_configure_child_unsets_hidpi_and_invalid_text_skips_keymap_upload()
         st.keymaps_received, km_before,
         "invalid ASCII byte must fail before uploading a new XKB keymap"
     );
+}
+
+#[test]
+fn headless_activate_window_sends_activated_configure_to_both_windows() {
+    let hc = HeadlessCompositor::start(HeadlessConfig {
+        width: 640,
+        height: 480,
+        screenshots: false,
+        private_bus: false,
+        ..HeadlessConfig::default()
+    })
+    .expect("start headless");
+
+    let (_conn, mut queue, mut st) = connect_client(&hc.socket_path());
+    let win_a =
+        map_window(&mut queue, &mut st, "WinA", 640, 480, 0x00112233, None);
+    st.toplevel_activated_log.clear();
+
+    // Mapping WinB must deactivate WinA with an explicit configure.
+    let win_b =
+        map_window(&mut queue, &mut st, "WinB", 300, 200, 0x00445566, None);
+    assert!(
+        st.toplevel_activated_log
+            .iter()
+            .any(|(id, act)| id == &win_a.toplevel.id() && !*act),
+        "WinA must receive !Activated configure when WinB maps: {:?}",
+        st.toplevel_activated_log
+    );
+
+    let wins = hc.windows().expect("wins");
+    let id_a = wins.iter().find(|w| w.title == "WinA").unwrap().id.clone();
+    let id_b = wins.iter().find(|w| w.title == "WinB").unwrap().id.clone();
+
+    // Focus WinA -> WinA gets Activated, WinB gets !Activated.
+    st.toplevel_activated_log.clear();
+    assert!(hc.focus_window(&id_a).expect("focus WinA"));
+    queue.roundtrip(&mut st).expect("drain focus WinA");
+    assert!(
+        st.toplevel_activated_log
+            .iter()
+            .any(|(id, act)| id == &win_a.toplevel.id() && *act),
+        "WinA must receive Activated configure: {:?}",
+        st.toplevel_activated_log
+    );
+    assert!(
+        st.toplevel_activated_log
+            .iter()
+            .any(|(id, act)| id == &win_b.toplevel.id() && !*act),
+        "WinB must receive !Activated configure: {:?}",
+        st.toplevel_activated_log
+    );
+
+    // Focus WinB -> WinB gets Activated, WinA gets !Activated.
+    st.toplevel_activated_log.clear();
+    assert!(hc.focus_window(&id_b).expect("focus WinB"));
+    queue.roundtrip(&mut st).expect("drain focus WinB");
+    assert!(
+        st.toplevel_activated_log
+            .iter()
+            .any(|(id, act)| id == &win_b.toplevel.id() && *act),
+        "WinB must receive Activated configure: {:?}",
+        st.toplevel_activated_log
+    );
+    assert!(
+        st.toplevel_activated_log
+            .iter()
+            .any(|(id, act)| id == &win_a.toplevel.id() && !*act),
+        "WinA must receive !Activated configure: {:?}",
+        st.toplevel_activated_log
+    );
+    drop((win_b, win_a));
+}
+
+#[test]
+fn headless_popup_click_advances_timestamp_and_emits_motion() {
+    let hc = HeadlessCompositor::start(HeadlessConfig {
+        width: 640,
+        height: 480,
+        screenshots: false,
+        private_bus: false,
+        ..HeadlessConfig::default()
+    })
+    .expect("start headless");
+
+    let (_conn, mut queue, mut st) = connect_client(&hc.socket_path());
+    let main =
+        map_window(&mut queue, &mut st, "Main", 640, 480, 0x00112233, None);
+
+    hc.click(50, 50, MouseButton::Left, false)
+        .expect("open click");
+    queue.roundtrip(&mut st).expect("drain open click");
+    let open_serial = st.last_button_serial;
+    let open_time = st.pointer_buttons_with_pos.last().unwrap().time;
+
+    let popup = map_popup(
+        &mut queue,
+        &mut st,
+        &main.xdg_surface,
+        60,
+        60,
+        120,
+        80,
+        0x00AA5500,
+        Some(open_serial),
+        None,
+    );
+
+    st.pointer_motion_events.clear();
+    st.pointer_buttons_with_pos.clear();
+    hc.click(90, 90, MouseButton::Left, false)
+        .expect("click popup item");
+    queue.roundtrip(&mut st).expect("drain popup click");
+
+    // Newly entered popup must receive a motion event on the popup surface and
+    // button press/release timestamps past GTK3's 500ms MENU_SHELL_TIMEOUT.
+    assert!(
+        st.pointer_motion_events
+            .iter()
+            .any(|(f, _, _)| f.as_ref() == Some(&popup.surface.id())),
+        "expected wl_pointer.motion on popup surface: {:?}",
+        st.pointer_motion_events
+    );
+    let press = st
+        .pointer_buttons_with_pos
+        .iter()
+        .find(|e| {
+            e.surface.as_ref() == Some(&popup.surface.id()) && e.state == 1
+        })
+        .expect("popup button press");
+    let release = st
+        .pointer_buttons_with_pos
+        .iter()
+        .find(|e| {
+            e.surface.as_ref() == Some(&popup.surface.id()) && e.state == 0
+        })
+        .expect("popup button release");
+    assert!(
+        press.time.wrapping_sub(open_time) >= 500,
+        "popup click timestamp must exceed 500ms MENU_SHELL_TIMEOUT: open={open_time} press={}",
+        press.time
+    );
+    assert!(
+        release.time > press.time,
+        "popup release timestamp must be strictly after press: press={} release={}",
+        press.time,
+        release.time
+    );
+    drop((popup, main));
+}
+
+#[test]
+fn headless_mapped_subsurfaces_exposed_as_popup_sub_and_removed_on_unmap() {
+    let hc = HeadlessCompositor::start(HeadlessConfig {
+        width: 800,
+        height: 600,
+        screenshots: false,
+        private_bus: false,
+        ..HeadlessConfig::default()
+    })
+    .expect("start headless");
+
+    let (_conn, mut queue, mut st) = connect_client(&hc.socket_path());
+    let main =
+        map_window(&mut queue, &mut st, "Main", 800, 600, 0x00112233, None);
+
+    // Floating CSD dialog with shadow margins (20, 15).
+    let qh = queue.handle();
+    let dlg_surf = st.compositor.as_ref().unwrap().create_surface(&qh, ());
+    let dlg_xdg =
+        st.wm_base
+            .as_ref()
+            .unwrap()
+            .get_xdg_surface(&dlg_surf, &qh, ());
+    let dlg_tl = dlg_xdg.get_toplevel(&qh, ());
+    dlg_tl.set_title("PopoverHost".into());
+    dlg_tl.set_parent(Some(&main.toplevel));
+    dlg_surf.commit();
+    let before = st.configure_count;
+    while st.configure_count == before {
+        queue.roundtrip(&mut st).expect("wait dialog configure");
+    }
+    dlg_xdg.set_window_geometry(20, 15, 260, 170);
+    let (_fd, _pd, dlg_buf) = create_solid_buffer(
+        st.shm.as_ref().unwrap(),
+        &qh,
+        300,
+        200,
+        0x00445566,
+    );
+    dlg_surf.attach(Some(&dlg_buf), 0, 0);
+    dlg_surf.damage_buffer(0, 0, 300, 200);
+    dlg_surf.commit();
+    queue.roundtrip(&mut st).expect("commit dialog");
+
+    let dlg_bounds = hc
+        .windows()
+        .expect("wins")
+        .into_iter()
+        .find(|w| w.title == "PopoverHost")
+        .unwrap()
+        .bounds;
+
+    // Create a mapped subsurface (mirroring GTK3 GtkPopover) and a nested child
+    // subsurface, plus an unmapped subsurface (must NOT appear).
+    let sub1_surf = st.compositor.as_ref().unwrap().create_surface(&qh, ());
+    let sub1 = st.subcompositor.as_ref().unwrap().get_subsurface(
+        &sub1_surf,
+        &dlg_surf,
+        &qh,
+        (),
+    );
+    sub1.set_desync();
+    sub1.set_position(30, 40);
+
+    let sub2_surf = st.compositor.as_ref().unwrap().create_surface(&qh, ());
+    let sub2 = st.subcompositor.as_ref().unwrap().get_subsurface(
+        &sub2_surf,
+        &sub1_surf,
+        &qh,
+        (),
+    );
+    sub2.set_desync();
+    sub2.set_position(10, 12);
+
+    let unmapped_surf = st.compositor.as_ref().unwrap().create_surface(&qh, ());
+    let unmapped_sub = st.subcompositor.as_ref().unwrap().get_subsurface(
+        &unmapped_surf,
+        &dlg_surf,
+        &qh,
+        (),
+    );
+    unmapped_sub.set_desync();
+    unmapped_sub.set_position(5, 5);
+
+    dlg_surf.commit();
+    let (_f1, _p1, b1) =
+        create_solid_buffer(st.shm.as_ref().unwrap(), &qh, 100, 80, 0x00AA0000);
+    sub1_surf.attach(Some(&b1), 0, 0);
+    sub1_surf.damage_buffer(0, 0, 100, 80);
+    sub1_surf.commit();
+    let (_f2, _p2, b2) =
+        create_solid_buffer(st.shm.as_ref().unwrap(), &qh, 40, 30, 0x0000AA00);
+    sub2_surf.attach(Some(&b2), 0, 0);
+    sub2_surf.damage_buffer(0, 0, 40, 30);
+    sub2_surf.commit();
+    queue.roundtrip(&mut st).expect("commit subsurfaces");
+
+    let wins = hc.windows().expect("wins with subsurfaces");
+    let subs: Vec<_> = wins
+        .iter()
+        .filter(|w| w.id.starts_with("popup-sub-"))
+        .collect();
+    assert_eq!(
+        subs.len(),
+        2,
+        "only mapped subsurfaces should be exposed: {wins:?}"
+    );
+    assert_eq!(
+        subs[0].bounds,
+        [dlg_bounds[0] + 30, dlg_bounds[1] + 40, 100, 80]
+    );
+    assert_eq!(
+        subs[1].bounds,
+        [dlg_bounds[0] + 40, dlg_bounds[1] + 52, 40, 30]
+    );
+    assert_eq!(subs[0].pid, std::process::id());
+    assert_eq!(subs[1].pid, std::process::id());
+    assert_eq!(subs[0].title, "");
+    assert_eq!(subs[1].title, "");
+    assert!(!subs[0].focused);
+    assert!(subs[1].focused);
+
+    // Unmap child subsurface -> only parent subsurface remains.
+    sub2_surf.attach(None, 0, 0);
+    sub2_surf.commit();
+    queue.roundtrip(&mut st).expect("unmap sub2");
+    let subs_after_1: Vec<_> = hc
+        .windows()
+        .expect("wins after unmap sub2")
+        .into_iter()
+        .filter(|w| w.id.starts_with("popup-sub-"))
+        .collect();
+    assert_eq!(subs_after_1.len(), 1);
+    assert_eq!(
+        subs_after_1[0].bounds,
+        [dlg_bounds[0] + 30, dlg_bounds[1] + 40, 100, 80]
+    );
+    assert!(subs_after_1[0].focused);
+
+    // Unmap parent subsurface -> no popup-sub-* entries remain.
+    sub1_surf.attach(None, 0, 0);
+    sub1_surf.commit();
+    queue.roundtrip(&mut st).expect("unmap sub1");
+    let subs_after_2: Vec<_> = hc
+        .windows()
+        .expect("wins after unmap sub1")
+        .into_iter()
+        .filter(|w| w.id.starts_with("popup-sub-"))
+        .collect();
+    assert!(
+        subs_after_2.is_empty(),
+        "expected 0 subsurfaces: {subs_after_2:?}"
+    );
+
+    drop((
+        unmapped_sub,
+        unmapped_surf,
+        sub2,
+        sub2_surf,
+        b2,
+        sub1,
+        sub1_surf,
+        b1,
+        dlg_tl,
+        dlg_xdg,
+        dlg_surf,
+        dlg_buf,
+        main,
+    ));
+}
+
+#[test]
+fn headless_nested_popup_before_parent_commit_uses_server_state_offset() {
+    let hc = HeadlessCompositor::start(HeadlessConfig {
+        width: 640,
+        height: 480,
+        screenshots: false,
+        private_bus: false,
+        ..HeadlessConfig::default()
+    })
+    .expect("start headless");
+
+    let (_conn, mut queue, mut st) = connect_client(&hc.socket_path());
+    let main =
+        map_window(&mut queue, &mut st, "Main", 640, 480, 0x00112233, None);
+    let dlg = map_window(
+        &mut queue,
+        &mut st,
+        "Dialog",
+        300,
+        200,
+        0x00445566,
+        Some(&main.toplevel),
+    );
+
+    // Create parent popup at x=200 on Dialog (loc_x=170), configure it, but DO
+    // NOT commit its acked buffer before creating the nested child popup.
+    let qh = queue.handle();
+    let wm = st.wm_base.clone().unwrap();
+    let pos1 = wm.create_positioner(&qh, ());
+    pos1.set_size(100, 50);
+    pos1.set_anchor_rect(200, 50, 1, 1);
+    pos1.set_anchor(xdg_positioner::Anchor::TopLeft);
+    pos1.set_gravity(xdg_positioner::Gravity::BottomRight);
+    let p1_surf = st.compositor.as_ref().unwrap().create_surface(&qh, ());
+    let p1_xdg = wm.get_xdg_surface(&p1_surf, &qh, ());
+    let p1 = p1_xdg.get_popup(Some(&dlg.xdg_surface), &pos1, &qh, ());
+    pos1.destroy();
+    p1_surf.commit();
+    queue
+        .roundtrip(&mut st)
+        .expect("configure p1 without buffer commit");
+
+    st.popup_configs.clear();
+    let pos2 = wm.create_positioner(&qh, ());
+    pos2.set_size(120, 50);
+    pos2.set_anchor_rect(220, 10, 1, 1);
+    pos2.set_anchor(xdg_positioner::Anchor::TopLeft);
+    pos2.set_gravity(xdg_positioner::Gravity::BottomRight);
+    pos2.set_constraint_adjustment(
+        xdg_positioner::ConstraintAdjustment::SlideX,
+    );
+    let p2_surf = st.compositor.as_ref().unwrap().create_surface(&qh, ());
+    let p2_xdg = wm.get_xdg_surface(&p2_surf, &qh, ());
+    let p2 = p2_xdg.get_popup(Some(&p1_xdg), &pos2, &qh, ());
+    pos2.destroy();
+    p2_surf.commit();
+    queue.roundtrip(&mut st).expect("configure p2");
+
+    let &(nx, _, nw, _) = st.popup_configs.last().expect("p2 config");
+    assert!(
+        170 + 200 + nx + nw <= 640 && 170 + 200 + nx >= 0,
+        "nested popup before parent commit must still respect server-state parent offset: nx={nx} nw={nw}"
+    );
+    drop((p2, p2_xdg, p2_surf, p1, p1_xdg, p1_surf, dlg, main));
 }

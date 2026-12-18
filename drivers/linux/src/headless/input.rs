@@ -10,6 +10,7 @@ use smithay::{
     },
     reexports::wayland_server::protocol::wl_surface::WlSurface,
     utils::{Logical, Point, SERIAL_COUNTER},
+    wayland::{compositor::get_role, shell::xdg::XDG_POPUP_ROLE},
 };
 
 use super::state::HeadlessState;
@@ -86,7 +87,26 @@ impl HeadlessState {
         btn: MouseButton,
         dbl: bool,
     ) -> Result<()> {
+        let prev_focus = self.pointer.current_focus();
         self.move_pointer(x, y)?;
+        let cur_focus = self.pointer.current_focus();
+        let on_popup = self.pointer.is_grabbed()
+            || cur_focus
+                .as_ref()
+                .is_some_and(|s| get_role(s) == Some(XDG_POPUP_ROLE));
+        // GTK3 `GtkMenuShell` (`GtkMenu` / `ComboBox`) ignores a popup item's
+        // `button_release` within `MENU_SHELL_TIMEOUT` (500 ms) of popup
+        // activation and ignores the first `enter_notify` (`ignore_enter`).
+        // Advancing the synthetic Wayland event timestamp past 500 ms and
+        // emitting a `wl_pointer.motion` on newly-entered popups activates
+        // menu items reliably with zero wall-clock sleep.
+        if on_popup {
+            self.advance_ts(600);
+            if prev_focus != cur_focus {
+                self.move_pointer(x, y)?;
+                self.advance_ts(1);
+            }
+        }
         let code = btn as u32;
         let count = if dbl { 2 } else { 1 };
         let ptr = self.pointer.clone();
@@ -113,6 +133,9 @@ impl HeadlessState {
             if was_grabbed && !ptr.is_grabbed() {
                 self.on_pointer_grab_released();
                 self.activate_window_under_pointer();
+            }
+            if on_popup {
+                self.advance_ts(1);
             }
             let serial_up = SERIAL_COUNTER.next_serial();
             ptr.button(

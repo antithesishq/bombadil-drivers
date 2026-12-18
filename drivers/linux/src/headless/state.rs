@@ -9,14 +9,17 @@ use std::{
 
 use anyhow::{Context, Result};
 use smithay::{
-    backend::renderer::utils::on_commit_buffer_handler,
+    backend::renderer::utils::{
+        RendererSurfaceStateUserData, on_commit_buffer_handler,
+    },
     delegate_compositor, delegate_data_device, delegate_fractional_scale,
     delegate_output, delegate_primary_selection, delegate_seat, delegate_shm,
     delegate_viewporter, delegate_xdg_decoration, delegate_xdg_shell,
     desktop::{
         PopupGrab, PopupKeyboardGrab, PopupKind, PopupManager,
         PopupPointerGrab, PopupUngrabStrategy, Space, Window,
-        find_popup_root_surface, utils::bbox_from_surface_tree,
+        find_popup_root_surface,
+        utils::{bbox_from_surface_tree, send_frames_surface_tree},
     },
     input::{
         Seat, SeatHandler, SeatState,
@@ -43,8 +46,9 @@ use smithay::{
         buffer::BufferHandler,
         compositor::{
             BufferAssignment, CompositorClientState, CompositorHandler,
-            CompositorState, SurfaceAttributes, get_parent, get_role,
-            is_sync_subsurface, with_states,
+            CompositorState, SurfaceAttributes, TraversalAction, get_parent,
+            get_role, is_sync_subsurface, with_states,
+            with_surface_tree_upward,
         },
         fractional_scale::{
             FractionalScaleHandler, FractionalScaleManagerState,
@@ -130,6 +134,7 @@ pub(crate) struct HeadlessState {
     pub(crate) pointer_loc: Point<f64, Logical>,
     pub(crate) extra_chars: Vec<char>,
     epoch: Instant,
+    pub(crate) ts_offset_ms: u32,
     pub(crate) monitor: Monitor,
     visual: Arc<(Mutex<VisualState>, Condvar)>,
     dirty: Arc<AtomicBool>,
@@ -235,6 +240,7 @@ impl HeadlessState {
             pointer_loc: (0.0, 0.0).into(),
             extra_chars: Vec::new(),
             epoch: Instant::now(),
+            ts_offset_ms: 0,
             monitor,
             visual,
             dirty,
@@ -244,7 +250,12 @@ impl HeadlessState {
     }
 
     pub(crate) fn ts(&self) -> u32 {
-        self.epoch.elapsed().as_millis() as u32
+        (self.epoch.elapsed().as_millis() as u32)
+            .wrapping_add(self.ts_offset_ms)
+    }
+
+    pub(crate) fn advance_ts(&mut self, delta_ms: u32) {
+        self.ts_offset_ms = self.ts_offset_ms.wrapping_add(delta_ms);
     }
 
     fn current_visual_seq(&self) -> u64 {
@@ -283,15 +294,97 @@ impl HeadlessState {
         Ok((res, seq))
     }
 
-    fn popup_id_for(&mut self, surf: &WlSurface) -> String {
+    fn popup_id_for(
+        &mut self,
+        surf: &WlSurface,
+        is_subsurface: bool,
+    ) -> String {
         let oid = surf.id();
         if let Some(id) = self.popup_ids.get(&oid) {
             return id.clone();
         }
         self.next_popup_id += 1;
-        let id = format!("popup-{}", self.next_popup_id);
+        let id = if is_subsurface {
+            format!("popup-sub-{}", self.next_popup_id)
+        } else {
+            format!("popup-{}", self.next_popup_id)
+        };
         self.popup_ids.insert(oid, id.clone());
         id
+    }
+
+    fn collect_mapped_subsurfaces(
+        root: &WlSurface,
+        root_origin: Point<i32, Logical>,
+        fallback_pid: u32,
+        dh: &DisplayHandle,
+        parent_focused: bool,
+        out: &mut Vec<(WlSurface, u32, [i32; 4], bool, bool)>,
+    ) {
+        with_surface_tree_upward(
+            root,
+            root_origin,
+            |_surf, states, loc| {
+                let Some(sv) = states
+                    .data_map
+                    .get::<RendererSurfaceStateUserData>()
+                    .and_then(|d| d.lock().unwrap().view())
+                else {
+                    return TraversalAction::SkipChildren;
+                };
+                TraversalAction::DoChildren(*loc + sv.offset)
+            },
+            |surf, states, parent_loc| {
+                if surf == root {
+                    return;
+                }
+                let Some(sv) = states
+                    .data_map
+                    .get::<RendererSurfaceStateUserData>()
+                    .and_then(|d| d.lock().unwrap().view())
+                else {
+                    return;
+                };
+                if sv.dst.w <= 0 || sv.dst.h <= 0 {
+                    return;
+                }
+                let origin = *parent_loc + sv.offset;
+                let spid = surf
+                    .client()
+                    .and_then(|c| c.get_credentials(dh).ok())
+                    .map_or(fallback_pid, |cred| cred.pid as u32);
+                out.push((
+                    surf.clone(),
+                    spid,
+                    [origin.x, origin.y, sv.dst.w, sv.dst.h],
+                    parent_focused,
+                    true,
+                ));
+            },
+            |_, _, _| true,
+        );
+    }
+
+    fn surface_tree_contains(root: &WlSurface, target: &ObjectId) -> bool {
+        let found = std::cell::Cell::new(false);
+        with_surface_tree_upward(
+            root,
+            (),
+            |_, _, _| {
+                if found.get() {
+                    TraversalAction::SkipChildren
+                } else {
+                    TraversalAction::DoChildren(())
+                }
+            },
+            |surf, _, _| {
+                if surf.id() == *target {
+                    found.set(true);
+                }
+            },
+            |_, _, _| !found.get(),
+        );
+        found.get()
     }
 
     fn count_live_popups(&self) -> usize {
@@ -419,7 +512,8 @@ impl HeadlessState {
     pub(crate) fn refresh_and_windows(&mut self) -> Vec<WindowInfo> {
         self.prune_dead();
         let mut out = Vec::new();
-        let mut raw_popups: Vec<(WlSurface, u32, [i32; 4], bool)> = Vec::new();
+        let mut raw_popups: Vec<(WlSurface, u32, [i32; 4], bool, bool)> =
+            Vec::new();
 
         for w in self.space.elements() {
             let Some(toplevel) = w.toplevel() else {
@@ -457,6 +551,17 @@ impl HeadlessState {
                 bounds: [render_loc.x, render_loc.y, bbox.size.w, bbox.size.h],
             });
 
+            // Expose mapped `wl_subsurface`s (e.g. GTK3 `GtkPopover` /
+            // `GDK_WINDOW_SUBSURFACE`) as `popup-sub-*` in back-to-front order.
+            Self::collect_mapped_subsurfaces(
+                surf,
+                render_loc,
+                pid,
+                &self.display_handle,
+                focused,
+                &mut raw_popups,
+            );
+
             // Collect live mapped xdg_popups for this toplevel in back-to-front
             // z-order (`PopupManager::popups_for_surface` yields child-first).
             let mut w_popups: Vec<_> =
@@ -482,7 +587,16 @@ impl HeadlessState {
                     ppid,
                     [origin.x, origin.y, pbbox.size.w, pbbox.size.h],
                     focused,
+                    false,
                 ));
+                Self::collect_mapped_subsurfaces(
+                    psurf,
+                    origin,
+                    ppid,
+                    &self.display_handle,
+                    focused,
+                    &mut raw_popups,
+                );
             }
         }
 
@@ -497,14 +611,14 @@ impl HeadlessState {
             .or_else(|| {
                 raw_popups
                     .iter()
-                    .rposition(|(_, _, _, parent_focused)| *parent_focused)
+                    .rposition(|(_, _, _, parent_focused, _)| *parent_focused)
             })
             .or_else(|| raw_popups.len().checked_sub(1));
 
-        for (idx, (psurf, ppid, bounds, _)) in
+        for (idx, (psurf, ppid, bounds, _, is_subsurface)) in
             raw_popups.into_iter().enumerate()
         {
-            let id = self.popup_id_for(&psurf);
+            let id = self.popup_id_for(&psurf, is_subsurface);
             out.push(WindowInfo {
                 id,
                 pid: ppid,
@@ -598,7 +712,9 @@ impl HeadlessState {
             })
             .cloned()
             .collect();
-        self.space.raise_element(win, true);
+        // Pass `activate = false` so `Space::raise_element` does not pre-mutate
+        // `server_pending.states` before the configure loop diffs `Activated`.
+        self.space.raise_element(win, false);
         for desc in &descendants {
             self.space.raise_element(desc, false);
         }
@@ -677,8 +793,17 @@ impl HeadlessState {
         self.popup_ids.retain(|id, _| {
             self.space.elements().any(|w| {
                 w.toplevel().is_some_and(|t| {
-                    PopupManager::popups_for_surface(t.wl_surface())
-                        .any(|(p, _)| p.wl_surface().id() == *id)
+                    let root = t.wl_surface();
+                    Self::surface_tree_contains(root, id)
+                        || PopupManager::popups_for_surface(root).any(
+                            |(p, _)| {
+                                p.wl_surface().id() == *id
+                                    || Self::surface_tree_contains(
+                                        p.wl_surface(),
+                                        id,
+                                    )
+                            },
+                        )
                 })
             })
         });
@@ -857,7 +982,10 @@ impl HeadlessState {
                         .get::<XdgPopupSurfaceData>()
                         .map(|d| {
                             let g = d.lock().unwrap();
-                            (g.current.geometry.loc, g.parent.clone())
+                            (
+                                g.current_server_state().geometry.loc,
+                                g.parent.clone(),
+                            )
                         })
                         .unwrap_or_default()
                 });
@@ -1002,7 +1130,7 @@ impl CompositorHandler for HeadlessState {
                     if geom.size.w > 0 && geom.size.h > 0 {
                         let win = self.pending_windows.swap_remove(idx);
                         let loc = self.placement_for(&win);
-                        self.space.map_element(win.clone(), loc, true);
+                        self.space.map_element(win.clone(), loc, false);
                         self.space.refresh();
                         self.activate_window(&win);
                         self.sync_pointer_focus();
@@ -1027,6 +1155,13 @@ impl CompositorHandler for HeadlessState {
                         self.popups.find_popup(surface)
                 {
                     let _ = popup.send_configure();
+                    send_frames_surface_tree(
+                        surface,
+                        &self.output,
+                        self.epoch.elapsed(),
+                        Some(Duration::ZERO),
+                        |_, _| Some(self.output.clone()),
+                    );
                 } else if removed_buffer {
                     let is_grabbed = self
                         .active_popup_grab
