@@ -615,3 +615,134 @@ fn vm_events_survive_intermediate_polls_and_windows_error_faults_cleanly() {
             .is_some_and(|f| f.contains("guest windows failed"))
     );
 }
+
+#[test]
+fn desktop_action_syncs_windows_before_snapshot_and_screenshot() {
+    struct TransitionFixture {
+        inner: Fixture,
+        dialog_open: bool,
+        synced: bool,
+        sync_calls: usize,
+    }
+    impl Backend for TransitionFixture {
+        fn observe(&mut self) -> Result<(bool, Vec<Node>)> {
+            let (_, mut nodes) = self.inner.observe()?;
+            if self.dialog_open {
+                nodes.push(Node {
+                    selector: vec![
+                        Segment {
+                            role: "Application".into(),
+                            name: "app".into(),
+                            index: None,
+                        },
+                        Segment {
+                            role: "Dialog".into(),
+                            name: "Dialog One".into(),
+                            index: None,
+                        },
+                    ],
+                    enabled: true,
+                    showing: true,
+                    focused: false,
+                    selected: false,
+                    editable: false,
+                    checked: None,
+                    expanded: None,
+                    pressed: None,
+                    actions: vec![],
+                    window_bounds: Some([0, 0, 300, 200]),
+                    text: None,
+                    value: None,
+                    active: true,
+                });
+            }
+            Ok((true, nodes))
+        }
+        fn sync_after_action(
+            &mut self,
+            _action: &Action,
+            _nodes: &[Node],
+        ) -> Result<()> {
+            self.sync_calls += 1;
+            self.synced = self.dialog_open;
+            Ok(())
+        }
+        fn windows(
+            &mut self,
+        ) -> Result<Vec<bombadil_linux::model::WindowInfo>> {
+            let mut ws = vec![bombadil_linux::model::WindowInfo {
+                id: "1".into(),
+                pid: 1,
+                title: "Main".into(),
+                mapped: true,
+                focused: !self.synced,
+                bounds: [0, 0, 800, 600],
+            }];
+            if self.synced {
+                ws.push(bombadil_linux::model::WindowInfo {
+                    id: "2".into(),
+                    pid: 1,
+                    title: "Dialog One".into(),
+                    mapped: true,
+                    focused: true,
+                    bounds: [200, 150, 300, 200],
+                });
+            }
+            Ok(ws)
+        }
+        fn screenshot(
+            &mut self,
+        ) -> Result<Option<bombadil_linux::screenshot::ScreenshotBlob>>
+        {
+            Ok(Some(bombadil_linux::screenshot::ScreenshotBlob {
+                media_type: "image/png",
+                bytes: Arc::new(vec![u8::from(self.synced)]),
+            }))
+        }
+        fn logs(&mut self) -> Result<Vec<LogBatch>> {
+            self.inner.logs()
+        }
+        fn apply(&mut self, _: &Action) -> Result<()> {
+            self.dialog_open = true;
+            Ok(())
+        }
+        fn terminate(&mut self) -> Result<()> {
+            self.inner.terminate()
+        }
+    }
+
+    let mut sess = Session::new(
+        TransitionFixture {
+            inner: Fixture::new(),
+            dialog_open: false,
+            synced: false,
+            sync_calls: 0,
+        },
+        Duration::from_secs(1),
+    )
+    .unwrap();
+    let (init, init_shot) = sess.observe_with_screenshot().unwrap();
+    assert_eq!(init.windows.len(), 1);
+    assert_eq!(init_shot.unwrap().bytes.as_slice(), &[0]);
+
+    let op: Operation = serde_json::from_value(json!({
+        "target": [{"role":"Entry", "name":"Test input"}],
+        "input": {"kind":"click"},
+        "expect": {
+            "kind":"present",
+            "target": [
+                {"role":"Application", "name":"app"},
+                {"role":"Dialog", "name":"Dialog One"}
+            ]
+        }
+    }))
+    .unwrap();
+    sess.apply(op, &init).unwrap();
+    let (after, after_shot) = sess.observe_with_screenshot().unwrap();
+    assert_eq!(after.outcome, Some(true));
+    assert_eq!(after.windows.len(), 2);
+    assert_eq!(after.windows[1].title, "Dialog One");
+    assert!(after.windows[1].focused);
+    // Screenshot was taken AFTER sync_after_action updated compositor state.
+    assert_eq!(after_shot.unwrap().bytes.as_slice(), &[1]);
+}

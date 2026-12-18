@@ -103,6 +103,9 @@ macro_rules! dbus {
 
 impl Accessibility {
     pub fn invalidate_all(&mut self) {
+        self.st.resolved_pids.clear();
+        self.st.roots.clear();
+        self.st.root_state.clear();
         self.st.cache.clear();
     }
 
@@ -635,8 +638,10 @@ fn is_interactive_role(role: Role) -> bool {
             | Role::ComboBox
             | Role::Entry
             | Role::PasswordText
+            | Role::Text
             | Role::Link
             | Role::PageTab
+            | Role::ListItem
             | Role::TreeItem
             | Role::Slider
             | Role::SpinButton

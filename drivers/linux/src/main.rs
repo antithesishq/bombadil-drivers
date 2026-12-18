@@ -1,4 +1,11 @@
-use std::{fs::File, path::PathBuf, time::Duration};
+use std::{
+    fs::File,
+    io::{BufReader, Read},
+    os::fd::RawFd,
+    path::PathBuf,
+    sync::atomic::{AtomicI32, Ordering},
+    time::Duration,
+};
 
 use anyhow::{Result, ensure};
 use bombadil_linux::{
@@ -99,18 +106,92 @@ fn read_json<T: DeserializeOwned>(p: PathBuf) -> Result<T> {
     Ok(serde_json::from_reader(File::open(p)?)?)
 }
 
+static STOP_SIGNAL: AtomicI32 = AtomicI32::new(0);
+
+extern "C" fn on_stop_signal(sig: libc::c_int) {
+    STOP_SIGNAL.store(sig, Ordering::SeqCst);
+}
+
+fn install_signal_handlers() {
+    unsafe {
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = on_stop_signal as *const () as usize;
+        // Omit SA_RESTART so blocking stdin poll/read wakes with EINTR.
+        sa.sa_flags = 0;
+        libc::sigemptyset(&mut sa.sa_mask);
+        libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut());
+        libc::sigaction(libc::SIGINT, &sa, std::ptr::null_mut());
+    }
+}
+
+struct SignalStdin {
+    fd: RawFd,
+}
+
+impl Read for SignalStdin {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            if STOP_SIGNAL.load(Ordering::SeqCst) != 0 {
+                return Ok(0);
+            }
+            let mut pfd = libc::pollfd {
+                fd: self.fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let rc = unsafe { libc::poll(&mut pfd, 1, 100) };
+            if rc == 0 {
+                continue;
+            }
+            if rc < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            }
+            if STOP_SIGNAL.load(Ordering::SeqCst) != 0 {
+                return Ok(0);
+            }
+            let n = unsafe {
+                libc::read(
+                    self.fd,
+                    buf.as_mut_ptr().cast::<libc::c_void>(),
+                    buf.len(),
+                )
+            };
+            if n < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            }
+            return Ok(n as usize);
+        }
+    }
+}
+
 fn serve<B: Backend>(
     to: Duration,
     stall: u64,
     f: impl FnOnce() -> Result<B>,
 ) -> Result<()> {
-    session::serve_with_timeout(
-        std::io::stdin().lock(),
+    install_signal_handlers();
+    let res = session::serve_with_timeout(
+        BufReader::new(SignalStdin {
+            fd: libc::STDIN_FILENO,
+        }),
         std::io::stdout().lock(),
         f,
         to,
         stall,
-    )
+    );
+    let sig = STOP_SIGNAL.load(Ordering::SeqCst);
+    if res.is_ok() && sig != 0 {
+        std::process::exit(128 + sig);
+    }
+    res
 }
 
 fn main() -> Result<()> {

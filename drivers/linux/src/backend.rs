@@ -15,8 +15,8 @@ use crate::{
     host::WaylandHost,
     journal::{Journal, LogBatch, LogOptions},
     model::{
-        Action, Input, LifecycleAction, MachineState, MouseButton, Node,
-        NotApplied, Segment, WindowAction, WindowInfo, resolve,
+        Action, Expectation, Input, LifecycleAction, MachineState, MouseButton,
+        Node, NotApplied, Segment, WindowAction, WindowInfo, resolve,
     },
     processes::{self, ProcessInfo, SignalAction},
     profile::{Profiler, StartupProfile, StepProfile, ms},
@@ -73,6 +73,13 @@ pub trait Backend {
     }
     fn wait_for_change(&mut self, d: Duration) -> Result<()> {
         sleep(d);
+        Ok(())
+    }
+    fn sync_after_action(
+        &mut self,
+        _action: &Action,
+        _nodes: &[Node],
+    ) -> Result<()> {
         Ok(())
     }
 }
@@ -304,7 +311,18 @@ impl DesktopBackend {
         Ok(ns)
     }
 
-    fn find_win(&mut self, title: Option<&str>) -> Result<WindowInfo> {
+    fn find_win_none(&mut self) -> Result<WindowInfo> {
+        let ws = self.app_wins(true)?;
+        self.sync_wins(ws.clone());
+        resolve_window_none(&ws).ok_or_else(|| not_applied("no window"))
+    }
+
+    fn find_win_for_target(
+        &mut self,
+        target: &[Segment],
+        win_pos: usize,
+        node: Option<&Node>,
+    ) -> Result<(WindowInfo, usize)> {
         let started = Instant::now();
         let fallback_after = Duration::from_millis(250);
         let dl = started + Duration::from_millis(500);
@@ -312,39 +330,17 @@ impl DesktopBackend {
             let seq = self.host.visual_seq();
             let ws = self.app_wins(true)?;
             self.sync_wins(ws.clone());
-            let win = match title {
-                Some(t) => {
-                    let mut m: Vec<_> =
-                        ws.iter().filter(|w| w.title == t).cloned().collect();
-                    if m.is_empty()
-                        && ws.len() == 1
-                        && started.elapsed() >= fallback_after
-                    {
-                        ws.into_iter().next()
-                    } else if m.len() > 1 {
-                        let foc: Vec<_> =
-                            m.into_iter().filter(|w| w.focused).collect();
-                        if foc.len() == 1 {
-                            foc.into_iter().next()
-                        } else {
-                            return Err(not_applied(format!(
-                                "ambiguous windows for {t:?}"
-                            )));
-                        }
-                    } else {
-                        m.pop()
-                    }
-                }
-                None => ws
-                    .iter()
-                    .find(|w| w.focused)
-                    .or_else(|| ws.first())
-                    .cloned(),
-            };
-            if let Some(w) = win {
-                return Ok(w);
+            if let Some(found) = resolve_window_for_target(
+                &ws,
+                target,
+                win_pos,
+                node,
+                &self.nodes,
+                started.elapsed() >= fallback_after,
+            )? {
+                return Ok(found);
             }
-            if title.is_none() || Instant::now() >= dl {
+            if Instant::now() >= dl {
                 return Err(not_applied("no window"));
             }
             if self.host.has_visual_settling() {
@@ -369,18 +365,54 @@ impl DesktopBackend {
         Ok(())
     }
 
-    fn node_click_point(node: &Node, win: &WindowInfo) -> Result<(f64, f64)> {
+    fn node_click_point(
+        node: &Node,
+        win: &WindowInfo,
+        nodes: &[Node],
+        min_clip_depth: usize,
+    ) -> Result<(f64, f64)> {
         let [x, y, w, h] =
             node.window_bounds.ok_or_else(|| not_applied("no bounds"))?;
         let [_, _, ww, wh] = win.bounds;
         // Clamp partially-clipped or GTK4 CSD negative-origin widgets to
         // their visible intersection within the window before clicking.
-        let x0 = x.max(0);
-        let y0 = y.max(0);
-        let x1 = x.saturating_add(w).min(ww);
-        let y1 = y.saturating_add(h).min(wh);
+        let mut x0 = x.max(0);
+        let mut y0 = y.max(0);
+        let mut x1 = x.saturating_add(w).min(ww);
+        let mut y1 = y.saturating_add(h).min(wh);
         if x1 <= x0 || y1 <= y0 {
             return Err(not_applied("outside window"));
+        }
+        // Clip against any ancestor ScrollPane/Viewport within the same
+        // surface coordinate space so partially scrolled widgets are clicked
+        // at the center of their visible slice and fully clipped ones fail.
+        for anc in nodes {
+            let len = anc.selector.len();
+            if len <= min_clip_depth || len >= node.selector.len() {
+                continue;
+            }
+            if !node.selector.starts_with(&anc.selector) {
+                continue;
+            }
+            let is_clipper = anc.selector.last().is_some_and(|s| {
+                matches!(s.role.as_str(), "ScrollPane" | "Viewport")
+            });
+            if !is_clipper {
+                continue;
+            }
+            let Some([ax, ay, aw, ah]) = anc.window_bounds else {
+                continue;
+            };
+            if aw <= 0 || ah <= 0 {
+                continue;
+            }
+            x0 = x0.max(ax);
+            y0 = y0.max(ay);
+            x1 = x1.min(ax.saturating_add(aw));
+            y1 = y1.min(ay.saturating_add(ah));
+            if x1 <= x0 || y1 <= y0 {
+                return Err(not_applied("outside viewport"));
+            }
         }
         Ok((f64::from(x0 + (x1 - x0) / 2), f64::from(y0 + (y1 - y0) / 2)))
     }
@@ -391,6 +423,7 @@ impl DesktopBackend {
         x: f64,
         y: f64,
         norm: bool,
+        allow_outside_window: bool,
     ) -> Result<(i64, i64)> {
         let [wx, wy, ww, wh] = w.bounds.map(i64::from);
         let (lx, ly) = if norm {
@@ -401,10 +434,27 @@ impl DesktopBackend {
         } else {
             (x.round() as i64, y.round() as i64)
         };
-        if !(lx >= 0 && ly >= 0 && lx < ww && ly < wh) {
-            return Err(not_applied("outside window"));
-        }
         let (ax, ay) = (wx + lx, wy + ly);
+        let in_win = lx >= 0 && ly >= 0 && lx < ww && ly < wh;
+        if !in_win {
+            let in_any_app_win = self.wins.iter().any(|u| {
+                u.is_visible()
+                    && ax >= i64::from(u.bounds[0])
+                    && ay >= i64::from(u.bounds[1])
+                    && ax
+                        < i64::from(u.bounds[0])
+                            .saturating_add(i64::from(u.bounds[2]))
+                    && ay
+                        < i64::from(u.bounds[1])
+                            .saturating_add(i64::from(u.bounds[3]))
+            });
+            let has_popup = self.wins.iter().any(is_popup_win);
+            if !(allow_outside_window
+                && (in_any_app_win || has_popup || self.host.is_headless()))
+            {
+                return Err(not_applied("outside window"));
+            }
+        }
         let fits = |m: &Monitor| {
             (0..i64::from(m.width)).contains(&ax)
                 && (0..i64::from(m.height)).contains(&ay)
@@ -553,6 +603,34 @@ impl Backend for DesktopBackend {
         Ok(())
     }
 
+    fn sync_after_action(
+        &mut self,
+        action: &Action,
+        nodes: &[Node],
+    ) -> Result<()> {
+        let dl = Instant::now() + Duration::from_millis(60);
+        let headless = self.host.is_headless();
+        loop {
+            let seq = self.host.visual_seq();
+            let ws = self.app_wins(false)?;
+            if window_sync_satisfied(action, nodes, &ws, headless) {
+                self.sync_wins(ws);
+                return Ok(());
+            }
+            let rem = dl.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                self.sync_wins(ws);
+                return Ok(());
+            }
+            let step = rem.min(Duration::from_millis(10));
+            if self.host.has_visual_settling() {
+                self.host.wait_for_frame(seq, step);
+            } else {
+                sleep(step);
+            }
+        }
+    }
+
     fn observe(&mut self) -> Result<(bool, Vec<Node>)> {
         let t0 = self.profiler.enabled().then(Instant::now);
         let res = self.observe_inner();
@@ -610,18 +688,9 @@ impl Backend for DesktopBackend {
     }
 
     fn terminate(&mut self) -> Result<()> {
-        if !self.terminated {
-            self.terminated = true;
+        terminate_once(&mut self.terminated, self.pid, &mut self.child, || {
             self.profiler.log_summary();
-        }
-        unsafe {
-            libc::kill(-(self.pid as libc::pid_t), libc::SIGKILL);
-        }
-        if self.child.try_wait()?.is_none() {
-            let _ = self.child.kill();
-        }
-        let _ = self.child.wait();
-        Ok(())
+        })
     }
 }
 
@@ -719,8 +788,9 @@ impl DesktopBackend {
                 )
             })
             .ok_or_else(|| not_applied("target has no window ancestor"))?;
-        let name = action.target[pos].name.as_str();
-        let mut win = self.find_win(Some(name))?;
+        let (mut win, mut clip_depth) =
+            self.find_win_for_target(&action.target, pos, Some(&node))?;
+        let mut popup_win = is_popup_win(&win);
         let kbd = matches!(
             action.input,
             Input::Key { .. } | Input::ReplaceText { .. }
@@ -732,40 +802,49 @@ impl DesktopBackend {
         if !matches!(action.input, Input::Chord { .. })
             && (!kbd || !node.focused)
         {
-            let (cx, cy) = Self::node_click_point(&node, &win)?;
-            self.coords(&win, cx, cy, false)?;
+            let (cx, cy) =
+                Self::node_click_point(&node, &win, &self.nodes, clip_depth)?;
+            self.coords(&win, cx, cy, false, false)?;
         }
-        let switched = self.last_win.as_deref() != Some(win.id.as_str());
-        let had_focus = win.focused;
-        if !had_focus {
-            self.focus(&win.id)?;
-        }
-        let mut waited_active = false;
-        if switched {
-            let (sel, dl) = (
-                &action.target[..=pos],
-                Instant::now() + Duration::from_millis(250),
-            );
-            while !self.nodes.iter().any(|n| n.selector == sel && n.active)
-                && Instant::now() < dl
-            {
-                waited_active = true;
-                self.wait_for_change(Duration::from_millis(5))?;
-                let _ = self.snapshot();
+        // Never call focus_window on a mapped xdg_popup — activating a toplevel
+        // or focusing a popup dismisses the active popup grab.
+        if !popup_win {
+            let switched = self.last_win.as_deref() != Some(win.id.as_str());
+            let had_focus = win.focused;
+            if !had_focus {
+                self.focus(&win.id)?;
             }
-            if self.seen.insert(win.id.clone()) && !self.host.is_headless() {
-                sleep(Duration::from_millis(20));
+            let mut waited_active = false;
+            if switched {
+                let (sel, dl) = (
+                    &action.target[..=pos],
+                    Instant::now() + Duration::from_millis(250),
+                );
+                while !self.nodes.iter().any(|n| n.selector == sel && n.active)
+                    && Instant::now() < dl
+                {
+                    waited_active = true;
+                    self.wait_for_change(Duration::from_millis(5))?;
+                    let _ = self.snapshot();
+                }
+                if self.seen.insert(win.id.clone()) && !self.host.is_headless()
+                {
+                    sleep(Duration::from_millis(20));
+                }
+                self.last_win = Some(win.id.clone());
             }
-            self.last_win = Some(win.id.clone());
-        }
-        if !had_focus || waited_active {
-            win = self.find_win(Some(name))?;
-            let snap =
-                self.snapshot().map_err(|e| not_applied(format!("{e:#}")))?;
-            node = action
-                .resolve(&snap)
-                .map_err(|e| not_applied(format!("{e:#}")))?
-                .clone();
+            if !had_focus || waited_active {
+                let snap = self
+                    .snapshot()
+                    .map_err(|e| not_applied(format!("{e:#}")))?;
+                node = action
+                    .resolve(&snap)
+                    .map_err(|e| not_applied(format!("{e:#}")))?
+                    .clone();
+                (win, clip_depth) =
+                    self.find_win_for_target(&action.target, pos, Some(&node))?;
+                popup_win = is_popup_win(&win);
+            }
         }
         if let Input::Chord { keys } = &action.input {
             return self.host.press_chord(keys);
@@ -774,8 +853,9 @@ impl DesktopBackend {
             return Err(not_applied("not editable"));
         }
         if !kbd || !node.focused {
-            let (cx, cy) = Self::node_click_point(&node, &win)?;
-            let (ax, ay) = self.coords(&win, cx, cy, false)?;
+            let (cx, cy) =
+                Self::node_click_point(&node, &win, &self.nodes, clip_depth)?;
+            let (ax, ay) = self.coords(&win, cx, cy, false, false)?;
             let prev_focused = self
                 .nodes
                 .iter()
@@ -787,7 +867,9 @@ impl DesktopBackend {
                 let (dl, mut d) =
                     (Instant::now() + IO_TO, Duration::from_millis(2));
                 loop {
-                    let snap = self.snapshot()?;
+                    let snap = self
+                        .snapshot()
+                        .map_err(|e| not_applied(format!("{e:#}")))?;
                     if is_target_focused(
                         &snap,
                         action,
@@ -797,12 +879,21 @@ impl DesktopBackend {
                     ) {
                         break;
                     }
-                    let act = self.host.active_window()?;
-                    ensure!(
-                        act.as_deref() == Some(win.id.as_str()),
-                        "unfocused"
-                    );
-                    ensure!(Instant::now() < dl, "target did not focus");
+                    if popup_win {
+                        let still_open =
+                            self.app_wins(true)?.iter().any(|w| w.id == win.id);
+                        if !still_open {
+                            return Err(not_applied("unfocused"));
+                        }
+                    } else {
+                        let act = self.host.active_window()?;
+                        if act.as_deref() != Some(win.id.as_str()) {
+                            return Err(not_applied("unfocused"));
+                        }
+                    }
+                    if Instant::now() >= dl {
+                        return Err(not_applied("target did not focus"));
+                    }
                     self.wait_for_change(d)?;
                     d = (d * 2).min(Duration::from_millis(25));
                 }
@@ -823,43 +914,63 @@ impl DesktopBackend {
         action
             .validate()
             .map_err(|e| not_applied(format!("{e:#}")))?;
-        if let Some(a) = &mut self.a11y {
-            a.drain_events();
-        }
-        let seq = self.host.visual_seq();
-        if !matches!(action, WindowAction::Wait) {
-            let win = self.find_win(None)?;
-            if !win.focused {
-                self.focus(&win.id)?;
+        let seq = if matches!(action, WindowAction::Wait) {
+            if let Some(a) = &mut self.a11y {
+                a.drain_events();
             }
+            self.host.visual_seq()
+        } else {
+            let win = self.find_win_none()?;
             use WindowAction as W;
-            match *action {
+            // Pre-validate coordinates before changing compositor focus.
+            let target_pt = match *action {
                 W::Click {
                     x,
                     y,
                     normalized: n,
+                    ..
+                }
+                | W::Scroll {
+                    x,
+                    y,
+                    normalized: n,
+                    ..
+                }
+                | W::Hover {
+                    x,
+                    y,
+                    normalized: n,
+                } => Some(self.coords(&win, x, y, n, true)?),
+                _ => None,
+            };
+            if !win.focused && !is_popup_win(&win) {
+                self.focus(&win.id)?;
+            }
+            // Capture visual_seq and drain AT-SPI events AFTER focus so a focus
+            // frame does not prematurely satisfy settle_after_window_input.
+            if let Some(a) = &mut self.a11y {
+                a.drain_events();
+            }
+            let seq = self.host.visual_seq();
+            match *action {
+                W::Click {
                     double: d,
                     button: b,
+                    ..
                 } => {
-                    let (ax, ay) = self.coords(&win, x, y, n)?;
+                    let (ax, ay) = target_pt.unwrap();
                     self.host.click(ax, ay, &self.mon, b, d)?;
                 }
                 W::Scroll {
-                    x,
-                    y,
-                    normalized: n,
                     delta_x: dx,
                     delta_y: dy,
+                    ..
                 } => {
-                    let (ax, ay) = self.coords(&win, x, y, n)?;
+                    let (ax, ay) = target_pt.unwrap();
                     self.host.scroll(ax, ay, &self.mon, dx, dy)?;
                 }
-                W::Hover {
-                    x,
-                    y,
-                    normalized: n,
-                } => {
-                    let (ax, ay) = self.coords(&win, x, y, n)?;
+                W::Hover { .. } => {
+                    let (ax, ay) = target_pt.unwrap();
                     self.host.hover(ax, ay, &self.mon)?;
                 }
                 W::Key { key } => self.host.press_chord(&[key])?,
@@ -867,13 +978,403 @@ impl DesktopBackend {
                 W::TypeText { ref text } => self.host.type_text(text)?,
                 W::Wait => {}
             }
-        }
+            seq
+        };
         let apply_ms = t_apply.map_or(0.0, |t| ms(t.elapsed()));
         let t_settle = self.profiler.enabled().then(Instant::now);
         self.settle_after_window_input(action, seq);
         let settle_ms = t_settle.map_or(0.0, |t| ms(t.elapsed()));
         Ok((apply_ms, settle_ms))
     }
+}
+
+fn terminate_once(
+    terminated: &mut bool,
+    pid: u32,
+    child: &mut Child,
+    on_first: impl FnOnce(),
+) -> Result<()> {
+    if *terminated {
+        return Ok(());
+    }
+    *terminated = true;
+    on_first();
+    unsafe {
+        libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+    }
+    if child.try_wait()?.is_none() {
+        let _ = child.kill();
+    }
+    let _ = child.wait();
+    Ok(())
+}
+
+fn is_popup_win(w: &WindowInfo) -> bool {
+    w.id.starts_with("popup-")
+}
+
+fn is_toplevel_window_selector(target: &[Segment]) -> bool {
+    let Some(last) = target.last() else {
+        return false;
+    };
+    let is_win =
+        matches!(last.role.as_str(), "Dialog" | "Alert" | "Frame" | "Window");
+    let has_outer_win = target[..target.len() - 1].iter().any(|s| {
+        matches!(s.role.as_str(), "Dialog" | "Alert" | "Frame" | "Window")
+    });
+    is_win && !has_outer_win
+}
+
+fn is_popup_item_selector(target: &[Segment]) -> bool {
+    if target.len() < 2 {
+        return false;
+    }
+    if target[..target.len() - 1]
+        .iter()
+        .any(|s| matches!(s.role.as_str(), "Menu" | "PopupMenu" | "Popover"))
+    {
+        return true;
+    }
+    let last_role = target.last().map(|s| s.role.as_str());
+    let parent_role = target[target.len() - 2].role.as_str();
+    matches!(
+        last_role,
+        Some("MenuItem" | "CheckMenuItem" | "RadioMenuItem")
+    ) && parent_role != "MenuBar"
+}
+
+fn resolve_window_none(ws: &[WindowInfo]) -> Option<WindowInfo> {
+    // Prefer topmost focused non-popup toplevel, then topmost non-popup
+    // toplevel, then topmost focused popup, then topmost window overall.
+    ws.iter()
+        .rev()
+        .find(|w| !is_popup_win(w) && w.focused)
+        .or_else(|| ws.iter().rev().find(|w| !is_popup_win(w)))
+        .or_else(|| ws.iter().rev().find(|w| w.focused))
+        .or_else(|| ws.last())
+        .cloned()
+}
+
+fn bounds_fit_popup(bounds: [i32; 4], popup: &WindowInfo) -> bool {
+    let [nx, ny, nw, nh] = bounds;
+    let [_, _, pw, ph] = popup.bounds;
+    nx >= -4
+        && ny >= -4
+        && nw > 0
+        && nh > 0
+        && nx.saturating_add(nw) <= pw.saturating_add(4)
+        && ny.saturating_add(nh) <= ph.saturating_add(4)
+}
+
+fn pick_popup(
+    popups: &[&WindowInfo],
+    node: Option<&Node>,
+) -> Option<WindowInfo> {
+    let fits = |p: &&WindowInfo| {
+        node.and_then(|n| n.window_bounds)
+            .is_some_and(|b| bounds_fit_popup(b, p))
+    };
+    popups
+        .iter()
+        .rev()
+        .find(|p| p.focused && fits(p))
+        .or_else(|| popups.iter().rev().find(|p| fits(p)))
+        .or_else(|| popups.iter().rev().find(|p| p.focused))
+        .or_else(|| popups.last())
+        .map(|p| (*p).clone())
+}
+
+fn match_popup_window(
+    target: &[Segment],
+    win_pos: usize,
+    node: Option<&Node>,
+    nodes: &[Node],
+    toplevels: &[&WindowInfo],
+    popups: &[&WindowInfo],
+) -> Option<(WindowInfo, usize)> {
+    if popups.is_empty() {
+        return None;
+    }
+    let win_seg = &target[win_pos];
+    if win_seg.role == "Window" && win_seg.name.is_empty() {
+        return pick_popup(popups, node).map(|p| (p, win_pos));
+    }
+    if let Some(d) =
+        target[..target.len().saturating_sub(1)]
+            .iter()
+            .rposition(|s| {
+                matches!(s.role.as_str(), "Menu" | "PopupMenu" | "Popover")
+            })
+    {
+        return pick_popup(popups, node).map(|p| (p, d));
+    }
+    let last_role = target.last().map(|s| s.role.as_str());
+    let parent_role =
+        target.len().checked_sub(2).map(|i| target[i].role.as_str());
+    if matches!(
+        last_role,
+        Some("MenuItem" | "CheckMenuItem" | "RadioMenuItem")
+    ) && parent_role != Some("MenuBar")
+    {
+        return pick_popup(popups, node).map(|p| (p, win_pos));
+    }
+    if last_role == Some("ListItem")
+        && let Some(d) = target[..target.len().saturating_sub(1)]
+            .iter()
+            .rposition(|s| s.role == "ComboBox")
+    {
+        return pick_popup(popups, node).map(|p| (p, d));
+    }
+    // GTK3 GtkPopover is exposed in AT-SPI as a Panel/container child of Frame
+    // whose windowBounds (and descendants' windowBounds) are popup-local.
+    let node_bounds = node.and_then(|n| n.window_bounds)?;
+    let frame_size = toplevels
+        .iter()
+        .find(|w| w.title == win_seg.name)
+        .or_else(|| toplevels.last())
+        .map(|w| (w.bounds[2], w.bounds[3]));
+    let mut ordered: Vec<&WindowInfo> =
+        popups.iter().rev().copied().filter(|p| p.focused).collect();
+    ordered.extend(popups.iter().rev().copied().filter(|p| !p.focused));
+    for p in ordered {
+        if !bounds_fit_popup(node_bounds, p) {
+            continue;
+        }
+        let [_, _, pw, ph] = p.bounds;
+        for anc in nodes {
+            let len = anc.selector.len();
+            if len <= win_pos + 1 || len >= target.len() {
+                continue;
+            }
+            if !target.starts_with(&anc.selector) {
+                continue;
+            }
+            let Some([ax, ay, aw, ah]) = anc.window_bounds else {
+                continue;
+            };
+            if frame_size == Some((aw, ah)) {
+                continue;
+            }
+            let anc_role = anc.selector.last().map(|s| s.role.as_str());
+            if !matches!(
+                anc_role,
+                Some(
+                    "Panel"
+                        | "Window"
+                        | "Filler"
+                        | "Grouping"
+                        | "Dialog"
+                        | "ListBox"
+                        | "List"
+                        | "ScrollPane"
+                        | "Viewport"
+                )
+            ) {
+                continue;
+            }
+            if (-4..=48).contains(&ax)
+                && (-4..=48).contains(&ay)
+                && aw > 0
+                && ah > 0
+                && ax.saturating_add(aw) <= pw.saturating_add(4)
+                && ay.saturating_add(ah) <= ph.saturating_add(4)
+                && aw.saturating_mul(2) >= pw
+                && ah.saturating_mul(2) >= ph
+            {
+                return Some((p.clone(), len - 1));
+            }
+        }
+        let [nx, ny, nw, nh] = node_bounds;
+        if frame_size != Some((nw, nh))
+            && (0..=24).contains(&nx)
+            && (0..=24).contains(&ny)
+            && (nw - pw).abs() <= 24
+            && (nh - ph).abs() <= 24
+        {
+            return Some((p.clone(), win_pos));
+        }
+    }
+    None
+}
+
+fn resolve_window_for_target(
+    ws: &[WindowInfo],
+    target: &[Segment],
+    win_pos: usize,
+    node: Option<&Node>,
+    nodes: &[Node],
+    allow_single_fallback: bool,
+) -> Result<Option<(WindowInfo, usize)>> {
+    let popups: Vec<&WindowInfo> =
+        ws.iter().filter(|w| is_popup_win(w)).collect();
+    let toplevels: Vec<&WindowInfo> =
+        ws.iter().filter(|w| !is_popup_win(w)).collect();
+
+    if let Some(found) =
+        match_popup_window(target, win_pos, node, nodes, &toplevels, &popups)
+    {
+        return Ok(Some(found));
+    }
+
+    let win_seg = &target[win_pos];
+    let role = win_seg.role.as_str();
+    let name = win_seg.name.as_str();
+
+    let exact: Vec<&WindowInfo> = toplevels
+        .iter()
+        .copied()
+        .filter(|w| w.title == name)
+        .collect();
+    if exact.len() == 1 {
+        return Ok(Some((exact[0].clone(), win_pos)));
+    }
+    if exact.len() > 1 {
+        let foc: Vec<_> = exact.iter().copied().filter(|w| w.focused).collect();
+        if foc.len() == 1 {
+            return Ok(Some((foc[0].clone(), win_pos)));
+        }
+        return Err(not_applied(format!("ambiguous windows for {name:?}")));
+    }
+
+    // Untitled dialogs (`Dialog ""`) and stock alerts (`Alert "Information"`
+    // where Wayland `xdg_toplevel.title == ""`): match a focused untitled
+    // non-popup dialog (or unique untitled alert/dialog) immediately instead of
+    // spinning 500ms.
+    let focused_untitled: Vec<&WindowInfo> = toplevels
+        .iter()
+        .copied()
+        .filter(|w| w.title.is_empty() && w.focused)
+        .collect();
+    if focused_untitled.len() == 1
+        && matches!(role, "Dialog" | "Alert" | "Window")
+    {
+        let other_untitled_node = !name.is_empty()
+            && role != "Alert"
+            && nodes.iter().any(|n| {
+                n.showing
+                    && is_toplevel_window_selector(&n.selector)
+                    && n.selector != target[..=win_pos]
+                    && n.selector.last().is_some_and(|s| {
+                        matches!(s.role.as_str(), "Dialog" | "Alert")
+                            && s.name.is_empty()
+                    })
+            });
+        if !other_untitled_node || allow_single_fallback {
+            return Ok(Some((focused_untitled[0].clone(), win_pos)));
+        }
+    }
+    if role == "Alert" || name.is_empty() {
+        let untitled: Vec<&WindowInfo> = toplevels
+            .iter()
+            .copied()
+            .filter(|w| w.title.is_empty())
+            .collect();
+        if untitled.len() == 1 {
+            return Ok(Some((untitled[0].clone(), win_pos)));
+        }
+    }
+
+    // Focused non-popup dialog stacked above main whose Wayland title differs
+    // from its AT-SPI accessible name (e.g. stock Alert or external compositor
+    // app_id fallback), provided no other AT-SPI toplevel claims that title.
+    if toplevels.len() > 1
+        && matches!(role, "Dialog" | "Alert")
+        && let Some(top) = toplevels.last().copied().filter(|w| w.focused)
+    {
+        let claimed_by_other = nodes.iter().any(|n| {
+            n.showing
+                && is_toplevel_window_selector(&n.selector)
+                && n.selector != target[..=win_pos]
+                && n.selector.last().is_some_and(|s| s.name == top.title)
+        });
+        if !claimed_by_other
+            && (name.is_empty() || role == "Alert" || allow_single_fallback)
+        {
+            return Ok(Some((top.clone(), win_pos)));
+        }
+    }
+
+    if toplevels.len() == 1
+        && (allow_single_fallback
+            || (toplevels[0].focused && (name.is_empty() || role == "Alert")))
+    {
+        return Ok(Some((toplevels[0].clone(), win_pos)));
+    }
+
+    Ok(None)
+}
+
+fn window_sync_satisfied(
+    action: &Action,
+    nodes: &[Node],
+    ws: &[WindowInfo],
+    is_headless: bool,
+) -> bool {
+    let toplevels: Vec<&WindowInfo> = ws
+        .iter()
+        .filter(|w| w.is_visible() && !is_popup_win(w))
+        .collect();
+
+    match &action.expect {
+        Expectation::Present { target }
+            if is_toplevel_window_selector(target) =>
+        {
+            let seg = target.last().unwrap();
+            let ok = if seg.role == "Window" && seg.name.is_empty() {
+                !is_headless
+                    || ws.iter().any(|w| w.is_visible() && is_popup_win(w))
+            } else if !seg.name.is_empty() && seg.role != "Alert" {
+                toplevels.iter().any(|w| w.title == seg.name)
+            } else {
+                toplevels
+                    .iter()
+                    .any(|w| w.title == seg.name || w.title.is_empty())
+            };
+            if !ok {
+                return false;
+            }
+        }
+        Expectation::Absent { target }
+            if is_toplevel_window_selector(target) =>
+        {
+            let seg = target.last().unwrap();
+            let ok = if seg.role == "Window" && seg.name.is_empty() {
+                !is_headless
+                    || !ws.iter().any(|w| w.is_visible() && is_popup_win(w))
+            } else if !seg.name.is_empty() && seg.role != "Alert" {
+                !toplevels.iter().any(|w| w.title == seg.name)
+            } else {
+                true
+            };
+            if !ok {
+                return false;
+            }
+        }
+        Expectation::Present { target }
+            if is_headless
+                && is_popup_item_selector(target)
+                && !ws.iter().any(|w| w.is_visible() && is_popup_win(w)) =>
+        {
+            return false;
+        }
+        _ => {}
+    }
+
+    let atspi_toplevels = nodes
+        .iter()
+        .filter(|n| {
+            n.showing
+                && is_toplevel_window_selector(&n.selector)
+                && n.selector.last().is_some_and(|s| {
+                    matches!(s.role.as_str(), "Frame" | "Dialog" | "Alert")
+                })
+        })
+        .count();
+    if atspi_toplevels > 0 && toplevels.len() != atspi_toplevels {
+        return false;
+    }
+
+    true
 }
 
 fn focus_scope(target: &[Segment], win_pos: usize) -> &[Segment] {
@@ -1070,6 +1571,453 @@ mod tests {
             1,
             (623.0, 93.0),
             None
+        ));
+    }
+
+    fn win_info(
+        id: &str,
+        title: &str,
+        focused: bool,
+        bounds: [i32; 4],
+    ) -> WindowInfo {
+        WindowInfo {
+            id: id.into(),
+            pid: 100,
+            title: title.into(),
+            mapped: true,
+            focused,
+            bounds,
+        }
+    }
+
+    #[test]
+    fn scroll_pane_and_viewport_clipping_centers_visible_slice_and_rejects_hidden()
+     {
+        let win = win_info("1", "ScrollApp", true, [0, 0, 640, 400]);
+        let sc_sel = vec![
+            seg("Application", "app"),
+            seg("Frame", "ScrollApp"),
+            seg("ScrollPane", "Items scroller"),
+        ];
+        let vp_sel = vec![
+            seg("Application", "app"),
+            seg("Frame", "ScrollApp"),
+            seg("ScrollPane", "Items scroller"),
+            seg("Viewport", ""),
+        ];
+        let row_top_clipped = node(
+            vec![
+                seg("Application", "app"),
+                seg("Frame", "ScrollApp"),
+                seg("ScrollPane", "Items scroller"),
+                seg("Viewport", ""),
+                seg("Button", "Row 01"),
+            ],
+            false,
+            false,
+            None,
+            Some([12, 50, 616, 34]),
+        );
+        let row_bottom_clipped = node(
+            vec![
+                seg("Application", "app"),
+                seg("Frame", "ScrollApp"),
+                seg("ScrollPane", "Items scroller"),
+                seg("Viewport", ""),
+                seg("Button", "Row 08"),
+            ],
+            false,
+            false,
+            None,
+            Some([12, 338, 616, 34]),
+        );
+        let row_fully_outside = node(
+            vec![
+                seg("Application", "app"),
+                seg("Frame", "ScrollApp"),
+                seg("ScrollPane", "Items scroller"),
+                seg("Viewport", ""),
+                seg("Button", "Row 00"),
+            ],
+            false,
+            false,
+            None,
+            Some([12, 10, 616, 34]),
+        );
+        let nodes = vec![
+            node(sc_sel, false, false, None, Some([12, 74, 616, 272])),
+            node(vp_sel, false, false, None, Some([12, 74, 600, 272])),
+            row_top_clipped.clone(),
+            row_bottom_clipped.clone(),
+            row_fully_outside.clone(),
+        ];
+
+        // Visible slice of Row 01: x=[12..612], y=[74..84] -> center (312, 79).
+        let (cx, cy) =
+            DesktopBackend::node_click_point(&row_top_clipped, &win, &nodes, 1)
+                .unwrap();
+        assert_eq!((cx, cy), (312.0, 79.0));
+
+        // Visible slice of Row 08: x=[12..612], y=[338..346] -> center (312, 342).
+        let (cx, cy) = DesktopBackend::node_click_point(
+            &row_bottom_clipped,
+            &win,
+            &nodes,
+            1,
+        )
+        .unwrap();
+        assert_eq!((cx, cy), (312.0, 342.0));
+
+        // Row 00 is completely above ScrollPane [74..346] -> NotApplied("outside viewport").
+        let err = DesktopBackend::node_click_point(
+            &row_fully_outside,
+            &win,
+            &nodes,
+            1,
+        )
+        .unwrap_err();
+        assert!(err.is::<NotApplied>());
+        assert!(err.to_string().contains("outside viewport"));
+
+        // Popup item under a Frame ScrollPane must NOT be clipped by the Frame's ScrollPane
+        // when min_clip_depth is the popup container depth.
+        let popup = win_info("popup-7", "", true, [20, 200, 150, 120]);
+        let popup_item = node(
+            vec![
+                seg("Application", "app"),
+                seg("Frame", "ScrollApp"),
+                seg("ScrollPane", "Items scroller"),
+                seg("ComboBox", "Picker"),
+                seg("Menu", ""),
+                seg("MenuItem", "Option 1"),
+            ],
+            false,
+            false,
+            None,
+            Some([6, 8, 130, 24]),
+        );
+        let (px, py) =
+            DesktopBackend::node_click_point(&popup_item, &popup, &nodes, 4)
+                .unwrap();
+        assert_eq!((px, py), (71.0, 20.0));
+    }
+
+    #[test]
+    fn find_win_resolves_untitled_dialogs_alerts_and_popups() {
+        let main = win_info("1", "MainWin", false, [0, 0, 800, 600]);
+        let untitled = win_info("2", "", true, [200, 180, 360, 180]);
+        let ws_alert = vec![main.clone(), untitled.clone()];
+
+        // 1. Untitled Dialog "" matches focused untitled toplevel immediately.
+        let dlg_target = vec![
+            seg("Application", "app"),
+            seg("Dialog", ""),
+            seg("Button", "OK"),
+        ];
+        let (w, depth) = resolve_window_for_target(
+            &ws_alert,
+            &dlg_target,
+            1,
+            None,
+            &[],
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(w.id, "2");
+        assert_eq!(depth, 1);
+
+        // 2. Stock GTK3 Alert "Information" (Wayland title == "") matches focused untitled dialog.
+        let alert_target = vec![
+            seg("Application", "app"),
+            seg("Alert", "Information"),
+            seg("Button", "OK"),
+        ];
+        let (w, _) = resolve_window_for_target(
+            &ws_alert,
+            &alert_target,
+            1,
+            None,
+            &[],
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(w.id, "2");
+
+        // 3. Named Dialog "Dialog Two" must NOT mismatch Dialog "Dialog One" while still mapping.
+        let dlg1 = win_info("2", "Dialog One", true, [150, 150, 360, 220]);
+        let dlg1_node = node(
+            vec![seg("Application", "app"), seg("Dialog", "Dialog One")],
+            false,
+            false,
+            None,
+            Some([0, 0, 360, 220]),
+        );
+        let dlg2_target = vec![
+            seg("Application", "app"),
+            seg("Dialog", "Dialog Two"),
+            seg("Button", "Apply"),
+        ];
+        let pending = resolve_window_for_target(
+            &[main.clone(), dlg1],
+            &dlg2_target,
+            1,
+            None,
+            &[dlg1_node],
+            false,
+        )
+        .unwrap();
+        assert!(pending.is_none());
+
+        // 4. GTK3 ComboBox/Menu popup resolves to popup-* window, not Frame.
+        let main_foc = win_info("1", "DeepStateApp", true, [0, 0, 800, 600]);
+        let popup_menu = win_info("popup-42", "", true, [12, 139, 137, 150]);
+        let ws_popup = vec![main_foc.clone(), popup_menu.clone()];
+        let menu_item_sel = vec![
+            seg("Application", "app"),
+            seg("Frame", "DeepStateApp"),
+            seg("ComboBox", "Color combo"),
+            seg("Menu", ""),
+            seg("MenuItem", "Choice Three"),
+        ];
+        let menu_item_node = node(
+            menu_item_sel.clone(),
+            false,
+            false,
+            None,
+            Some([6, 67, 125, 29]),
+        );
+        let (w, depth) = resolve_window_for_target(
+            &ws_popup,
+            &menu_item_sel,
+            1,
+            Some(&menu_item_node),
+            std::slice::from_ref(&menu_item_node),
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(w.id, "popup-42");
+        assert_eq!(depth, 3);
+
+        // 5. GTK3 Window "" popup resolves to popup-* window.
+        let win_popup_sel = vec![
+            seg("Application", "app"),
+            seg("Window", ""),
+            seg("MenuItem", "Action Alpha"),
+        ];
+        let (w, _) = resolve_window_for_target(
+            &ws_popup,
+            &win_popup_sel,
+            1,
+            None,
+            &[],
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(w.id, "popup-42");
+
+        // 6. GTK3 GtkPopover (Panel child under Frame) resolves to popup-*,
+        // while Outside Target on Frame still resolves to Frame.
+        let popup_pop = win_info("popup-99", "", true, [145, 139, 218, 124]);
+        let ws_pop = vec![main_foc, popup_pop];
+        let panel_sel = vec![
+            seg("Application", "app"),
+            seg("Frame", "DeepStateApp"),
+            seg("Panel", ""),
+        ];
+        let apply_sel = vec![
+            seg("Application", "app"),
+            seg("Frame", "DeepStateApp"),
+            seg("Panel", ""),
+            seg("Button", "Popover Apply"),
+        ];
+        let outside_sel = vec![
+            seg("Application", "app"),
+            seg("Frame", "DeepStateApp"),
+            seg("Filler", ""),
+            seg("Button", "Outside Target"),
+        ];
+        let apply_node = node(
+            apply_sel.clone(),
+            false,
+            false,
+            None,
+            Some([25, 65, 168, 34]),
+        );
+        let outside_node = node(
+            outside_sel.clone(),
+            false,
+            false,
+            None,
+            Some([278, 105, 110, 34]),
+        );
+        let pop_nodes = vec![
+            node(panel_sel, false, false, None, Some([12, 12, 194, 100])),
+            apply_node.clone(),
+            outside_node.clone(),
+        ];
+        let (w, _) = resolve_window_for_target(
+            &ws_pop,
+            &apply_sel,
+            1,
+            Some(&apply_node),
+            &pop_nodes,
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(w.id, "popup-99");
+
+        let (w, _) = resolve_window_for_target(
+            &ws_pop,
+            &outside_sel,
+            1,
+            Some(&outside_node),
+            &pop_nodes,
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(w.id, "1");
+    }
+
+    #[test]
+    fn find_win_none_prefers_topmost_non_popup() {
+        let bottom = win_info("1", "Main", false, [0, 0, 800, 600]);
+        let top = win_info("2", "Dialog", false, [100, 100, 400, 300]);
+        // Neither focused -> picks topmost (ws.last()), NOT bottommost (ws.first()).
+        assert_eq!(
+            resolve_window_none(&[bottom.clone(), top.clone()])
+                .unwrap()
+                .id,
+            "2"
+        );
+
+        // Focused toplevel + focused popup -> prefers toplevel so WindowAction stays in toplevel coords.
+        let main_foc = win_info("1", "Main", true, [0, 0, 800, 600]);
+        let popup_foc = win_info("popup-3", "", true, [12, 105, 137, 100]);
+        assert_eq!(
+            resolve_window_none(&[main_foc, popup_foc.clone()])
+                .unwrap()
+                .id,
+            "1"
+        );
+
+        // Popup-only list falls back to popup.
+        assert_eq!(resolve_window_none(&[popup_foc]).unwrap().id, "popup-3");
+        assert!(resolve_window_none(&[]).is_none());
+    }
+
+    #[test]
+    fn terminate_once_is_idempotent() {
+        let mut cmd = Command::new("sleep");
+        cmd.arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setpgid(0, 0) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut child = cmd.spawn().unwrap();
+        let pid = child.id();
+        let mut terminated = false;
+        let mut calls = 0u32;
+
+        terminate_once(&mut terminated, pid, &mut child, || calls += 1)
+            .unwrap();
+        assert!(terminated);
+        assert_eq!(calls, 1);
+
+        // Second call (e.g. DesktopBackend::drop after Session::drop) is a pure no-op
+        // and must NOT re-signal the reaped PGID.
+        terminate_once(&mut terminated, pid, &mut child, || calls += 1)
+            .unwrap();
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn window_sync_detects_lagging_dialog_open_and_close() {
+        let main_w = win_info("1", "Main", true, [0, 0, 800, 600]);
+        let dlg_w = win_info("2", "Dialog One", true, [200, 150, 360, 220]);
+        let main_node = node(
+            vec![seg("Application", "app"), seg("Frame", "Main")],
+            false,
+            false,
+            None,
+            Some([0, 0, 800, 600]),
+        );
+        let dlg_node = node(
+            vec![seg("Application", "app"), seg("Dialog", "Dialog One")],
+            false,
+            false,
+            None,
+            Some([0, 0, 360, 220]),
+        );
+
+        // Opening Dialog One: AT-SPI sees both, Wayland only has Main -> not synced yet.
+        let open_action = Action {
+            target: vec![
+                seg("Application", "app"),
+                seg("Frame", "Main"),
+                seg("Button", "Open"),
+            ],
+            input: Input::Click,
+            expect: Expectation::Present {
+                target: vec![
+                    seg("Application", "app"),
+                    seg("Dialog", "Dialog One"),
+                ],
+            },
+        };
+        assert!(!window_sync_satisfied(
+            &open_action,
+            &[main_node.clone(), dlg_node.clone()],
+            std::slice::from_ref(&main_w),
+            true,
+        ));
+        assert!(window_sync_satisfied(
+            &open_action,
+            &[main_node.clone(), dlg_node],
+            &[main_w.clone(), dlg_w.clone()],
+            true,
+        ));
+
+        // Closing Dialog One via a Text expectation: AT-SPI has 1 toplevel, Wayland still has 2.
+        let close_action = Action {
+            target: vec![
+                seg("Application", "app"),
+                seg("Dialog", "Dialog One"),
+                seg("Button", "OK"),
+            ],
+            input: Input::Click,
+            expect: Expectation::Text {
+                target: vec![
+                    seg("Application", "app"),
+                    seg("Frame", "Main"),
+                    seg("Label", "Status"),
+                ],
+                value: "done".into(),
+            },
+        };
+        assert!(!window_sync_satisfied(
+            &close_action,
+            std::slice::from_ref(&main_node),
+            &[main_w.clone(), dlg_w],
+            true,
+        ));
+        assert!(window_sync_satisfied(
+            &close_action,
+            std::slice::from_ref(&main_node),
+            std::slice::from_ref(&main_w),
+            true,
         ));
     }
 }
