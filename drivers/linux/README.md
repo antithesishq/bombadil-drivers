@@ -1,14 +1,27 @@
 # bombadil-linux
 
-Pure black-box Linux Wayland driver using AT-SPI2 over D-Bus, compositor IPC
-(Sway / Hyprland), and standard Wayland virtual input and screencopy protocols.
-The target app requires zero instrumentation, zero in-process hooks, and zero
-`LD_PRELOAD` or injected agents.
+Pure black-box Linux Wayland driver using AT-SPI2 over D-Bus and standard
+Wayland protocols, with an **opt-in embedded headless Wayland compositor
+(`--headless`)** powered by Smithay for compositor-agnostic parallel fuzzing
+(`--parallelism N`) on any Linux host or CI runner. The target app requires
+zero instrumentation, zero in-process hooks, and zero `LD_PRELOAD` or injected
+agents.
 
 Build from the repository root with `nix build .#linux`, or enter
 `nix develop .#linux` and run `cargo test --manifest-path drivers/linux/Cargo.toml`.
 
 ## Architecture (Pure Black-Box OS Boundaries)
+
+- **Embedded Headless Wayland Compositor (`headless/`, opt-in `--headless`)**:
+  In-process [Smithay](https://github.com/Smithay/smithay) Wayland compositor
+  with `PixmanRenderer` offscreen screenshots, `xdg-shell` toplevel/popup
+  management, `xdg-decoration`, `wl_shm`, `wl_seat` pointer/keyboard (sharing
+  the dynamic XKB `FOUR_LEVEL` Unicode keymap), `wl_data_device`,
+  `wp_viewporter`, and commit-driven visual settling. Each run gets its own
+  private `XDG_RUNTIME_DIR`, `WAYLAND_DISPLAY` socket, isolated
+  `XDG_{CONFIG,DATA,CACHE,STATE}_HOME` (disable with `--share-xdg`), and
+  private `dbus-daemon` + `at-spi2-registryd` bus (`headless/bus.rs`), enabling
+  safe concurrent `--parallelism N` fuzzing without an external compositor.
 
 - **Accessibility & Settling (`accessibility.rs`)**: Reads the target app's
   AT-SPI2 tree over `org.a11y.Bus` via single-RTT `org.a11y.atspi.Cache.GetItems`
@@ -47,10 +60,27 @@ Build from the repository root with `nix build .#linux`, or enter
 
 ## Run
 
-### Local / Headless Wayland Session
+### Headless Mode (Embedded Smithay Compositor — Parallel-Safe)
 
-Run directly without a separate agent wrapper (for example in a disposable
-headless Sway or Hyprland session with `at-spi-bus-launcher` running):
+Run any Wayland app without an external compositor, on GNOME/KDE/X11/SSH/CI,
+with full `--parallelism N` isolation:
+
+```sh
+bombadil external fuzz --specification drivers/linux/examples/fixture.spec.ts \
+  --parallelism 4 --time-limit-fuzz 2m --time-limit-run 30s -- \
+  ./result/bin/bombadil-linux run --headless \
+  -- python3 drivers/linux/examples/fixture.py
+```
+
+Headless flags on `bombadil-linux run`:
+- `--headless` (starts an embedded Smithay Wayland compositor + private per-run D-Bus/AT-SPI2 bus; does not require `--enable-input`)
+- `--headless-size <WxH>` (virtual output dimensions, default `1280x720`)
+- `--share-xdg` (keep host `XDG_{CONFIG,DATA,CACHE,STATE}_HOME` instead of isolating per run)
+
+### Existing Wayland Session (Sway / Hyprland)
+
+Run directly inside a disposable Sway or Hyprland session with
+`at-spi-bus-launcher` running:
 
 ```sh
 bombadil external test --specification drivers/linux/examples/fixture.spec.ts \
@@ -59,10 +89,10 @@ bombadil external test --specification drivers/linux/examples/fixture.spec.ts \
   -- python3 drivers/linux/examples/fixture.py
 ```
 
-Useful flags on `bombadil-linux run`:
+Common flags on `bombadil-linux run`:
 - `--processes` (`/proc` snapshots are opt-in for local runs and enabled automatically with `--vm-config`)
-- `--no-screenshots`, `--screenshot-quality <1..=100>` (default: enabled in local mode at JPEG Q=50, matching `bombadil-browser`)
-- `--settle-ms <0..=5000>` (max damage-wait budget for `WindowAction` inputs, default `40ms` with screenshots or `16ms` fixed with `--no-screenshots`)
+- `--no-screenshots`, `--screenshot-quality <1..=100>` (default: enabled in local/headless mode at JPEG Q=50, matching `bombadil-browser`)
+- `--settle-ms <0..=5000>` (max damage/commit-wait budget for `WindowAction` inputs, default `40ms` with screenshots or `--headless`, `16ms` fixed otherwise)
 - `--outcome-seconds <1..=10>` (deadline for action expectations, default `3`)
 
 ### Remote / Disposable VM Agent Mode

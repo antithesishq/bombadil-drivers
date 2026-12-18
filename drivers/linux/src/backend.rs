@@ -11,6 +11,7 @@ use anyhow::{Context, Result, bail, ensure};
 use crate::{
     accessibility::Accessibility,
     compositor::{Compositor, Monitor},
+    headless::{HeadlessCompositor, HeadlessConfig},
     input::WaylandInput,
     journal::{Journal, LogBatch, LogOptions},
     model::{
@@ -38,6 +39,7 @@ pub struct DesktopConfig {
     pub include_processes: bool,
     pub window_settle: Duration,
     pub logs: Vec<LogOptions>,
+    pub headless: Option<HeadlessConfig>,
 }
 
 pub trait Backend {
@@ -73,15 +75,154 @@ pub trait Backend {
     }
 }
 
+enum WaylandHost {
+    External {
+        comp: Compositor,
+        input: WaylandInput,
+        shots: Option<WaylandScreencast>,
+    },
+    Headless(HeadlessCompositor),
+}
+
+impl WaylandHost {
+    fn monitors(&mut self) -> Result<Vec<Monitor>> {
+        match self {
+            Self::External { comp, .. } => comp.monitors(),
+            Self::Headless(hc) => Ok(vec![hc.monitor()]),
+        }
+    }
+
+    fn windows(&mut self) -> Result<Vec<WindowInfo>> {
+        match self {
+            Self::External { comp, .. } => comp.windows(),
+            Self::Headless(hc) => hc.windows(),
+        }
+    }
+
+    fn active_window(&mut self) -> Result<Option<String>> {
+        match self {
+            Self::External { comp, .. } => comp.active_window(),
+            Self::Headless(hc) => hc.active_window(),
+        }
+    }
+
+    fn focus_window(&mut self, id: &str) -> Result<bool> {
+        match self {
+            Self::External { comp, .. } => comp.focus_window(id),
+            Self::Headless(hc) => hc.focus_window(id),
+        }
+    }
+
+    fn click(
+        &mut self,
+        x: i64,
+        y: i64,
+        mon: &Monitor,
+        btn: MouseButton,
+        dbl: bool,
+    ) -> Result<()> {
+        match self {
+            Self::External { input, .. } => input.click(x, y, mon, btn, dbl),
+            Self::Headless(hc) => hc.click(x, y, btn, dbl),
+        }
+    }
+
+    fn scroll(
+        &mut self,
+        x: i64,
+        y: i64,
+        mon: &Monitor,
+        dx: f64,
+        dy: f64,
+    ) -> Result<()> {
+        match self {
+            Self::External { input, .. } => input.scroll(x, y, mon, dx, dy),
+            Self::Headless(hc) => hc.scroll(x, y, dx, dy),
+        }
+    }
+
+    fn hover(&mut self, x: i64, y: i64, mon: &Monitor) -> Result<()> {
+        match self {
+            Self::External { input, .. } => input.hover(x, y, mon),
+            Self::Headless(hc) => hc.hover(x, y),
+        }
+    }
+
+    fn press_chord(&mut self, keys: &[crate::model::Key]) -> Result<()> {
+        match self {
+            Self::External { input, .. } => input.press_chord(keys),
+            Self::Headless(hc) => hc.press_chord(keys),
+        }
+    }
+
+    fn type_text(&mut self, text: &str) -> Result<()> {
+        match self {
+            Self::External { input, .. } => input.type_text(text),
+            Self::Headless(hc) => hc.type_text(text),
+        }
+    }
+
+    fn replace_text(&mut self, text: &str) -> Result<()> {
+        match self {
+            Self::External { input, .. } => input.replace_text(text),
+            Self::Headless(hc) => hc.replace_text(text),
+        }
+    }
+
+    fn has_visual_settling(&self) -> bool {
+        match self {
+            Self::External { shots, .. } => shots.is_some(),
+            Self::Headless(_) => true,
+        }
+    }
+
+    fn visual_seq(&self) -> u64 {
+        match self {
+            Self::External { shots, .. } => {
+                shots.as_ref().map_or(0, WaylandScreencast::visual_seq)
+            }
+            Self::Headless(hc) => hc.visual_seq(),
+        }
+    }
+
+    fn wait_for_frame(&self, since: u64, timeout: Duration) -> bool {
+        match self {
+            Self::External { shots, .. } => shots
+                .as_ref()
+                .is_some_and(|sc| sc.wait_for_frame(since, timeout)),
+            Self::Headless(hc) => hc.wait_for_frame(since, timeout),
+        }
+    }
+
+    fn latest_screenshot(&mut self) -> Result<Option<ScreenshotBlob>> {
+        match self {
+            Self::External { shots, .. } => {
+                let Some(sc) = shots else {
+                    return Ok(None);
+                };
+                match sc.latest_blob() {
+                    Ok(b) => Ok(Some(b)),
+                    Err(e) => {
+                        eprintln!(
+                            "[bombadil-linux] screencast stopped ({e:#})"
+                        );
+                        *shots = None;
+                        Ok(None)
+                    }
+                }
+            }
+            Self::Headless(hc) => hc.screenshot(),
+        }
+    }
+}
+
 pub struct DesktopBackend {
     a11y: Option<Accessibility>,
     has_a11y: bool,
     a11y_retry: Instant,
     a11y_fail_streak: u8,
     last_a11y_err: Option<String>,
-    comp: Compositor,
-    input: WaylandInput,
-    shots: Option<WaylandScreencast>,
+    host: WaylandHost,
     journal: Option<Journal>,
     mon: Monitor,
     settle: Duration,
@@ -99,25 +240,36 @@ impl DesktopBackend {
     pub fn launch(args: &[String], cfg: DesktopConfig) -> Result<Self> {
         ensure!(!args.is_empty(), "missing application command");
         let journal = Journal::start(cfg.logs)?;
-        let mut comp = Compositor::connect()?;
-        let mon = Monitor::validate_single(&comp.monitors()?)?;
-        let input = WaylandInput::connect()?;
-        let shots = cfg
-            .screenshots
-            .then(|| {
-                WaylandScreencast::start(cfg.screenshot_quality)
-                    .inspect_err(|e| {
-                        eprintln!("[bombadil-linux] shots off ({e:#})")
-                    })
-                    .ok()
-            })
-            .flatten();
+        let (host, mon, a11y_bus) = if let Some(hcfg) = cfg.headless {
+            let hc = HeadlessCompositor::start(hcfg)?;
+            let mon = hc.monitor();
+            let a11y_bus = hc.atspi_address().map(str::to_owned);
+            (WaylandHost::Headless(hc), mon, Some(a11y_bus))
+        } else {
+            let mut comp = Compositor::connect()?;
+            let mon = Monitor::validate_single(&comp.monitors()?)?;
+            let input = WaylandInput::connect()?;
+            let shots = cfg
+                .screenshots
+                .then(|| {
+                    WaylandScreencast::start(cfg.screenshot_quality)
+                        .inspect_err(|e| {
+                            eprintln!("[bombadil-linux] shots off ({e:#})")
+                        })
+                        .ok()
+                })
+                .flatten();
+            (WaylandHost::External { comp, input, shots }, mon, None)
+        };
         let fd = std::os::fd::AsFd::as_fd(&std::io::stderr())
             .try_clone_to_owned()?;
         let mut cmd = Command::new(&args[0]);
         cmd.args(&args[1..])
             .stdin(Stdio::null())
             .stdout(Stdio::from(fd));
+        if let WaylandHost::Headless(hc) = &host {
+            hc.configure_child(&mut cmd);
+        }
         // Isolate the target app in its own process group so terminate() reaps
         // spawned renderers/WebContent/wrapper children cleanly.
         unsafe {
@@ -129,18 +281,26 @@ impl DesktopBackend {
             });
         }
         let child = cmd.spawn().context("launch application")?;
-        let a11y = Accessibility::connect()
-            .inspect_err(|e| eprintln!("[bombadil-linux] AT-SPI off ({e:#})"))
-            .ok();
+        let a11y = match a11y_bus {
+            Some(Some(addr)) => Accessibility::connect_to(&addr)
+                .inspect_err(|e| {
+                    eprintln!("[bombadil-linux] private AT-SPI off ({e:#})")
+                })
+                .ok(),
+            Some(None) => None,
+            None => Accessibility::connect()
+                .inspect_err(|e| {
+                    eprintln!("[bombadil-linux] AT-SPI off ({e:#})")
+                })
+                .ok(),
+        };
         let mut this = Self {
             a11y,
             has_a11y: false,
             a11y_retry: Instant::now(),
             a11y_fail_streak: 0,
             last_a11y_err: None,
-            comp,
-            input,
-            shots,
+            host,
             journal,
             mon,
             settle: cfg.window_settle,
@@ -160,7 +320,7 @@ impl DesktopBackend {
     fn app_wins(&mut self, vis: bool) -> Result<Vec<WindowInfo>> {
         let pid = self.pid;
         Ok(self
-            .comp
+            .host
             .windows()?
             .into_iter()
             .filter(|w| {
@@ -306,11 +466,11 @@ impl DesktopBackend {
     }
 
     fn focus(&mut self, id: &str) -> Result<()> {
-        if !self.comp.focus_window(id)? {
+        if !self.host.focus_window(id)? {
             return Err(not_applied("window vanished before focus"));
         }
         let dl = Instant::now() + IO_TO;
-        while self.comp.active_window()?.as_deref() != Some(id) {
+        while self.host.active_window()?.as_deref() != Some(id) {
             if Instant::now() >= dl {
                 return Err(not_applied("window did not acquire focus"));
             }
@@ -360,7 +520,7 @@ impl DesktopBackend {
                 && (0..i64::from(m.height)).contains(&ay)
         };
         if !fits(&self.mon) {
-            self.mon = Monitor::validate_single(&self.comp.monitors()?)?;
+            self.mon = Monitor::validate_single(&self.host.monitors()?)?;
             if !fits(&self.mon) {
                 return Err(not_applied("target outside monitor"));
             }
@@ -375,10 +535,11 @@ impl DesktopBackend {
         let started = Instant::now();
         let has_watch = self.has_a11y
             && self.a11y.as_ref().is_some_and(Accessibility::has_watcher);
+        let has_visual = self.host.has_visual_settling();
         match action {
             WindowAction::Wait => {
-                if let Some(sc) = &self.shots {
-                    sc.wait_for_frame(seq, self.settle);
+                if has_visual {
+                    self.host.wait_for_frame(seq, self.settle);
                 } else {
                     sleep(self.settle);
                 }
@@ -387,16 +548,16 @@ impl DesktopBackend {
                 // Smooth scroll animations span multiple frames; wait for
                 // visual quiescence so AT-SPI extents are not cached mid-scroll.
                 let budget = self.settle.max(Duration::from_millis(80));
-                if let Some(sc) = &self.shots {
+                if has_visual {
                     let mut cur = seq;
                     let mut quiet = Duration::from_millis(25);
                     while started.elapsed() < budget {
                         let rem = budget.saturating_sub(started.elapsed());
                         let wait = rem.min(quiet);
-                        if !sc.wait_for_frame(cur, wait) {
+                        if !self.host.wait_for_frame(cur, wait) {
                             break;
                         }
-                        cur = sc.visual_seq();
+                        cur = self.host.visual_seq();
                         quiet = Duration::from_millis(25);
                     }
                 } else if has_watch {
@@ -414,15 +575,15 @@ impl DesktopBackend {
                     if let Some(a) = &self.a11y {
                         a.wait_for_event(budget);
                     }
-                } else if let Some(sc) = &self.shots {
-                    sc.wait_for_frame(seq, self.settle);
+                } else if has_visual {
+                    self.host.wait_for_frame(seq, self.settle);
                 } else {
                     sleep(self.settle);
                 }
             }
             WindowAction::Click { .. } => {
-                if let Some(sc) = &self.shots {
-                    sc.wait_for_frame(seq, self.settle);
+                if has_visual {
+                    self.host.wait_for_frame(seq, self.settle);
                     // Avoid snapping AT-SPI immediately on a ~14ms hover/ripple
                     // damage frame before Electron/Qt commits DOM/a11y updates.
                     if has_watch {
@@ -445,8 +606,8 @@ impl DesktopBackend {
                 }
             }
             _ => {
-                if let Some(sc) = &self.shots {
-                    sc.wait_for_frame(seq, self.settle);
+                if has_visual {
+                    self.host.wait_for_frame(seq, self.settle);
                 } else if has_watch {
                     if let Some(a) = &self.a11y {
                         a.wait_for_event(self.settle);
@@ -478,17 +639,7 @@ impl Backend for DesktopBackend {
         self.procs.then(processes::snapshot).transpose()
     }
     fn screenshot(&mut self) -> Result<Option<ScreenshotBlob>> {
-        let Some(sc) = &self.shots else {
-            return Ok(None);
-        };
-        match sc.latest_blob() {
-            Ok(b) => Ok(Some(b)),
-            Err(e) => {
-                eprintln!("[bombadil-linux] screencast stopped ({e:#})");
-                self.shots = None;
-                Ok(None)
-            }
-        }
+        self.host.latest_screenshot()
     }
     fn wait_for_change(&mut self, d: Duration) -> Result<()> {
         if let Some(a) = &self.a11y {
@@ -638,7 +789,7 @@ impl Backend for DesktopBackend {
                 .clone();
         }
         if let Input::Chord { keys } = &action.input {
-            return self.input.press_chord(keys);
+            return self.host.press_chord(keys);
         }
         if matches!(action.input, Input::ReplaceText { .. }) && !node.editable {
             return Err(not_applied("not editable"));
@@ -652,8 +803,7 @@ impl Backend for DesktopBackend {
                 .find(|n| n.focused)
                 .map(|n| n.selector.clone());
             let dbl = matches!(action.input, Input::DoubleClick);
-            self.input
-                .click(ax, ay, &self.mon, MouseButton::Left, dbl)?;
+            self.host.click(ax, ay, &self.mon, MouseButton::Left, dbl)?;
             if kbd {
                 let (dl, mut d) =
                     (Instant::now() + IO_TO, Duration::from_millis(2));
@@ -668,7 +818,7 @@ impl Backend for DesktopBackend {
                     ) {
                         break;
                     }
-                    let act = self.comp.active_window()?;
+                    let act = self.host.active_window()?;
                     ensure!(
                         act.as_deref() == Some(win.id.as_str()),
                         "unfocused"
@@ -680,8 +830,8 @@ impl Backend for DesktopBackend {
             }
         }
         match &action.input {
-            Input::ReplaceText { text } => self.input.replace_text(text),
-            Input::Key { key } => self.input.press_chord(&[*key]),
+            Input::ReplaceText { text } => self.host.replace_text(text),
+            Input::Key { key } => self.host.press_chord(&[*key]),
             _ => Ok(()),
         }
     }
@@ -693,7 +843,7 @@ impl Backend for DesktopBackend {
         if let Some(a) = &mut self.a11y {
             a.drain_events();
         }
-        let seq = self.shots.as_ref().map_or(0, WaylandScreencast::visual_seq);
+        let seq = self.host.visual_seq();
         if !matches!(action, WindowAction::Wait) {
             let win = self.find_win(None)?;
             if !win.focused {
@@ -709,7 +859,7 @@ impl Backend for DesktopBackend {
                     button: b,
                 } => {
                     let (ax, ay) = self.coords(&win, x, y, n)?;
-                    self.input.click(ax, ay, &self.mon, b, d)?;
+                    self.host.click(ax, ay, &self.mon, b, d)?;
                 }
                 W::Scroll {
                     x,
@@ -719,7 +869,7 @@ impl Backend for DesktopBackend {
                     delta_y: dy,
                 } => {
                     let (ax, ay) = self.coords(&win, x, y, n)?;
-                    self.input.scroll(ax, ay, &self.mon, dx, dy)?;
+                    self.host.scroll(ax, ay, &self.mon, dx, dy)?;
                 }
                 W::Hover {
                     x,
@@ -727,11 +877,11 @@ impl Backend for DesktopBackend {
                     normalized: n,
                 } => {
                     let (ax, ay) = self.coords(&win, x, y, n)?;
-                    self.input.hover(ax, ay, &self.mon)?;
+                    self.host.hover(ax, ay, &self.mon)?;
                 }
-                W::Key { key } => self.input.press_chord(&[key])?,
-                W::Chord { ref keys } => self.input.press_chord(keys)?,
-                W::TypeText { ref text } => self.input.type_text(text)?,
+                W::Key { key } => self.host.press_chord(&[key])?,
+                W::Chord { ref keys } => self.host.press_chord(keys)?,
+                W::TypeText { ref text } => self.host.type_text(text)?,
                 W::Wait => {}
             }
         }

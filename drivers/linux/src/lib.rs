@@ -2,6 +2,7 @@ pub mod accessibility;
 pub mod agent;
 pub mod backend;
 pub mod compositor;
+pub mod headless;
 pub mod input;
 pub mod journal;
 pub mod machine;

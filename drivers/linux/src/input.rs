@@ -32,8 +32,8 @@ use crate::{
     wl_noop,
 };
 
-const ALTGR_KEYCODE: u32 = 100;
-const MAX_EXTRA_CHARS: usize = 94;
+pub(crate) const ALTGR_KEYCODE: u32 = 100;
+pub(crate) const MAX_EXTRA_CHARS: usize = 94;
 
 /// Pure black-box virtual pointer & keyboard over Wayland protocols.
 pub struct WaylandInput {
@@ -358,7 +358,7 @@ fn extra_keycodes() -> Vec<u32> {
     out
 }
 
-fn extra_slot_to_evdev(idx: usize) -> Result<(u32, bool)> {
+pub(crate) fn extra_slot_to_evdev(idx: usize) -> Result<(u32, bool)> {
     let keys = extra_keycodes();
     let key_idx = idx / 2;
     let &code = keys
@@ -404,7 +404,7 @@ fn xkb_sym(b: u8) -> String {
         .map_or_else(|| (b as char).into(), |t| t[1..].into())
 }
 
-fn build_xkb_keymap(extra: &[char]) -> String {
+pub(crate) fn build_xkb_keymap(extra: &[char]) -> String {
     let (mut codes, mut syms) = (String::new(), String::new());
     let mut push = |c: u32, ty: Option<&str>, s: &str| {
         let _ = writeln!(codes, "<K{c:03}> = {};", c + 8);

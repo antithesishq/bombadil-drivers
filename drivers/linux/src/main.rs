@@ -8,6 +8,10 @@ use bombadil_linux::{
         Backend, DEFAULT_DAMAGE_SETTLE_MS, DEFAULT_FIXED_SETTLE_MS,
         DesktopBackend, DesktopConfig,
     },
+    headless::{
+        DEFAULT_HEADLESS_HEIGHT, DEFAULT_HEADLESS_WIDTH, HeadlessConfig,
+        parse_size,
+    },
     journal::LogOptions,
     machine::VmBackend,
     processes::{self, ProcessTarget},
@@ -48,6 +52,23 @@ enum Command {
     Run {
         #[arg(long)]
         enable_input: bool,
+        /// Run the app inside an embedded Smithay headless Wayland compositor
+        /// with an isolated Wayland socket and private D-Bus/AT-SPI bus (safe
+        /// for `--parallelism N`).
+        #[arg(long, conflicts_with_all = ["agent_command", "vm_config"])]
+        headless: bool,
+        /// Virtual output size for `--headless` (WxH, e.g. 1280x720).
+        #[arg(
+            long,
+            requires = "headless",
+            value_parser = parse_size,
+            default_value = "1280x720"
+        )]
+        headless_size: (u32, u32),
+        /// Share host XDG_{CONFIG,DATA,CACHE,STATE}_HOME in `--headless` mode
+        /// instead of isolating per run.
+        #[arg(long, requires = "headless")]
+        share_xdg: bool,
         #[arg(long)]
         agent_command: Option<PathBuf>,
         #[arg(long, requires = "enable_lifecycle", requires = "agent_command")]
@@ -121,6 +142,7 @@ fn main() -> Result<()> {
                             DEFAULT_FIXED_SETTLE_MS,
                         ),
                         logs,
+                        headless: None,
                     },
                 )
             })
@@ -132,6 +154,9 @@ fn main() -> Result<()> {
         }
         Command::Run {
             enable_input,
+            headless,
+            headless_size,
+            share_xdg,
             agent_command,
             vm_config,
             enable_lifecycle: _,
@@ -143,7 +168,10 @@ fn main() -> Result<()> {
             outcome_seconds,
             command,
         } => {
-            ensure!(enable_input, "input is disabled; pass --enable-input");
+            ensure!(
+                enable_input || headless,
+                "input is disabled; pass --enable-input (or --headless)"
+            );
             let to = Duration::from_secs(outcome_seconds);
             let stall = if vm_config.is_some() {
                 session::DEFAULT_STALL_TIMEOUT_MS
@@ -168,11 +196,30 @@ fn main() -> Result<()> {
                 }),
                 (None, _) => {
                     let shots = !no_screenshots;
-                    let def = if shots {
+                    let def = if shots || headless {
                         DEFAULT_DAMAGE_SETTLE_MS
                     } else {
                         DEFAULT_FIXED_SETTLE_MS
                     };
+                    let headless_cfg = headless.then(|| {
+                        let (w, h) = headless_size;
+                        HeadlessConfig {
+                            width: if w > 0 {
+                                w
+                            } else {
+                                DEFAULT_HEADLESS_WIDTH
+                            },
+                            height: if h > 0 {
+                                h
+                            } else {
+                                DEFAULT_HEADLESS_HEIGHT
+                            },
+                            screenshots: shots,
+                            screenshot_quality,
+                            private_bus: true,
+                            isolate_xdg: !share_xdg,
+                        }
+                    });
                     serve(to, stall, || {
                         DesktopBackend::launch(
                             &command,
@@ -184,6 +231,7 @@ fn main() -> Result<()> {
                                     settle_ms.unwrap_or(def),
                                 ),
                                 logs: logs()?,
+                                headless: headless_cfg,
                             },
                         )
                     })

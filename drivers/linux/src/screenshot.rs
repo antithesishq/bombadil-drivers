@@ -299,9 +299,6 @@ impl Capturer {
         if self.last_hash == Some(hash) {
             return Ok(None);
         }
-        let mut out = Vec::with_capacity(32 * 1024);
-        let mut enc = Encoder::new(&mut out, self.qual);
-        enc.set_sampling_factor(SamplingFactor::F_2_2);
         let (y_inv, mut flat) = ((self.st.flags & 1) != 0, Vec::new());
         let pixels = if !y_inv && st == w * 4 {
             raw
@@ -314,16 +311,30 @@ impl Capturer {
             }
             &flat
         };
-        enc.encode(pixels, w as u16, h as u16, ct)?;
+        let blob = encode_jpeg(pixels, w, h, ct, self.qual)?;
         self.last_hash = Some(hash);
-        Ok(Some(ScreenshotBlob {
-            media_type: "image/jpeg",
-            bytes: Arc::new(out),
-        }))
+        Ok(Some(blob))
     }
 }
 
-fn frame_hash(bytes: &[u8], w: u32, h: u32) -> u64 {
+pub(crate) fn encode_jpeg(
+    pixels: &[u8],
+    w: u32,
+    h: u32,
+    ct: ColorType,
+    quality: u8,
+) -> Result<ScreenshotBlob> {
+    let mut out = Vec::with_capacity(32 * 1024);
+    let mut enc = Encoder::new(&mut out, quality);
+    enc.set_sampling_factor(SamplingFactor::F_2_2);
+    enc.encode(pixels, w as u16, h as u16, ct)?;
+    Ok(ScreenshotBlob {
+        media_type: "image/jpeg",
+        bytes: Arc::new(out),
+    })
+}
+
+pub(crate) fn frame_hash(bytes: &[u8], w: u32, h: u32) -> u64 {
     let mut h_ = DefaultHasher::new();
     h_.write_u32(w);
     h_.write_u32(h);
