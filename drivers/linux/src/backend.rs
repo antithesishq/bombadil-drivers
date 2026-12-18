@@ -126,11 +126,19 @@ impl DesktopBackend {
             .stdout(Stdio::from(fd));
         init.host.configure_child(&mut cmd);
         // Isolate the target app in its own process group so terminate() reaps
-        // spawned renderers/WebContent/wrapper children cleanly.
+        // spawned renderers/WebContent/wrapper children cleanly, and arm
+        // PR_SET_PDEATHSIG so a SIGKILL of bombadil-linux cannot orphan it.
+        let parent_pid = unsafe { libc::getpid() };
         unsafe {
-            cmd.pre_exec(|| {
+            cmd.pre_exec(move || {
                 if libc::setpgid(0, 0) != 0 {
                     return Err(std::io::Error::last_os_error());
+                }
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::getppid() != parent_pid {
+                    libc::_exit(1);
                 }
                 Ok(())
             });
@@ -1013,6 +1021,10 @@ fn is_popup_win(w: &WindowInfo) -> bool {
     w.id.starts_with("popup-")
 }
 
+fn is_subsurface_popup(w: &WindowInfo) -> bool {
+    w.id.starts_with("popup-sub-")
+}
+
 fn is_toplevel_window_selector(target: &[Segment]) -> bool {
     let Some(last) = target.last() else {
         return false;
@@ -1084,6 +1096,33 @@ fn pick_popup(
         .map(|p| (*p).clone())
 }
 
+fn pick_popup_preferring(
+    popups: &[&WindowInfo],
+    node: Option<&Node>,
+    prefer_subsurface: Option<bool>,
+) -> Option<WindowInfo> {
+    if let Some(want_sub) = prefer_subsurface {
+        let filtered: Vec<&WindowInfo> = popups
+            .iter()
+            .copied()
+            .filter(|p| is_subsurface_popup(p) == want_sub)
+            .collect();
+        if let Some(found) = pick_popup(&filtered, node) {
+            return Some(found);
+        }
+    }
+    pick_popup(popups, node)
+}
+
+fn bounds_contained_in(inner: [i32; 4], outer: [i32; 4]) -> bool {
+    let [ix, iy, iw, ih] = inner;
+    let [ox, oy, ow, oh] = outer;
+    ix >= ox.saturating_sub(4)
+        && iy >= oy.saturating_sub(4)
+        && ix.saturating_add(iw) <= ox.saturating_add(ow).saturating_add(4)
+        && iy.saturating_add(ih) <= oy.saturating_add(oh).saturating_add(4)
+}
+
 fn match_popup_window(
     target: &[Segment],
     win_pos: usize,
@@ -1097,7 +1136,8 @@ fn match_popup_window(
     }
     let win_seg = &target[win_pos];
     if win_seg.role == "Window" && win_seg.name.is_empty() {
-        return pick_popup(popups, node).map(|p| (p, win_pos));
+        return pick_popup_preferring(popups, node, Some(false))
+            .map(|p| (p, win_pos));
     }
     if let Some(d) =
         target[..target.len().saturating_sub(1)]
@@ -1106,7 +1146,9 @@ fn match_popup_window(
                 matches!(s.role.as_str(), "Menu" | "PopupMenu" | "Popover")
             })
     {
-        return pick_popup(popups, node).map(|p| (p, d));
+        let prefer_sub = target[d].role == "Popover";
+        return pick_popup_preferring(popups, node, Some(prefer_sub))
+            .map(|p| (p, d));
     }
     let last_role = target.last().map(|s| s.role.as_str());
     let parent_role =
@@ -1116,26 +1158,44 @@ fn match_popup_window(
         Some("MenuItem" | "CheckMenuItem" | "RadioMenuItem")
     ) && parent_role != Some("MenuBar")
     {
-        return pick_popup(popups, node).map(|p| (p, win_pos));
+        return pick_popup_preferring(popups, node, Some(false))
+            .map(|p| (p, win_pos));
     }
     if last_role == Some("ListItem")
         && let Some(d) = target[..target.len().saturating_sub(1)]
             .iter()
             .rposition(|s| s.role == "ComboBox")
     {
-        return pick_popup(popups, node).map(|p| (p, d));
+        return pick_popup_preferring(popups, node, Some(false))
+            .map(|p| (p, d));
     }
-    // GTK3 GtkPopover is exposed in AT-SPI as a Panel/container child of Frame
-    // whose windowBounds (and descendants' windowBounds) are popup-local.
+    // GTK3 GtkPopover is created as a wl_subsurface (`popup-sub-*`) and exposed
+    // in AT-SPI as a `Panel` either directly under the Frame (`len == win_pos + 2`)
+    // or under its `relative_to` widget with a coordinate-space reset to `(0, 0)`
+    // of the subsurface. Never apply this heuristic to `xdg_popup`s or normal
+    // layout Panels contained inside a Frame ancestor so main-window clicks
+    // cannot be hijacked while a popup is open.
+    let subsurfaces: Vec<&WindowInfo> = popups
+        .iter()
+        .copied()
+        .filter(|p| is_subsurface_popup(p))
+        .collect();
+    if subsurfaces.is_empty() {
+        return None;
+    }
     let node_bounds = node.and_then(|n| n.window_bounds)?;
     let frame_size = toplevels
         .iter()
         .find(|w| w.title == win_seg.name)
         .or_else(|| toplevels.last())
         .map(|w| (w.bounds[2], w.bounds[3]));
-    let mut ordered: Vec<&WindowInfo> =
-        popups.iter().rev().copied().filter(|p| p.focused).collect();
-    ordered.extend(popups.iter().rev().copied().filter(|p| !p.focused));
+    let mut ordered: Vec<&WindowInfo> = subsurfaces
+        .iter()
+        .rev()
+        .copied()
+        .filter(|p| p.focused)
+        .collect();
+    ordered.extend(subsurfaces.iter().rev().copied().filter(|p| !p.focused));
     for p in ordered {
         if !bounds_fit_popup(node_bounds, p) {
             continue;
@@ -1149,49 +1209,43 @@ fn match_popup_window(
             if !target.starts_with(&anc.selector) {
                 continue;
             }
+            if anc.selector.last().map(|s| s.role.as_str()) != Some("Panel") {
+                continue;
+            }
             let Some([ax, ay, aw, ah]) = anc.window_bounds else {
                 continue;
             };
             if frame_size == Some((aw, ah)) {
                 continue;
             }
-            let anc_role = anc.selector.last().map(|s| s.role.as_str());
-            if !matches!(
-                anc_role,
-                Some(
-                    "Panel"
-                        | "Window"
-                        | "Filler"
-                        | "Grouping"
-                        | "Dialog"
-                        | "ListBox"
-                        | "List"
-                        | "ScrollPane"
-                        | "Viewport"
-                )
-            ) {
-                continue;
-            }
-            if (-4..=48).contains(&ax)
-                && (-4..=48).contains(&ay)
+            let fits_subsurface = (-4..=32).contains(&ax)
+                && (-4..=32).contains(&ay)
                 && aw > 0
                 && ah > 0
                 && ax.saturating_add(aw) <= pw.saturating_add(4)
                 && ay.saturating_add(ah) <= ph.saturating_add(4)
+                && pw.saturating_sub(aw) <= 64
+                && ph.saturating_sub(ah) <= 64
                 && aw.saturating_mul(2) >= pw
-                && ah.saturating_mul(2) >= ph
-            {
+                && ah.saturating_mul(2) >= ph;
+            if !fits_subsurface {
+                continue;
+            }
+            // Either a direct Panel child of Frame (GtkWindowAccessible popover
+            // attachment) with no intermediate layout containers, or a Panel
+            // whose bounds reset outside its direct parent's windowBounds
+            // (separate GdkWindow subsurface attached to a relative_to widget).
+            let direct_frame_child = len == win_pos + 2;
+            let coord_reset = !direct_frame_child
+                && nodes.iter().any(|par| {
+                    par.selector == anc.selector[..len - 1]
+                        && par.window_bounds.is_some_and(|pb| {
+                            !bounds_contained_in([ax, ay, aw, ah], pb)
+                        })
+                });
+            if direct_frame_child || coord_reset {
                 return Some((p.clone(), len - 1));
             }
-        }
-        let [nx, ny, nw, nh] = node_bounds;
-        if frame_size != Some((nw, nh))
-            && (0..=24).contains(&nx)
-            && (0..=24).contains(&ny)
-            && (nw - pw).abs() <= 24
-            && (nh - ph).abs() <= 24
-        {
-            return Some((p.clone(), win_pos));
         }
     }
     None
@@ -1819,9 +1873,10 @@ mod tests {
         .unwrap();
         assert_eq!(w.id, "popup-42");
 
-        // 6. GTK3 GtkPopover (Panel child under Frame) resolves to popup-*,
+        // 6. GTK3 GtkPopover (Panel child under Frame) resolves to popup-sub-*,
         // while Outside Target on Frame still resolves to Frame.
-        let popup_pop = win_info("popup-99", "", true, [145, 139, 218, 124]);
+        let popup_pop =
+            win_info("popup-sub-99", "", true, [145, 139, 218, 124]);
         let ws_pop = vec![main_foc, popup_pop];
         let panel_sel = vec![
             seg("Application", "app"),
@@ -1869,7 +1924,7 @@ mod tests {
         )
         .unwrap()
         .unwrap();
-        assert_eq!(w.id, "popup-99");
+        assert_eq!(w.id, "popup-sub-99");
 
         let (w, _) = resolve_window_for_target(
             &ws_pop,
@@ -1882,6 +1937,183 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(w.id, "1");
+    }
+
+    #[test]
+    fn main_window_top_left_panel_is_not_hijacked_while_popup_is_open() {
+        let main = win_info("1", "DeepStateApp", true, [0, 0, 800, 600]);
+        let xdg_popup = win_info("popup-42", "", true, [300, 200, 218, 124]);
+        let sub_popup = win_info("popup-sub-1", "", true, [145, 139, 218, 124]);
+
+        // (a) Main-window widget inside a layout Filler -> top-left Panel whose
+        // bounds match an open popup's exact size MUST resolve to Frame, whether
+        // the open popup is an xdg_popup (`popup-*`) or a subsurface (`popup-sub-*`).
+        let root_filler_sel = vec![
+            seg("Application", "app"),
+            seg("Frame", "DeepStateApp"),
+            seg("Filler", ""),
+        ];
+        let top_left_panel_sel = vec![
+            seg("Application", "app"),
+            seg("Frame", "DeepStateApp"),
+            seg("Filler", ""),
+            seg("Panel", ""),
+        ];
+        let main_btn_sel = vec![
+            seg("Application", "app"),
+            seg("Frame", "DeepStateApp"),
+            seg("Filler", ""),
+            seg("Panel", ""),
+            seg("Button", "Main Action"),
+        ];
+        let main_btn_node = node(
+            main_btn_sel.clone(),
+            false,
+            false,
+            None,
+            Some([25, 65, 168, 34]),
+        );
+        let main_layout_nodes = vec![
+            node(root_filler_sel, false, false, None, Some([0, 0, 800, 600])),
+            node(
+                top_left_panel_sel,
+                false,
+                false,
+                None,
+                Some([12, 12, 194, 100]),
+            ),
+            main_btn_node.clone(),
+        ];
+
+        for popup in [&xdg_popup, &sub_popup] {
+            let ws = vec![main.clone(), popup.clone()];
+            let (w, _) = resolve_window_for_target(
+                &ws,
+                &main_btn_sel,
+                1,
+                Some(&main_btn_node),
+                &main_layout_nodes,
+                false,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(
+                w.id, "1",
+                "main-window Panel widget must not be hijacked by {}",
+                popup.id
+            );
+        }
+
+        // (b) Even a direct-child Panel of Frame is NOT hijacked by an xdg_popup.
+        let direct_panel_sel = vec![
+            seg("Application", "app"),
+            seg("Frame", "DeepStateApp"),
+            seg("Panel", ""),
+        ];
+        let direct_btn_sel = vec![
+            seg("Application", "app"),
+            seg("Frame", "DeepStateApp"),
+            seg("Panel", ""),
+            seg("Button", "Main Action"),
+        ];
+        let direct_btn = node(
+            direct_btn_sel.clone(),
+            false,
+            false,
+            None,
+            Some([25, 65, 168, 34]),
+        );
+        let direct_nodes = vec![
+            node(
+                direct_panel_sel,
+                false,
+                false,
+                None,
+                Some([12, 12, 194, 100]),
+            ),
+            direct_btn.clone(),
+        ];
+        let (w, _) = resolve_window_for_target(
+            &[main.clone(), xdg_popup.clone()],
+            &direct_btn_sel,
+            1,
+            Some(&direct_btn),
+            &direct_nodes,
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(w.id, "1");
+
+        // (c) Real GtkPopover attached to relative_to ToggleButton with a
+        // coordinate-space reset to (0, 0) of its wl_subsurface IS matched to popup-sub-*.
+        let toggle_sel = vec![
+            seg("Application", "app"),
+            seg("Frame", "DeepStateApp"),
+            seg("Filler", ""),
+            seg("ToggleButton", "Open Popover"),
+        ];
+        let rel_panel_sel = vec![
+            seg("Application", "app"),
+            seg("Frame", "DeepStateApp"),
+            seg("Filler", ""),
+            seg("ToggleButton", "Open Popover"),
+            seg("Panel", ""),
+        ];
+        let rel_apply_sel = vec![
+            seg("Application", "app"),
+            seg("Frame", "DeepStateApp"),
+            seg("Filler", ""),
+            seg("ToggleButton", "Open Popover"),
+            seg("Panel", ""),
+            seg("Button", "Popover Apply"),
+        ];
+        let rel_apply = node(
+            rel_apply_sel.clone(),
+            false,
+            false,
+            None,
+            Some([25, 65, 168, 34]),
+        );
+        let rel_nodes = vec![
+            node(toggle_sel, false, false, None, Some([145, 105, 125, 34])),
+            node(rel_panel_sel, false, false, None, Some([12, 12, 194, 100])),
+            rel_apply.clone(),
+        ];
+        let (w, depth) = resolve_window_for_target(
+            &[main.clone(), xdg_popup.clone(), sub_popup.clone()],
+            &rel_apply_sel,
+            1,
+            Some(&rel_apply),
+            &rel_nodes,
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(w.id, "popup-sub-1");
+        assert_eq!(depth, 4);
+
+        // (d) When both xdg_popup and subsurface exist, MenuItem still prefers xdg_popup.
+        let mi_sel = vec![
+            seg("Application", "app"),
+            seg("Frame", "DeepStateApp"),
+            seg("MenuBar", ""),
+            seg("Menu", "File"),
+            seg("MenuItem", "Action Alpha"),
+        ];
+        let mi_node =
+            node(mi_sel.clone(), false, false, None, Some([6, 5, 144, 25]));
+        let (w, _) = resolve_window_for_target(
+            &[main, xdg_popup, sub_popup],
+            &mi_sel,
+            1,
+            Some(&mi_node),
+            std::slice::from_ref(&mi_node),
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(w.id, "popup-42");
     }
 
     #[test]
