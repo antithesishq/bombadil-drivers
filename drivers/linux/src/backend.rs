@@ -10,16 +10,17 @@ use anyhow::{Context, Result, bail, ensure};
 
 use crate::{
     accessibility::Accessibility,
-    compositor::{Compositor, Monitor},
-    headless::{HeadlessCompositor, HeadlessConfig},
-    input::WaylandInput,
+    compositor::Monitor,
+    headless::HeadlessConfig,
+    host::WaylandHost,
     journal::{Journal, LogBatch, LogOptions},
     model::{
         Action, Input, LifecycleAction, MachineState, MouseButton, Node,
         NotApplied, Segment, WindowAction, WindowInfo, resolve,
     },
     processes::{self, ProcessInfo, SignalAction},
-    screenshot::{ScreenshotBlob, WaylandScreencast},
+    profile::{Profiler, StartupProfile, StepProfile, ms},
+    screenshot::ScreenshotBlob,
 };
 
 const IO_TO: Duration = Duration::from_secs(3);
@@ -40,6 +41,7 @@ pub struct DesktopConfig {
     pub window_settle: Duration,
     pub logs: Vec<LogOptions>,
     pub headless: Option<HeadlessConfig>,
+    pub profile: bool,
 }
 
 pub trait Backend {
@@ -75,147 +77,6 @@ pub trait Backend {
     }
 }
 
-enum WaylandHost {
-    External {
-        comp: Compositor,
-        input: WaylandInput,
-        shots: Option<WaylandScreencast>,
-    },
-    Headless(HeadlessCompositor),
-}
-
-impl WaylandHost {
-    fn monitors(&mut self) -> Result<Vec<Monitor>> {
-        match self {
-            Self::External { comp, .. } => comp.monitors(),
-            Self::Headless(hc) => Ok(vec![hc.monitor()]),
-        }
-    }
-
-    fn windows(&mut self) -> Result<Vec<WindowInfo>> {
-        match self {
-            Self::External { comp, .. } => comp.windows(),
-            Self::Headless(hc) => hc.windows(),
-        }
-    }
-
-    fn active_window(&mut self) -> Result<Option<String>> {
-        match self {
-            Self::External { comp, .. } => comp.active_window(),
-            Self::Headless(hc) => hc.active_window(),
-        }
-    }
-
-    fn focus_window(&mut self, id: &str) -> Result<bool> {
-        match self {
-            Self::External { comp, .. } => comp.focus_window(id),
-            Self::Headless(hc) => hc.focus_window(id),
-        }
-    }
-
-    fn click(
-        &mut self,
-        x: i64,
-        y: i64,
-        mon: &Monitor,
-        btn: MouseButton,
-        dbl: bool,
-    ) -> Result<()> {
-        match self {
-            Self::External { input, .. } => input.click(x, y, mon, btn, dbl),
-            Self::Headless(hc) => hc.click(x, y, btn, dbl),
-        }
-    }
-
-    fn scroll(
-        &mut self,
-        x: i64,
-        y: i64,
-        mon: &Monitor,
-        dx: f64,
-        dy: f64,
-    ) -> Result<()> {
-        match self {
-            Self::External { input, .. } => input.scroll(x, y, mon, dx, dy),
-            Self::Headless(hc) => hc.scroll(x, y, dx, dy),
-        }
-    }
-
-    fn hover(&mut self, x: i64, y: i64, mon: &Monitor) -> Result<()> {
-        match self {
-            Self::External { input, .. } => input.hover(x, y, mon),
-            Self::Headless(hc) => hc.hover(x, y),
-        }
-    }
-
-    fn press_chord(&mut self, keys: &[crate::model::Key]) -> Result<()> {
-        match self {
-            Self::External { input, .. } => input.press_chord(keys),
-            Self::Headless(hc) => hc.press_chord(keys),
-        }
-    }
-
-    fn type_text(&mut self, text: &str) -> Result<()> {
-        match self {
-            Self::External { input, .. } => input.type_text(text),
-            Self::Headless(hc) => hc.type_text(text),
-        }
-    }
-
-    fn replace_text(&mut self, text: &str) -> Result<()> {
-        match self {
-            Self::External { input, .. } => input.replace_text(text),
-            Self::Headless(hc) => hc.replace_text(text),
-        }
-    }
-
-    fn has_visual_settling(&self) -> bool {
-        match self {
-            Self::External { shots, .. } => shots.is_some(),
-            Self::Headless(_) => true,
-        }
-    }
-
-    fn visual_seq(&self) -> u64 {
-        match self {
-            Self::External { shots, .. } => {
-                shots.as_ref().map_or(0, WaylandScreencast::visual_seq)
-            }
-            Self::Headless(hc) => hc.visual_seq(),
-        }
-    }
-
-    fn wait_for_frame(&self, since: u64, timeout: Duration) -> bool {
-        match self {
-            Self::External { shots, .. } => shots
-                .as_ref()
-                .is_some_and(|sc| sc.wait_for_frame(since, timeout)),
-            Self::Headless(hc) => hc.wait_for_frame(since, timeout),
-        }
-    }
-
-    fn latest_screenshot(&mut self) -> Result<Option<ScreenshotBlob>> {
-        match self {
-            Self::External { shots, .. } => {
-                let Some(sc) = shots else {
-                    return Ok(None);
-                };
-                match sc.latest_blob() {
-                    Ok(b) => Ok(Some(b)),
-                    Err(e) => {
-                        eprintln!(
-                            "[bombadil-linux] screencast stopped ({e:#})"
-                        );
-                        *shots = None;
-                        Ok(None)
-                    }
-                }
-            }
-            Self::Headless(hc) => hc.screenshot(),
-        }
-    }
-}
-
 pub struct DesktopBackend {
     a11y: Option<Accessibility>,
     has_a11y: bool,
@@ -234,42 +95,29 @@ pub struct DesktopBackend {
     seen: HashSet<String>,
     pid: u32,
     child: Child,
+    profiler: Profiler,
+    cur_step: Option<(Instant, StepProfile)>,
+    terminated: bool,
 }
 
 impl DesktopBackend {
     pub fn launch(args: &[String], cfg: DesktopConfig) -> Result<Self> {
         ensure!(!args.is_empty(), "missing application command");
+        let t_all = Instant::now();
+        let profiler = Profiler::new(cfg.profile);
         let journal = Journal::start(cfg.logs)?;
-        let (host, mon, a11y_bus) = if let Some(hcfg) = cfg.headless {
-            let hc = HeadlessCompositor::start(hcfg)?;
-            let mon = hc.monitor();
-            let a11y_bus = hc.atspi_address().map(str::to_owned);
-            (WaylandHost::Headless(hc), mon, Some(a11y_bus))
-        } else {
-            let mut comp = Compositor::connect()?;
-            let mon = Monitor::validate_single(&comp.monitors()?)?;
-            let input = WaylandInput::connect()?;
-            let shots = cfg
-                .screenshots
-                .then(|| {
-                    WaylandScreencast::start(cfg.screenshot_quality)
-                        .inspect_err(|e| {
-                            eprintln!("[bombadil-linux] shots off ({e:#})")
-                        })
-                        .ok()
-                })
-                .flatten();
-            (WaylandHost::External { comp, input, shots }, mon, None)
-        };
+        let init = WaylandHost::connect(
+            cfg.headless,
+            cfg.screenshots,
+            cfg.screenshot_quality,
+        )?;
         let fd = std::os::fd::AsFd::as_fd(&std::io::stderr())
             .try_clone_to_owned()?;
         let mut cmd = Command::new(&args[0]);
         cmd.args(&args[1..])
             .stdin(Stdio::null())
             .stdout(Stdio::from(fd));
-        if let WaylandHost::Headless(hc) = &host {
-            hc.configure_child(&mut cmd);
-        }
+        init.host.configure_child(&mut cmd);
         // Isolate the target app in its own process group so terminate() reaps
         // spawned renderers/WebContent/wrapper children cleanly.
         unsafe {
@@ -280,8 +128,12 @@ impl DesktopBackend {
                 Ok(())
             });
         }
+        let t_spawn = Instant::now();
         let child = cmd.spawn().context("launch application")?;
-        let a11y = match a11y_bus {
+        let spawn_ms = ms(t_spawn.elapsed());
+
+        let t_a11y = Instant::now();
+        let a11y = match init.a11y_bus {
             Some(Some(addr)) => Accessibility::connect_to(&addr)
                 .inspect_err(|e| {
                     eprintln!("[bombadil-linux] private AT-SPI off ({e:#})")
@@ -294,15 +146,17 @@ impl DesktopBackend {
                 })
                 .ok(),
         };
+        let a11y_connect_ms = ms(t_a11y.elapsed());
+
         let mut this = Self {
             a11y,
             has_a11y: false,
             a11y_retry: Instant::now(),
             a11y_fail_streak: 0,
             last_a11y_err: None,
-            host,
+            host: init.host,
             journal,
-            mon,
+            mon: init.monitor,
             settle: cfg.window_settle,
             procs: cfg.include_processes,
             nodes: Vec::new(),
@@ -312,8 +166,21 @@ impl DesktopBackend {
             seen: HashSet::new(),
             pid: child.id(),
             child,
+            profiler,
+            cur_step: None,
+            terminated: false,
         };
-        this.wait_ready()?;
+        let (first_window_ms, a11y_ready_ms) = this.wait_ready()?;
+        this.profiler.log_startup(&StartupProfile {
+            mode: init.mode,
+            private_bus_ms: init.private_bus_ms,
+            compositor_ms: init.compositor_ms,
+            spawn_ms,
+            a11y_connect_ms,
+            first_window_ms,
+            a11y_ready_ms,
+            total_ms: ms(t_all.elapsed()),
+        });
         Ok(this)
     }
 
@@ -359,9 +226,11 @@ impl DesktopBackend {
         pids
     }
 
-    fn wait_ready(&mut self) -> Result<()> {
+    fn wait_ready(&mut self) -> Result<(f64, f64)> {
         let (start, mut mapped) = (Instant::now(), None);
         let a11y_budget = Duration::from_millis(A11Y_STARTUP_MS);
+        let mut win_delay = Duration::from_millis(2);
+        let mut a11y_delay = Duration::from_millis(4);
         loop {
             if let Some(st) = self.child.try_wait()? {
                 bail!("app exited: {st}");
@@ -369,6 +238,7 @@ impl DesktopBackend {
             let wins = self.app_wins(true).unwrap_or_default();
             if !wins.is_empty() {
                 let first = *mapped.get_or_insert_with(Instant::now);
+                let first_win_ms = ms(first.duration_since(start));
                 self.sync_wins(wins);
                 let pids = self.app_pids();
                 if let Some(a) = &mut self.a11y {
@@ -378,12 +248,16 @@ impl DesktopBackend {
                             self.has_a11y = true;
                         }
                         Ok(_) if first.elapsed() < a11y_budget => {
-                            sleep(Duration::from_millis(25));
+                            a.wait_for_event(a11y_delay);
+                            a11y_delay =
+                                (a11y_delay * 2).min(Duration::from_millis(20));
                             continue;
                         }
                         Err(e) if first.elapsed() < a11y_budget => {
                             self.last_a11y_err = Some(format!("{e:#}"));
-                            sleep(Duration::from_millis(25));
+                            a.wait_for_event(a11y_delay);
+                            a11y_delay =
+                                (a11y_delay * 2).min(Duration::from_millis(20));
                             continue;
                         }
                         Err(e) => {
@@ -403,13 +277,19 @@ impl DesktopBackend {
                     }
                 }
                 self.seen.extend(self.wins.iter().map(|w| w.id.clone()));
-                return Ok(());
+                return Ok((first_win_ms, ms(first.elapsed())));
             }
             ensure!(
                 start.elapsed() < Duration::from_secs(15),
                 "startup timeout"
             );
-            sleep(Duration::from_millis(25));
+            let seq = self.host.visual_seq();
+            if self.host.has_visual_settling() {
+                self.host.wait_for_frame(seq, win_delay);
+            } else {
+                sleep(win_delay);
+            }
+            win_delay = (win_delay * 2).min(Duration::from_millis(20));
         }
     }
 
@@ -425,15 +305,21 @@ impl DesktopBackend {
     }
 
     fn find_win(&mut self, title: Option<&str>) -> Result<WindowInfo> {
-        let dl = Instant::now() + Duration::from_millis(500);
+        let started = Instant::now();
+        let fallback_after = Duration::from_millis(250);
+        let dl = started + Duration::from_millis(500);
         loop {
+            let seq = self.host.visual_seq();
             let ws = self.app_wins(true)?;
             self.sync_wins(ws.clone());
             let win = match title {
                 Some(t) => {
                     let mut m: Vec<_> =
                         ws.iter().filter(|w| w.title == t).cloned().collect();
-                    if m.is_empty() && ws.len() == 1 {
+                    if m.is_empty()
+                        && ws.len() == 1
+                        && started.elapsed() >= fallback_after
+                    {
                         ws.into_iter().next()
                     } else if m.len() > 1 {
                         let foc: Vec<_> =
@@ -461,7 +347,11 @@ impl DesktopBackend {
             if title.is_none() || Instant::now() >= dl {
                 return Err(not_applied("no window"));
             }
-            sleep(Duration::from_millis(5));
+            if self.host.has_visual_settling() {
+                self.host.wait_for_frame(seq, Duration::from_millis(5));
+            } else {
+                sleep(Duration::from_millis(5));
+            }
         }
     }
 
@@ -639,7 +529,20 @@ impl Backend for DesktopBackend {
         self.procs.then(processes::snapshot).transpose()
     }
     fn screenshot(&mut self) -> Result<Option<ScreenshotBlob>> {
-        self.host.latest_screenshot()
+        let t0 = self.profiler.enabled().then(Instant::now);
+        let (blob, cached) = self.host.latest_screenshot()?;
+        if let (Some(t0), Some((_, step))) = (t0, self.cur_step.as_mut()) {
+            step.screenshot_ms = ms(t0.elapsed());
+            step.screenshot_cached = cached;
+            step.screenshot_bytes = blob.as_ref().map_or(0, |b| b.bytes.len());
+        }
+        Ok(blob)
+    }
+    fn commit_observation(&mut self) {
+        if let Some((started, mut step)) = self.cur_step.take() {
+            step.total_ms = ms(started.elapsed());
+            self.profiler.record_step(step);
+        }
     }
     fn wait_for_change(&mut self, d: Duration) -> Result<()> {
         if let Some(a) = &self.a11y {
@@ -651,6 +554,79 @@ impl Backend for DesktopBackend {
     }
 
     fn observe(&mut self) -> Result<(bool, Vec<Node>)> {
+        let t0 = self.profiler.enabled().then(Instant::now);
+        let res = self.observe_inner();
+        if let Some(t0) = t0 {
+            let dt = ms(t0.elapsed());
+            let (_, step) = self.cur_step.get_or_insert_with(|| {
+                (
+                    t0,
+                    StepProfile {
+                        kind: "init",
+                        ..StepProfile::default()
+                    },
+                )
+            });
+            step.observe_ms += dt;
+        }
+        res
+    }
+
+    fn apply(&mut self, action: &Action) -> Result<()> {
+        let t0 = self.profiler.enabled().then(Instant::now);
+        let res = self.apply_inner(action);
+        if let Some(t0) = t0
+            && res.is_ok()
+        {
+            self.cur_step = Some((
+                t0,
+                StepProfile {
+                    kind: "desktop",
+                    apply_ms: ms(t0.elapsed()),
+                    ..StepProfile::default()
+                },
+            ));
+        }
+        res
+    }
+
+    fn apply_window(&mut self, action: &WindowAction) -> Result<()> {
+        let t0 = self.profiler.enabled().then(Instant::now);
+        let res = self.apply_window_inner(action);
+        if let Some(t0) = t0
+            && let Ok((apply_ms, settle_ms)) = res
+        {
+            self.cur_step = Some((
+                t0,
+                StepProfile {
+                    kind: "window",
+                    apply_ms,
+                    settle_ms,
+                    ..StepProfile::default()
+                },
+            ));
+        }
+        res.map(|_| ())
+    }
+
+    fn terminate(&mut self) -> Result<()> {
+        if !self.terminated {
+            self.terminated = true;
+            self.profiler.log_summary();
+        }
+        unsafe {
+            libc::kill(-(self.pid as libc::pid_t), libc::SIGKILL);
+        }
+        if self.child.try_wait()?.is_none() {
+            let _ = self.child.kill();
+        }
+        let _ = self.child.wait();
+        Ok(())
+    }
+}
+
+impl DesktopBackend {
+    fn observe_inner(&mut self) -> Result<(bool, Vec<Node>)> {
         if self.child.try_wait()?.is_some() {
             self.nodes.clear();
             self.wins.clear();
@@ -714,7 +690,7 @@ impl Backend for DesktopBackend {
         Ok((true, Vec::new()))
     }
 
-    fn apply(&mut self, action: &Action) -> Result<()> {
+    fn apply_inner(&mut self, action: &Action) -> Result<()> {
         action
             .validate()
             .map_err(|e| not_applied(format!("{e:#}")))?;
@@ -836,7 +812,11 @@ impl Backend for DesktopBackend {
         }
     }
 
-    fn apply_window(&mut self, action: &WindowAction) -> Result<()> {
+    fn apply_window_inner(
+        &mut self,
+        action: &WindowAction,
+    ) -> Result<(f64, f64)> {
+        let t_apply = self.profiler.enabled().then(Instant::now);
         action
             .validate()
             .map_err(|e| not_applied(format!("{e:#}")))?;
@@ -885,19 +865,11 @@ impl Backend for DesktopBackend {
                 W::Wait => {}
             }
         }
+        let apply_ms = t_apply.map_or(0.0, |t| ms(t.elapsed()));
+        let t_settle = self.profiler.enabled().then(Instant::now);
         self.settle_after_window_input(action, seq);
-        Ok(())
-    }
-
-    fn terminate(&mut self) -> Result<()> {
-        unsafe {
-            libc::kill(-(self.pid as libc::pid_t), libc::SIGKILL);
-        }
-        if self.child.try_wait()?.is_none() {
-            let _ = self.child.kill();
-        }
-        let _ = self.child.wait();
-        Ok(())
+        let settle_ms = t_settle.map_or(0.0, |t| ms(t.elapsed()));
+        Ok((apply_ms, settle_ms))
     }
 }
 

@@ -618,3 +618,288 @@ fn headless_parallel_sessions_do_not_interfere() {
         h.join().expect("parallel worker panicked");
     }
 }
+
+#[test]
+fn headless_csd_dialog_geometry_maps_surface_coords_1_to_1() {
+    let hc = HeadlessCompositor::start(HeadlessConfig {
+        width: 1280,
+        height: 720,
+        screenshots: false,
+        private_bus: false,
+        ..HeadlessConfig::default()
+    })
+    .expect("start headless");
+
+    let (_conn, mut queue, mut st) = connect_client(&hc.socket_path());
+    let main =
+        map_window(&mut queue, &mut st, "Main", 1280, 720, 0x00112233, None);
+
+    // Create a floating CSD dialog (261x144 surface with 26,23 shadow margins
+    // and 209x92 content geometry, mirroring GTK3's Test dialog).
+    let qh = queue.handle();
+    let surface = st.compositor.as_ref().unwrap().create_surface(&qh, ());
+    let xdg_surface =
+        st.wm_base
+            .as_ref()
+            .unwrap()
+            .get_xdg_surface(&surface, &qh, ());
+    let toplevel = xdg_surface.get_toplevel(&qh, ());
+    toplevel.set_title("CSD Dialog".into());
+    toplevel.set_parent(Some(&main.toplevel));
+    surface.commit();
+    let before = st.configure_count;
+    while st.configure_count == before {
+        queue.roundtrip(&mut st).expect("wait dialog configure");
+    }
+    xdg_surface.set_window_geometry(26, 23, 209, 92);
+    let (_f, _p, buf) = create_solid_buffer(
+        st.shm.as_ref().unwrap(),
+        &qh,
+        261,
+        144,
+        0x00556677,
+    );
+    surface.attach(Some(&buf), 0, 0);
+    surface.damage_buffer(0, 0, 261, 144);
+    surface.commit();
+    queue.roundtrip(&mut st).expect("commit csd dialog");
+
+    let wins = hc.windows().expect("windows");
+    let dlg = wins.iter().find(|w| w.title == "CSD Dialog").unwrap();
+    assert_eq!(dlg.bounds[2], 261);
+    assert_eq!(dlg.bounds[3], 144);
+    assert!(dlg.bounds[0] >= 0 && dlg.bounds[1] >= 0);
+
+    // Clicking at `bounds.origin + (190, 96)` must land on exact surface
+    // coordinates `(190.0, 96.0)` inside the GTK3 dialog.
+    st.pointer_motions.clear();
+    hc.click(
+        i64::from(dlg.bounds[0]) + 190,
+        i64::from(dlg.bounds[1]) + 96,
+        MouseButton::Left,
+        false,
+    )
+    .expect("click inside CSD dialog");
+    queue.roundtrip(&mut st).expect("drain pointer");
+    assert!(
+        st.pointer_motions
+            .iter()
+            .any(|&(x, y)| (x - 190.0).abs() < 0.5 && (y - 96.0).abs() < 0.5),
+        "expected surface-local (190, 96), got {:?}",
+        st.pointer_motions
+    );
+    drop(main);
+}
+
+#[test]
+fn headless_screenshot_cache_hits_when_unchanged() {
+    let hc = HeadlessCompositor::start(HeadlessConfig {
+        width: 320,
+        height: 240,
+        screenshots: true,
+        screenshot_quality: 75,
+        private_bus: false,
+        isolate_xdg: true,
+    })
+    .expect("start headless");
+
+    let (_conn, mut queue, mut st) = connect_client(&hc.socket_path());
+    let win = map_window(
+        &mut queue,
+        &mut st,
+        "CacheTest",
+        320,
+        240,
+        0x00FF0000,
+        None,
+    );
+
+    let (b1, hit1) = hc.screenshot_with_meta().expect("shot 1");
+    assert!(b1.is_some());
+    assert!(!hit1, "first screenshot should be a fresh render");
+
+    let (b2, hit2) = hc.screenshot_with_meta().expect("shot 2");
+    assert!(b2.is_some());
+    assert!(hit2, "unchanged screenshot must hit visual_seq cache");
+
+    // Repaint a new color -> cache miss.
+    let qh = queue.handle();
+    let (_f2, _p2, buf2) = create_solid_buffer(
+        st.shm.as_ref().unwrap(),
+        &qh,
+        320,
+        240,
+        0x0000FF00,
+    );
+    win.surface.attach(Some(&buf2), 0, 0);
+    win.surface.damage_buffer(0, 0, 320, 240);
+    win.surface.commit();
+    queue.roundtrip(&mut st).expect("commit green");
+
+    let (b3, hit3) = hc.screenshot_with_meta().expect("shot 3");
+    assert!(b3.is_some());
+    assert!(!hit3, "new color commit must re-render");
+    assert_ne!(b1.unwrap().bytes.as_ref(), b3.unwrap().bytes.as_ref());
+}
+
+#[test]
+#[ignore]
+fn bench_headless_micro() {
+    fn measure(iters: usize, mut f: impl FnMut()) -> f64 {
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            f();
+        }
+        t0.elapsed().as_secs_f64() * 1_000_000.0 / iters as f64
+    }
+
+    // 1. Startup overhead (with and without PrivateBus).
+    let mut start_nobus = Vec::new();
+    let mut start_bus = Vec::new();
+    for _ in 0..5 {
+        let t0 = Instant::now();
+        let hc = HeadlessCompositor::start(HeadlessConfig {
+            private_bus: false,
+            ..HeadlessConfig::default()
+        })
+        .unwrap();
+        start_nobus
+            .push((t0.elapsed().as_secs_f64() * 1000.0, hc.startup_timings()));
+    }
+    for _ in 0..5 {
+        let t0 = Instant::now();
+        let hc = HeadlessCompositor::start(HeadlessConfig {
+            private_bus: true,
+            ..HeadlessConfig::default()
+        })
+        .unwrap();
+        start_bus
+            .push((t0.elapsed().as_secs_f64() * 1000.0, hc.startup_timings()));
+    }
+    eprintln!(
+        "[micro] startup (no-bus):   med={:.2}ms (comp={:.2}ms)",
+        start_nobus[2].0, start_nobus[2].1.compositor_ms
+    );
+    eprintln!(
+        "[micro] startup (with-bus): med={:.2}ms (bus={:.2}ms comp={:.2}ms)",
+        start_bus[2].0,
+        start_bus[2].1.private_bus_ms,
+        start_bus[2].1.compositor_ms
+    );
+
+    // 2. Per-primitive latencies at 1280x720.
+    let hc = HeadlessCompositor::start(HeadlessConfig {
+        width: 1280,
+        height: 720,
+        screenshots: true,
+        screenshot_quality: 50,
+        private_bus: false,
+        isolate_xdg: true,
+    })
+    .unwrap();
+    let (_conn, mut queue, mut st) = connect_client(&hc.socket_path());
+    let win =
+        map_window(&mut queue, &mut st, "Bench", 1280, 720, 0x0022_4466, None);
+
+    let win_us = measure(500, || {
+        let _ = hc.windows().unwrap();
+    });
+    let hover_us = measure(200, || {
+        hc.hover(400, 300).unwrap();
+    });
+    queue.roundtrip(&mut st).unwrap();
+    let click_us = measure(200, || {
+        hc.click(400, 300, MouseButton::Left, false).unwrap();
+    });
+    queue.roundtrip(&mut st).unwrap();
+    let scroll_us = measure(200, || {
+        hc.scroll(400, 300, 0.0, 30.0).unwrap();
+    });
+    queue.roundtrip(&mut st).unwrap();
+    let chord_us = measure(200, || {
+        hc.press_chord(&[Key::Ctrl, Key::A]).unwrap();
+    });
+    queue.roundtrip(&mut st).unwrap();
+    let ascii_us = measure(100, || {
+        hc.type_text("hello world 12345").unwrap();
+        queue.roundtrip(&mut st).unwrap();
+    });
+    let unicode_new_us = measure(20, || {
+        // Alternates distinct non-ASCII chars to force XKB keymap recompile.
+        hc.type_text("café").unwrap();
+        queue.roundtrip(&mut st).unwrap();
+        hc.type_text("über").unwrap();
+        queue.roundtrip(&mut st).unwrap();
+    }) / 2.0;
+    let unicode_cached_us = measure(100, || {
+        hc.type_text("über").unwrap();
+        queue.roundtrip(&mut st).unwrap();
+    });
+
+    // 3. Screenshot latencies at 1280x720: cold, cached (no commit),
+    //    partial damage (100x30 dirty rect), full repaint.
+    let t_cold = Instant::now();
+    let (b_cold, hit_cold) = hc.screenshot_with_meta().unwrap();
+    let cold_ms = t_cold.elapsed().as_secs_f64() * 1000.0;
+    assert!(!hit_cold);
+
+    let cached_us = measure(500, || {
+        let (_, hit) = hc.screenshot_with_meta().unwrap();
+        assert!(hit);
+    });
+
+    let qh = queue.handle();
+    let (_f1, _p1, buf_a) = create_solid_buffer(
+        st.shm.as_ref().unwrap(),
+        &qh,
+        1280,
+        720,
+        0x00AA_3344,
+    );
+    let (_f2, _p2, buf_b) = create_solid_buffer(
+        st.shm.as_ref().unwrap(),
+        &qh,
+        1280,
+        720,
+        0x0033_AA44,
+    );
+    let mut flip = false;
+    let full_render_ms = measure(30, || {
+        flip = !flip;
+        let b = if flip { &buf_a } else { &buf_b };
+        win.surface.attach(Some(b), 0, 0);
+        win.surface.damage_buffer(0, 0, 1280, 720);
+        win.surface.commit();
+        queue.roundtrip(&mut st).unwrap();
+        let (_, hit) = hc.screenshot_with_meta().unwrap();
+        assert!(!hit);
+    }) / 1000.0;
+
+    let partial_render_ms = measure(30, || {
+        flip = !flip;
+        let b = if flip { &buf_a } else { &buf_b };
+        win.surface.attach(Some(b), 0, 0);
+        win.surface.damage_buffer(100, 100, 100, 30);
+        win.surface.commit();
+        queue.roundtrip(&mut st).unwrap();
+        let (_, hit) = hc.screenshot_with_meta().unwrap();
+        assert!(!hit);
+    }) / 1000.0;
+
+    eprintln!(
+        "[micro] 1280x720 primitives:\n\
+         \x20 windows()        = {win_us:7.1} µs\n\
+         \x20 hover()          = {hover_us:7.1} µs\n\
+         \x20 click()          = {click_us:7.1} µs\n\
+         \x20 scroll()         = {scroll_us:7.1} µs\n\
+         \x20 press_chord()    = {chord_us:7.1} µs\n\
+         \x20 type_text(ASCII) = {ascii_us:7.1} µs\n\
+         \x20 type_text(UTF8c) = {unicode_cached_us:7.1} µs (cached XKB)\n\
+         \x20 type_text(UTF8!) = {unicode_new_us:7.1} µs (XKB recompile)\n\
+         \x20 shot cold        = {cold_ms:7.2} ms ({} B)\n\
+         \x20 shot cached      = {cached_us:7.1} µs (visual_seq hit)\n\
+         \x20 shot partial dmg = {partial_render_ms:7.2} ms (100x30 damage + JPEG Q50)\n\
+         \x20 shot full dmg    = {full_render_ms:7.2} ms (1280x720 damage + JPEG Q50)",
+        b_cold.unwrap().bytes.len()
+    );
+}

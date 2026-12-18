@@ -94,6 +94,7 @@ Common flags on `bombadil-linux run`:
 - `--no-screenshots`, `--screenshot-quality <1..=100>` (default: enabled in local/headless mode at JPEG Q=50, matching `bombadil-browser`)
 - `--settle-ms <0..=5000>` (max damage/commit-wait budget for `WindowAction` inputs, default `40ms` with screenshots or `--headless`, `16ms` fixed otherwise)
 - `--outcome-seconds <1..=10>` (deadline for action expectations, default `3`)
+- `--profile` (log startup breakdown, per-step latencies, screenshot cache hits, and peak RSS to `stderr`)
 
 ### Remote / Disposable VM Agent Mode
 

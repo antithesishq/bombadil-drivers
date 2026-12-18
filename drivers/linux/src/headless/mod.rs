@@ -1,4 +1,6 @@
 pub mod bus;
+mod input;
+mod render;
 mod state;
 
 use std::{
@@ -24,6 +26,7 @@ use tempfile::TempDir;
 
 use self::{
     bus::{PrivateBus, ensure_private_dir_mode},
+    render::CaptureResult,
     state::{ClientState, HeadlessState, VisualState},
 };
 use crate::{
@@ -60,6 +63,12 @@ impl Default for HeadlessConfig {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct HeadlessStartupTimings {
+    pub private_bus_ms: f64,
+    pub compositor_ms: f64,
+}
+
 pub fn parse_size(raw: &str) -> Result<(u32, u32)> {
     let (w, h) = raw.split_once(['x', 'X']).with_context(|| {
         format!("expected WxH (e.g. 1280x720), got {raw:?}")
@@ -83,7 +92,7 @@ enum Cmd {
     PressChord(Vec<Key>, mpsc::SyncSender<Result<()>>),
     TypeText(String, mpsc::SyncSender<Result<()>>),
     ReplaceText(String, mpsc::SyncSender<Result<()>>),
-    Screenshot(mpsc::SyncSender<Result<Option<ScreenshotBlob>>>),
+    Screenshot(mpsc::SyncSender<Result<CaptureResult>>),
     Shutdown,
 }
 
@@ -97,8 +106,8 @@ pub struct HeadlessCompositor {
     runtime_dir: TempDir,
     socket_name: String,
     monitor: Monitor,
-    screenshots_enabled: bool,
     isolate_xdg: bool,
+    timings: HeadlessStartupTimings,
     tx: Option<Sender<Cmd>>,
     loop_signal: LoopSignal,
     visual: Arc<(Mutex<VisualState>, Condvar)>,
@@ -134,20 +143,6 @@ impl HeadlessCompositor {
             }
         }
 
-        let bus = if cfg.private_bus {
-            match PrivateBus::start(runtime_dir.path()) {
-                Ok(b) => Some(b),
-                Err(e) => {
-                    eprintln!(
-                        "[bombadil-linux] private AT-SPI bus unavailable ({e:#}); running window-only"
-                    );
-                    None
-                }
-            }
-        } else {
-            None
-        };
-
         let socket_path = runtime_dir.path().join(WAYLAND_SOCKET_NAME);
         let visual = Arc::new((
             Mutex::new(VisualState {
@@ -157,9 +152,11 @@ impl HeadlessCompositor {
             Condvar::new(),
         ));
 
+        // Spawn the Smithay compositor thread FIRST so its XKB + socket setup
+        // overlaps concurrently with PrivateBus startup.
         let (tx, rx) = channel::channel::<Cmd>();
         let (ready_tx, ready_rx) =
-            mpsc::sync_channel::<Result<(Monitor, LoopSignal)>>(1);
+            mpsc::sync_channel::<Result<(Monitor, LoopSignal, f64)>>(1);
         let vis_bg = visual.clone();
         let w = cfg.width;
         let h = cfg.height;
@@ -190,24 +187,44 @@ impl HeadlessCompositor {
             })
             .context("spawn smithay headless thread")?;
 
-        let (monitor, loop_signal) = match ready_rx.recv_timeout(CMD_TIMEOUT) {
-            Ok(Ok(pair)) => pair,
-            Ok(Err(e)) => {
-                let _ = thread.join();
-                return Err(e);
+        let t_bus = Instant::now();
+        let bus = if cfg.private_bus {
+            match PrivateBus::start(runtime_dir.path()) {
+                Ok(b) => Some(b),
+                Err(e) => {
+                    eprintln!(
+                        "[bombadil-linux] private AT-SPI bus unavailable ({e:#}); running window-only"
+                    );
+                    None
+                }
             }
-            Err(_) => {
-                let _ = thread.join();
-                bail!("headless compositor startup timeout");
-            }
+        } else {
+            None
         };
+        let private_bus_ms = t_bus.elapsed().as_secs_f64() * 1000.0;
+
+        let (monitor, loop_signal, compositor_ms) =
+            match ready_rx.recv_timeout(CMD_TIMEOUT) {
+                Ok(Ok(triple)) => triple,
+                Ok(Err(e)) => {
+                    let _ = thread.join();
+                    return Err(e);
+                }
+                Err(_) => {
+                    let _ = thread.join();
+                    bail!("headless compositor startup timeout");
+                }
+            };
 
         Ok(Self {
             runtime_dir,
             socket_name: WAYLAND_SOCKET_NAME.into(),
             monitor,
-            screenshots_enabled: cfg.screenshots,
             isolate_xdg: cfg.isolate_xdg,
+            timings: HeadlessStartupTimings {
+                private_bus_ms,
+                compositor_ms,
+            },
             tx: Some(tx),
             loop_signal,
             visual,
@@ -240,8 +257,8 @@ impl HeadlessCompositor {
         self.monitor
     }
 
-    pub fn screenshots_enabled(&self) -> bool {
-        self.screenshots_enabled
+    pub fn startup_timings(&self) -> HeadlessStartupTimings {
+        self.timings
     }
 
     /// Configures a child process to attach exclusively to this headless
@@ -339,7 +356,15 @@ impl HeadlessCompositor {
     }
 
     pub fn screenshot(&self) -> Result<Option<ScreenshotBlob>> {
-        self.call(Cmd::Screenshot)?
+        Ok(self.screenshot_with_meta()?.0)
+    }
+
+    /// Returns `(blob, cache_hit)`.
+    pub fn screenshot_with_meta(
+        &self,
+    ) -> Result<(Option<ScreenshotBlob>, bool)> {
+        let res = self.call(Cmd::Screenshot)??;
+        Ok((res.blob, res.cached))
     }
 
     pub fn visual_seq(&self) -> u64 {
@@ -387,8 +412,9 @@ fn run_compositor_loop(
     screenshot_quality: u8,
     rx: channel::Channel<Cmd>,
     visual: Arc<(Mutex<VisualState>, Condvar)>,
-    ready_tx: mpsc::SyncSender<Result<(Monitor, LoopSignal)>>,
+    ready_tx: mpsc::SyncSender<Result<(Monitor, LoopSignal, f64)>>,
 ) -> Result<()> {
+    let t0 = Instant::now();
     let mut event_loop: EventLoop<'static, LoopData> =
         match EventLoop::try_new() {
             Ok(el) => el,
@@ -437,7 +463,6 @@ fn run_compositor_loop(
     let handle = event_loop.handle();
     let signal = event_loop.get_signal();
 
-    // 1. Accept new Wayland client connections on the private socket.
     let sock_source = Generic::new(listener, Interest::READ, Mode::Level);
     handle
         .insert_source(sock_source, |_, sock, data: &mut LoopData| {
@@ -451,7 +476,6 @@ fn run_compositor_loop(
         })
         .map_err(|e| anyhow!("insert socket source: {e}"))?;
 
-    // 2. Dispatch Wayland protocol messages from connected clients.
     let poll_fd = display
         .backend()
         .poll_fd()
@@ -465,11 +489,9 @@ fn run_compositor_loop(
         })
         .map_err(|e| anyhow!("insert display source: {e}"))?;
 
-    // 3. Receive synchronous driver commands from DesktopBackend.
     handle
         .insert_source(rx, |event, _, data: &mut LoopData| match event {
             channel::Event::Msg(cmd) => {
-                // Drain any pending client events before handling a command.
                 let _ = data.display.dispatch_clients(&mut data.state);
                 handle_cmd(cmd, data);
                 let _ = data.display.flush_clients();
@@ -480,7 +502,6 @@ fn run_compositor_loop(
         })
         .map_err(|e| anyhow!("insert command channel: {e}"))?;
 
-    // 4. Periodic 16ms frame-callback ticker so idle/animated clients never stall.
     let timer = Timer::from_duration(Duration::from_millis(16));
     handle
         .insert_source(timer, |_, _, data: &mut LoopData| {
@@ -491,12 +512,13 @@ fn run_compositor_loop(
         .map_err(|e| anyhow!("insert frame timer: {e}"))?;
 
     let mon = state.monitor();
+    let init_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let mut data = LoopData {
         display,
         state,
         signal: signal.clone(),
     };
-    let _ = ready_tx.send(Ok((mon, signal)));
+    let _ = ready_tx.send(Ok((mon, signal, init_ms)));
 
     event_loop
         .run(None, &mut data, |data| {

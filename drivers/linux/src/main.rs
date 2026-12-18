@@ -87,6 +87,9 @@ enum Command {
         settle_ms: Option<u64>,
         #[arg(long, default_value_t = 3, value_parser = clap::value_parser!(u64).range(1..=10))]
         outcome_seconds: u64,
+        /// Emit startup, per-step, and end-of-session timing/RSS diagnostics to stderr.
+        #[arg(long)]
+        profile: bool,
         #[arg(required = true, last = true)]
         command: Vec<String>,
     },
@@ -143,6 +146,7 @@ fn main() -> Result<()> {
                         ),
                         logs,
                         headless: None,
+                        profile: false,
                     },
                 )
             })
@@ -166,6 +170,7 @@ fn main() -> Result<()> {
             screenshot_quality,
             settle_ms,
             outcome_seconds,
+            profile,
             command,
         } => {
             ensure!(
@@ -232,6 +237,7 @@ fn main() -> Result<()> {
                                 ),
                                 logs: logs()?,
                                 headless: headless_cfg,
+                                profile,
                             },
                         )
                     })

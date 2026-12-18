@@ -1,6 +1,6 @@
 use std::{
     fs,
-    os::unix::net::UnixStream,
+    io::{BufRead, BufReader},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::mpsc,
@@ -94,6 +94,8 @@ impl PrivateBus {
         fs::write(&atspi_conf, dbus_conf(&atspi_addr))
             .context("write private atspi.conf")?;
 
+        // Launch both daemons concurrently and wait via `--print-address=1`
+        // (zero polling sleep).
         let mut session_daemon = spawn_dbus(&dbus_bin, &session_conf)?;
         let mut atspi_daemon = match spawn_dbus(&dbus_bin, &atspi_conf) {
             Ok(c) => c,
@@ -103,54 +105,56 @@ impl PrivateBus {
             }
         };
 
-        if let Err(e) = wait_unix_socket(&session_sock, &mut session_daemon)
-            .and_then(|()| wait_unix_socket(&atspi_sock, &mut atspi_daemon))
+        if let Err(e) = wait_dbus_ready(&mut session_daemon)
+            .and_then(|()| wait_dbus_ready(&mut atspi_daemon))
         {
             reap(&mut atspi_daemon);
             reap(&mut session_daemon);
             return Err(e);
         }
 
-        let (bridge_stop, bridge_thread) =
-            match spawn_a11y_bus_bridge(&session_addr, &atspi_addr) {
-                Ok(pair) => pair,
-                Err(e) => {
-                    reap(&mut atspi_daemon);
-                    reap(&mut session_daemon);
-                    return Err(e);
-                }
-            };
-
-        let mut registry = match Command::new(&registryd_bin)
-            .arg("--dbus-name=org.a11y.atspi.Registry")
-            .env_remove("DISPLAY")
-            .env_remove("WAYLAND_DISPLAY")
-            .env_remove("WAYLAND_SOCKET")
-            .env("DBUS_SESSION_BUS_ADDRESS", &session_addr)
-            .env("AT_SPI_BUS_ADDRESS", &atspi_addr)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-        {
-            Ok(c) => c,
+        // Single background tokio runtime hosts `org.a11y.Bus`, launches
+        // `at-spi2-registryd`, and confirms `org.a11y.atspi.Registry` is owned.
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<Child>>(1);
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let s_addr = session_addr.clone();
+        let a_addr = atspi_addr.clone();
+        let bridge_thread = match thread::Builder::new()
+            .name("a11y-bus-bridge".into())
+            .spawn(move || {
+                run_bridge_and_registry(
+                    s_addr,
+                    a_addr,
+                    registryd_bin,
+                    ready_tx,
+                    stop_rx,
+                );
+            }) {
+            Ok(t) => t,
             Err(e) => {
-                drop(bridge_stop);
-                let _ = bridge_thread.join();
                 reap(&mut atspi_daemon);
                 reap(&mut session_daemon);
-                return Err(e).context("spawn at-spi2-registryd");
+                return Err(e).context("spawn a11y bus bridge thread");
             }
         };
 
-        if let Err(e) = wait_registry_ready(&atspi_addr, &mut registry) {
-            reap(&mut registry);
-            drop(bridge_stop);
-            let _ = bridge_thread.join();
-            reap(&mut atspi_daemon);
-            reap(&mut session_daemon);
-            return Err(e);
-        }
+        let registry = match ready_rx.recv_timeout(STARTUP_TIMEOUT) {
+            Ok(Ok(child)) => child,
+            Ok(Err(e)) => {
+                drop(stop_tx);
+                let _ = bridge_thread.join();
+                reap(&mut atspi_daemon);
+                reap(&mut session_daemon);
+                return Err(e);
+            }
+            Err(_) => {
+                drop(stop_tx);
+                let _ = bridge_thread.join();
+                reap(&mut atspi_daemon);
+                reap(&mut session_daemon);
+                bail!("private AT-SPI bus startup timeout");
+            }
+        };
 
         Ok(Self {
             session_addr,
@@ -158,7 +162,7 @@ impl PrivateBus {
             session_daemon,
             atspi_daemon,
             registry,
-            bridge_stop: Some(bridge_stop),
+            bridge_stop: Some(stop_tx),
             bridge_thread: Some(bridge_thread),
         })
     }
@@ -189,120 +193,129 @@ fn spawn_dbus(bin: &Path, conf: &Path) -> Result<Child> {
         .arg(format!("--config-file={}", conf.display()))
         .arg("--nofork")
         .arg("--nopidfile")
+        .arg("--print-address=1")
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
         .with_context(|| format!("spawn dbus-daemon ({})", conf.display()))
 }
 
-fn wait_unix_socket(sock: &Path, child: &mut Child) -> Result<()> {
-    let dl = Instant::now() + STARTUP_TIMEOUT;
-    while Instant::now() < dl {
-        if let Some(st) = child.try_wait()? {
-            bail!("dbus-daemon exited early: {st}");
+fn wait_dbus_ready(child: &mut Child) -> Result<()> {
+    let stdout = child
+        .stdout
+        .take()
+        .context("dbus-daemon stdout pipe missing")?;
+    let (tx, rx) = mpsc::sync_channel::<Result<String>>(1);
+    thread::spawn(move || {
+        let mut line = String::new();
+        let res = BufReader::new(stdout)
+            .read_line(&mut line)
+            .map(|_| line)
+            .map_err(anyhow::Error::from);
+        let _ = tx.send(res);
+    });
+    match rx.recv_timeout(STARTUP_TIMEOUT) {
+        Ok(Ok(line)) if !line.trim().is_empty() => Ok(()),
+        Ok(Ok(_)) => {
+            let st = child.try_wait().ok().flatten();
+            bail!("dbus-daemon exited early: {st:?}")
         }
-        if sock.exists() && UnixStream::connect(sock).is_ok() {
-            return Ok(());
-        }
-        thread::sleep(Duration::from_millis(5));
-    }
-    bail!("timed out waiting for {}", sock.display())
-}
-
-fn spawn_a11y_bus_bridge(
-    session_addr: &str,
-    atspi_addr: &str,
-) -> Result<(oneshot::Sender<()>, JoinHandle<()>)> {
-    let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<()>>(1);
-    let (stop_tx, stop_rx) = oneshot::channel::<()>();
-    let s_addr = session_addr.to_owned();
-    let a_addr = atspi_addr.to_owned();
-    let thread = thread::Builder::new()
-        .name("a11y-bus-bridge".into())
-        .spawn(move || {
-            let rt = match tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-            {
-                Ok(rt) => rt,
-                Err(e) => {
-                    let _ = ready_tx.send(Err(e.into()));
-                    return;
-                }
-            };
-            rt.block_on(async move {
-                let res: Result<zbus::Connection> = async {
-                    let addr: zbus::Address = s_addr.parse()?;
-                    let conn = zbus::connection::Builder::address(addr)?
-                        .name("org.a11y.Bus")?
-                        .serve_at(
-                            "/org/a11y/bus",
-                            A11yBusService { atspi_addr: a_addr },
-                        )?
-                        .serve_at("/org/a11y/bus", A11yStatusService)?
-                        .build()
-                        .await?;
-                    Ok(conn)
-                }
-                .await;
-                match res {
-                    Ok(_conn) => {
-                        let _ = ready_tx.send(Ok(()));
-                        let _ = stop_rx.await;
-                    }
-                    Err(e) => {
-                        let _ = ready_tx.send(Err(e));
-                    }
-                }
-            });
-        })
-        .context("spawn org.a11y.Bus bridge thread")?;
-
-    match ready_rx.recv_timeout(STARTUP_TIMEOUT) {
-        Ok(Ok(())) => Ok((stop_tx, thread)),
-        Ok(Err(e)) => {
-            drop(stop_tx);
-            let _ = thread.join();
-            Err(e)
-        }
-        Err(_) => {
-            drop(stop_tx);
-            bail!("org.a11y.Bus bridge startup timeout")
-        }
+        Ok(Err(e)) => Err(e).context("read dbus-daemon address"),
+        Err(_) => bail!("timed out waiting for dbus-daemon startup"),
     }
 }
 
-fn wait_registry_ready(atspi_addr: &str, registry: &mut Child) -> Result<()> {
-    let rt = tokio::runtime::Builder::new_current_thread()
+fn run_bridge_and_registry(
+    session_addr: String,
+    atspi_addr: String,
+    registryd_bin: PathBuf,
+    ready_tx: mpsc::SyncSender<Result<Child>>,
+    stop_rx: oneshot::Receiver<()>,
+) {
+    let rt = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
-        .build()?;
-    let addr: zbus::Address = atspi_addr.parse()?;
-    let dl = Instant::now() + STARTUP_TIMEOUT;
-    rt.block_on(async {
-        let conn = zbus::connection::Builder::address(addr)?.build().await?;
-        while Instant::now() < dl {
-            if let Some(st) = registry.try_wait()? {
-                bail!("at-spi2-registryd exited early: {st}");
-            }
-            let has_owner: bool = conn
-                .call_method(
-                    Some("org.freedesktop.DBus"),
-                    "/org/freedesktop/DBus",
-                    Some("org.freedesktop.DBus"),
-                    "NameHasOwner",
-                    &("org.a11y.atspi.Registry",),
-                )
-                .await?
-                .body()
-                .deserialize()?;
-            if has_owner {
-                return Ok(());
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            let _ = ready_tx.send(Err(e.into()));
+            return;
         }
-        bail!("timed out waiting for org.a11y.atspi.Registry")
-    })
+    };
+    rt.block_on(async move {
+        let init: Result<(zbus::Connection, Child)> = async {
+            let s_addr: zbus::Address = session_addr.parse()?;
+            let a_addr: zbus::Address = atspi_addr.parse()?;
+            let session_conn = zbus::connection::Builder::address(s_addr)?
+                .name("org.a11y.Bus")?
+                .serve_at(
+                    "/org/a11y/bus",
+                    A11yBusService {
+                        atspi_addr: atspi_addr.clone(),
+                    },
+                )?
+                .serve_at("/org/a11y/bus", A11yStatusService)?
+                .build()
+                .await?;
+
+            let atspi_conn =
+                zbus::connection::Builder::address(a_addr)?.build().await?;
+
+            let mut registry = Command::new(&registryd_bin)
+                .arg("--dbus-name=org.a11y.atspi.Registry")
+                .env_remove("DISPLAY")
+                .env_remove("WAYLAND_DISPLAY")
+                .env_remove("WAYLAND_SOCKET")
+                .env("DBUS_SESSION_BUS_ADDRESS", &session_addr)
+                .env("AT_SPI_BUS_ADDRESS", &atspi_addr)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .context("spawn at-spi2-registryd")?;
+
+            let dl = Instant::now() + STARTUP_TIMEOUT;
+            let mut delay = Duration::from_millis(2);
+            loop {
+                if let Some(st) = registry.try_wait()? {
+                    bail!("at-spi2-registryd exited early: {st}");
+                }
+                let has_owner: bool = atspi_conn
+                    .call_method(
+                        Some("org.freedesktop.DBus"),
+                        "/org/freedesktop/DBus",
+                        Some("org.freedesktop.DBus"),
+                        "NameHasOwner",
+                        &("org.a11y.atspi.Registry",),
+                    )
+                    .await?
+                    .body()
+                    .deserialize()?;
+                if has_owner {
+                    break;
+                }
+                if Instant::now() >= dl {
+                    reap(&mut registry);
+                    bail!("timed out waiting for org.a11y.atspi.Registry");
+                }
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(Duration::from_millis(16));
+            }
+            Ok((session_conn, registry))
+        }
+        .await;
+
+        match init {
+            Ok((_session_conn, registry)) => {
+                let _ = ready_tx.send(Ok(registry));
+                let _ = stop_rx.await;
+            }
+            Err(e) => {
+                let _ = ready_tx.send(Err(e));
+            }
+        }
+    });
 }
 
 fn find_registryd() -> Option<PathBuf> {
@@ -343,8 +356,7 @@ fn reap(child: &mut Child) {
 
 pub(crate) fn ensure_private_dir_mode(dir: &Path) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
-    let perm = fs::Permissions::from_mode(0o700);
-    fs::set_permissions(dir, perm)?;
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
     ensure!(dir.is_dir(), "runtime dir missing");
     Ok(())
 }

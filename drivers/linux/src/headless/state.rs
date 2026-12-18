@@ -4,35 +4,24 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result, bail, ensure};
-use jpeg_encoder::ColorType;
+use anyhow::{Context, Result};
 use smithay::{
-    backend::{
-        allocator::Fourcc,
-        input::{Axis, AxisSource, ButtonState, KeyState},
-        renderer::{
-            Bind, ExportMem, Offscreen, damage::OutputDamageTracker,
-            element::surface::WaylandSurfaceRenderElement,
-            pixman::PixmanRenderer, utils::on_commit_buffer_handler,
-        },
-    },
+    backend::renderer::utils::on_commit_buffer_handler,
     delegate_compositor, delegate_data_device, delegate_fractional_scale,
     delegate_output, delegate_primary_selection, delegate_seat, delegate_shm,
     delegate_viewporter, delegate_xdg_decoration, delegate_xdg_shell,
     desktop::{
         PopupKeyboardGrab, PopupKind, PopupManager, PopupPointerGrab,
-        PopupUngrabStrategy, Space, Window, WindowSurfaceType,
-        find_popup_root_surface,
-        space::{SpaceElement, render_output},
+        PopupUngrabStrategy, Space, Window, find_popup_root_surface,
+        space::SpaceElement,
     },
     input::{
         Seat, SeatHandler, SeatState,
-        keyboard::{FilterResult, KeyboardHandle, Keycode, XkbConfig},
-        pointer::{AxisFrame, ButtonEvent, Focus, MotionEvent, PointerHandle},
+        keyboard::{KeyboardHandle, XkbConfig},
+        pointer::{Focus, PointerHandle},
     },
     output::{Mode as OutputMode, Output, PhysicalProperties, Subpixel},
     reexports::{
-        pixman,
         wayland_protocols::xdg::{
             decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode as DecorationMode,
             shell::server::xdg_toplevel,
@@ -46,9 +35,7 @@ use smithay::{
             },
         },
     },
-    utils::{
-        IsAlive, Logical, Point, Rectangle, SERIAL_COUNTER, Size, Transform,
-    },
+    utils::{IsAlive, Logical, Point, Rectangle, SERIAL_COUNTER, Transform},
     wayland::{
         buffer::BufferHandler,
         compositor::{
@@ -81,15 +68,8 @@ use smithay::{
     },
 };
 
-use crate::{
-    compositor::Monitor,
-    input::{
-        ALTGR_KEYCODE, MAX_EXTRA_CHARS, ascii_to_evdev, build_xkb_keymap,
-        extra_slot_to_evdev,
-    },
-    model::{Key, MouseButton, WindowInfo},
-    screenshot::{ScreenshotBlob, encode_jpeg, frame_hash},
-};
+use super::render::{CaptureResult, PixmanCapture};
+use crate::{compositor::Monitor, model::WindowInfo};
 
 #[derive(Default)]
 pub(crate) struct ClientState {
@@ -119,26 +99,20 @@ pub(crate) struct HeadlessState {
     _viewporter_state: ViewporterState,
     _fractional_scale_manager_state: FractionalScaleManagerState,
     _seat: Seat<Self>,
-    pointer: PointerHandle<Self>,
-    keyboard: KeyboardHandle<Self>,
+    pub(crate) pointer: PointerHandle<Self>,
+    pub(crate) keyboard: KeyboardHandle<Self>,
     output: Output,
-    space: Space<Window>,
+    pub(crate) space: Space<Window>,
     pending_windows: Vec<Window>,
     popups: PopupManager,
-    renderer: PixmanRenderer,
-    offscreen: Option<pixman::Image<'static, 'static>>,
-    damage_tracker: OutputDamageTracker,
+    capture: PixmanCapture,
     window_ids: HashMap<ObjectId, String>,
     next_window_id: u64,
-    focused_surface: Option<WlSurface>,
-    pointer_loc: Point<f64, Logical>,
-    extra_chars: Vec<char>,
+    pub(crate) focused_surface: Option<WlSurface>,
+    pub(crate) pointer_loc: Point<f64, Logical>,
+    pub(crate) extra_chars: Vec<char>,
     epoch: Instant,
-    monitor: Monitor,
-    screenshots_enabled: bool,
-    screenshot_quality: u8,
-    last_shot_hash: Option<u64>,
-    last_shot_blob: Option<ScreenshotBlob>,
+    pub(crate) monitor: Monitor,
     visual: Arc<(Mutex<VisualState>, Condvar)>,
 }
 
@@ -195,9 +169,13 @@ impl HeadlessState {
         let mut space = Space::default();
         space.map_output(&output, (0, 0));
 
-        let renderer = PixmanRenderer::new()
-            .map_err(|e| anyhow::anyhow!("PixmanRenderer::new failed: {e}"))?;
-        let damage_tracker = OutputDamageTracker::from_output(&output);
+        let capture = PixmanCapture::new(
+            &output,
+            width,
+            height,
+            screenshots_enabled,
+            screenshot_quality,
+        )?;
 
         let monitor = Monitor {
             x: 0,
@@ -227,9 +205,7 @@ impl HeadlessState {
             space,
             pending_windows: Vec::new(),
             popups: PopupManager::default(),
-            renderer,
-            offscreen: None,
-            damage_tracker,
+            capture,
             window_ids: HashMap::new(),
             next_window_id: 0,
             focused_surface: None,
@@ -237,18 +213,18 @@ impl HeadlessState {
             extra_chars: Vec::new(),
             epoch: Instant::now(),
             monitor,
-            screenshots_enabled,
-            screenshot_quality,
-            last_shot_hash: None,
-            last_shot_blob: None,
             visual,
         };
         this.upload_keymap(&[])?;
         Ok(this)
     }
 
-    fn ts(&self) -> u32 {
+    pub(crate) fn ts(&self) -> u32 {
         self.epoch.elapsed().as_millis() as u32
+    }
+
+    fn current_visual_seq(&self) -> u64 {
+        self.visual.0.lock().unwrap_or_else(|e| e.into_inner()).seq
     }
 
     fn notify_visual(&self) {
@@ -272,6 +248,12 @@ impl HeadlessState {
 
     pub(crate) fn monitor(&self) -> Monitor {
         self.monitor
+    }
+
+    pub(crate) fn capture_screenshot(&mut self) -> Result<CaptureResult> {
+        self.prune_dead();
+        let seq = self.current_visual_seq();
+        self.capture.capture(&self.output, &self.space, seq)
     }
 
     pub(crate) fn refresh_and_windows(&mut self) -> Vec<WindowInfo> {
@@ -305,6 +287,11 @@ impl HeadlessState {
             });
             let loc = self.space.element_location(w).unwrap_or_default();
             let geom = w.geometry();
+            let bbox = w.bbox();
+            // Report the surface origin (`loc - geom.loc`) and full surface
+            // extent (`bbox.size`) so AT-SPI2 surface-relative `windowBounds`
+            // (including GTK3/4 CSD margins) map 1:1 to output pointer coords.
+            let render_loc = loc - geom.loc;
             let focused = self.focused_surface.as_ref() == Some(surf);
             out.push(WindowInfo {
                 id: id.clone(),
@@ -312,7 +299,7 @@ impl HeadlessState {
                 title,
                 mapped: true,
                 focused,
-                bounds: [loc.x, loc.y, geom.size.w, geom.size.h],
+                bounds: [render_loc.x, render_loc.y, bbox.size.w, bbox.size.h],
             });
         }
         out
@@ -342,14 +329,13 @@ impl HeadlessState {
         true
     }
 
-    fn activate_window(&mut self, win: &Window) {
+    pub(crate) fn activate_window(&mut self, win: &Window) {
         let Some(toplevel) = win.toplevel() else {
             return;
         };
         let target_surf = toplevel.wl_surface().clone();
         self.space.raise_element(win, true);
 
-        // Update Activated xdg_toplevel state across all mapped windows.
         let windows: Vec<Window> = self.space.elements().cloned().collect();
         for w in &windows {
             if let Some(tl) = w.toplevel() {
@@ -412,355 +398,6 @@ impl HeadlessState {
         self.restore_focus();
     }
 
-    fn surface_under(
-        &self,
-        point: Point<f64, Logical>,
-    ) -> Option<(WlSurface, Point<f64, Logical>)> {
-        // Check popups first (topmost window's popups first).
-        for win in self.space.elements().rev() {
-            let Some(toplevel) = win.toplevel() else {
-                continue;
-            };
-            let Some(win_loc) = self.space.element_location(win) else {
-                continue;
-            };
-            let popups: Vec<_> =
-                PopupManager::popups_for_surface(toplevel.wl_surface())
-                    .collect();
-            for (popup, popup_offset) in popups.into_iter().rev() {
-                let geom = popup.geometry();
-                let origin = win_loc + popup_offset - geom.loc;
-                let rect = Rectangle::new(win_loc + popup_offset, geom.size);
-                if rect.to_f64().contains(point) {
-                    let rel = point - origin.to_f64();
-                    if let Some((surf, sub_loc)) =
-                        smithay::desktop::utils::under_from_surface_tree(
-                            popup.wl_surface(),
-                            rel,
-                            (0, 0),
-                            WindowSurfaceType::ALL,
-                        )
-                    {
-                        return Some((surf, (origin + sub_loc).to_f64()));
-                    }
-                    return Some((popup.wl_surface().clone(), origin.to_f64()));
-                }
-            }
-        }
-        // Then check regular windows + subsurfaces in Space.
-        let (win, win_loc) = self.space.element_under(point)?;
-        let rel = point - win_loc.to_f64();
-        let (surf, sub_loc) = win.surface_under(rel, WindowSurfaceType::ALL)?;
-        Some((surf, (win_loc + sub_loc).to_f64()))
-    }
-
-    fn move_pointer(&mut self, x: i64, y: i64) -> Result<()> {
-        let (w, h) = (
-            i64::from(self.monitor.width),
-            i64::from(self.monitor.height),
-        );
-        ensure!(
-            w > 0 && h > 0 && x >= 0 && y >= 0 && x < w && y < h,
-            "coords out of bounds"
-        );
-        let loc: Point<f64, Logical> = (x as f64, y as f64).into();
-        self.pointer_loc = loc;
-        let under = self.surface_under(loc);
-        let serial = SERIAL_COUNTER.next_serial();
-        let time = self.ts();
-        let ptr = self.pointer.clone();
-        ptr.motion(
-            self,
-            under,
-            &MotionEvent {
-                location: loc,
-                serial,
-                time,
-            },
-        );
-        ptr.frame(self);
-        Ok(())
-    }
-
-    pub(crate) fn hover(&mut self, x: i64, y: i64) -> Result<()> {
-        self.move_pointer(x, y)
-    }
-
-    pub(crate) fn click(
-        &mut self,
-        x: i64,
-        y: i64,
-        btn: MouseButton,
-        dbl: bool,
-    ) -> Result<()> {
-        self.move_pointer(x, y)?;
-        let code = btn as u32;
-        let count = if dbl { 2 } else { 1 };
-        let ptr = self.pointer.clone();
-        for i in 0..count {
-            if i > 0 {
-                let _ = self.display_handle.flush_clients();
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            // If clicking a non-focused toplevel (and no active popup grab), focus it.
-            if !ptr.is_grabbed()
-                && let Some((win, _)) =
-                    self.space.element_under(self.pointer_loc)
-            {
-                let win = win.clone();
-                if win.toplevel().map(|t| t.wl_surface())
-                    != self.focused_surface.as_ref()
-                {
-                    self.activate_window(&win);
-                }
-            }
-            let serial_down = SERIAL_COUNTER.next_serial();
-            ptr.button(
-                self,
-                &ButtonEvent {
-                    serial: serial_down,
-                    time: self.ts(),
-                    button: code,
-                    state: ButtonState::Pressed,
-                },
-            );
-            ptr.frame(self);
-            let serial_up = SERIAL_COUNTER.next_serial();
-            ptr.button(
-                self,
-                &ButtonEvent {
-                    serial: serial_up,
-                    time: self.ts(),
-                    button: code,
-                    state: ButtonState::Released,
-                },
-            );
-            ptr.frame(self);
-        }
-        Ok(())
-    }
-
-    pub(crate) fn scroll(
-        &mut self,
-        x: i64,
-        y: i64,
-        dx: f64,
-        dy: f64,
-    ) -> Result<()> {
-        self.move_pointer(x, y)?;
-        let steps = |d: f64| -> i32 {
-            let s = (d / 15.0).round() as i32;
-            if s != 0 {
-                s
-            } else if d > 0.0 {
-                1
-            } else {
-                -1
-            }
-        };
-        let mut frame = AxisFrame::new(self.ts()).source(AxisSource::Wheel);
-        if dy.abs() > f64::EPSILON {
-            frame = frame
-                .value(Axis::Vertical, dy)
-                .v120(Axis::Vertical, steps(dy) * 120);
-        }
-        if dx.abs() > f64::EPSILON {
-            frame = frame
-                .value(Axis::Horizontal, dx)
-                .v120(Axis::Horizontal, steps(dx) * 120);
-        }
-        let ptr = self.pointer.clone();
-        ptr.axis(self, frame);
-        ptr.frame(self);
-        Ok(())
-    }
-
-    fn upload_keymap(&mut self, extra: &[char]) -> Result<()> {
-        let km = build_xkb_keymap(extra);
-        let kbd = self.keyboard.clone();
-        kbd.set_keymap_from_string(self, km)
-            .map_err(|e| anyhow::anyhow!("set_keymap_from_string: {e:?}"))?;
-        self.extra_chars = extra.to_vec();
-        Ok(())
-    }
-
-    fn send_key(&mut self, evdev: u32, pressed: bool) {
-        let state = if pressed {
-            KeyState::Pressed
-        } else {
-            KeyState::Released
-        };
-        let serial = SERIAL_COUNTER.next_serial();
-        let time = self.ts();
-        let kbd = self.keyboard.clone();
-        kbd.input::<(), _>(
-            self,
-            Keycode::new(evdev + 8),
-            state,
-            serial,
-            time,
-            |_, _, _| FilterResult::Forward,
-        );
-    }
-
-    fn emit_chord(&mut self, keys: &[Key]) {
-        for &k in keys {
-            self.send_key(u32::from(k.code()), true);
-        }
-        for &k in keys.iter().rev() {
-            self.send_key(u32::from(k.code()), false);
-        }
-    }
-
-    fn encode_text(&mut self, text: &str) -> Result<Vec<(u32, bool, bool)>> {
-        let mut extra = Vec::new();
-        for c in text.chars() {
-            if !c.is_ascii() {
-                ensure!(!c.is_control(), "unsupported control char");
-                if !extra.contains(&c) {
-                    ensure!(
-                        extra.len() < MAX_EXTRA_CHARS,
-                        "too many distinct non-ASCII chars"
-                    );
-                    extra.push(c);
-                }
-            }
-        }
-        if !extra.is_empty() && extra != self.extra_chars {
-            self.upload_keymap(&extra)?;
-        }
-        let mut seq = Vec::with_capacity(text.len());
-        for c in text.chars() {
-            if c.is_ascii() {
-                let (code, shift) = ascii_to_evdev(c as u8)?;
-                seq.push((code, shift, false));
-            } else {
-                let idx = extra.iter().position(|&x| x == c).unwrap();
-                let (code, shift) = extra_slot_to_evdev(idx)?;
-                seq.push((code, shift, true));
-            }
-        }
-        Ok(seq)
-    }
-
-    fn emit_seq(&mut self, seq: &[(u32, bool, bool)]) {
-        let (mut shifted, mut altgr) = (false, false);
-        for &(c, need_shift, need_altgr) in seq {
-            if need_altgr != altgr {
-                self.send_key(ALTGR_KEYCODE, need_altgr);
-                altgr = need_altgr;
-            }
-            if need_shift != shifted {
-                self.send_key(42, need_shift);
-                shifted = need_shift;
-            }
-            self.send_key(c, true);
-            self.send_key(c, false);
-        }
-        if shifted {
-            self.send_key(42, false);
-        }
-        if altgr {
-            self.send_key(ALTGR_KEYCODE, false);
-        }
-    }
-
-    pub(crate) fn press_chord(&mut self, keys: &[Key]) -> Result<()> {
-        self.emit_chord(keys);
-        Ok(())
-    }
-
-    pub(crate) fn type_text(&mut self, text: &str) -> Result<()> {
-        let seq = self.encode_text(text)?;
-        self.emit_seq(&seq);
-        Ok(())
-    }
-
-    pub(crate) fn replace_text(&mut self, text: &str) -> Result<()> {
-        let seq = self.encode_text(text)?;
-        self.emit_chord(&[Key::Ctrl, Key::A]);
-        if seq.is_empty() {
-            self.emit_chord(&[Key::Backspace]);
-        } else {
-            self.emit_seq(&seq);
-        }
-        Ok(())
-    }
-
-    pub(crate) fn capture_screenshot(
-        &mut self,
-    ) -> Result<Option<ScreenshotBlob>> {
-        if !self.screenshots_enabled {
-            return Ok(None);
-        }
-        self.prune_dead();
-        let w = self.monitor.width as u32;
-        let h = self.monitor.height as u32;
-        let size: Size<i32, _> =
-            (self.monitor.width, self.monitor.height).into();
-        if self.offscreen.is_none() {
-            let img = self
-                .renderer
-                .create_buffer(Fourcc::Abgr8888, size)
-                .map_err(|e| anyhow::anyhow!("pixman create_buffer: {e}"))?;
-            self.offscreen = Some(img);
-        }
-        let img = self.offscreen.as_mut().unwrap();
-        let mut fb = self
-            .renderer
-            .bind(img)
-            .map_err(|e| anyhow::anyhow!("pixman bind: {e}"))?;
-        let empty: [WaylandSurfaceRenderElement<PixmanRenderer>; 0] = [];
-        render_output(
-            &self.output,
-            &mut self.renderer,
-            &mut fb,
-            1.0,
-            0,
-            [&self.space],
-            &empty,
-            &mut self.damage_tracker,
-            [0.12, 0.12, 0.12, 1.0],
-        )
-        .map_err(|e| anyhow::anyhow!("pixman render_output: {e}"))?;
-
-        let region = Rectangle::from_size(size);
-        let mapping = self
-            .renderer
-            .copy_framebuffer(&fb, region, Fourcc::Abgr8888)
-            .map_err(|e| anyhow::anyhow!("pixman copy_framebuffer: {e}"))?;
-        let raw = self
-            .renderer
-            .map_texture(&mapping)
-            .map_err(|e| anyhow::anyhow!("pixman map_texture: {e}"))?;
-
-        let expected = (w as usize) * (h as usize) * 4;
-        if raw.len() < expected {
-            bail!(
-                "short pixman framebuffer: got {} bytes, expected {}",
-                raw.len(),
-                expected
-            );
-        }
-        let pixels = &raw[..expected];
-        let hash = frame_hash(pixels, w, h);
-        if self.last_shot_hash == Some(hash)
-            && let Some(cached) = &self.last_shot_blob
-        {
-            return Ok(Some(cached.clone()));
-        }
-        let blob = encode_jpeg(
-            pixels,
-            w,
-            h,
-            ColorType::Rgba,
-            self.screenshot_quality,
-        )?;
-        self.last_shot_hash = Some(hash);
-        self.last_shot_blob = Some(blob.clone());
-        Ok(Some(blob))
-    }
-
     fn initial_toplevel_configure(&self, toplevel: &ToplevelSurface) {
         let is_primary = toplevel.parent().is_none()
             && self.space.elements().next().is_none();
@@ -783,10 +420,12 @@ impl HeadlessState {
         let is_primary = win.toplevel().is_some_and(|t| t.parent().is_none())
             && self.space.elements().next().is_none();
         if is_primary {
-            return (0, 0).into();
+            return (geom.loc.x.max(0), geom.loc.y.max(0)).into();
         }
-        let x = ((self.monitor.width - geom.size.w) / 2).max(0);
-        let y = ((self.monitor.height - geom.size.h) / 2).max(0);
+        // Keep `loc - geom.loc >= (0, 0)` so CSD shadow margins stay on-screen.
+        let x = ((self.monitor.width - geom.size.w) / 2).max(geom.loc.x.max(0));
+        let y =
+            ((self.monitor.height - geom.size.h) / 2).max(geom.loc.y.max(0));
         (x, y).into()
     }
 }
@@ -852,7 +491,6 @@ impl CompositorHandler for HeadlessState {
                     return;
                 }
 
-                // Update mapped window or promote pending window once it has a buffer.
                 let mapped_win = self
                     .space
                     .elements()
@@ -866,14 +504,11 @@ impl CompositorHandler for HeadlessState {
                         self.space.unmap_elem(&win);
                         self.pending_windows.push(win);
                         self.restore_focus();
-                    } else {
-                        win.send_frame(
-                            &self.output,
-                            self.epoch.elapsed(),
-                            Some(Duration::ZERO),
-                            |_, _| Some(self.output.clone()),
-                        );
                     }
+                    // Frame callbacks are paced by the 60 Hz timer in `mod.rs`
+                    // rather than fired immediately on commit, preventing CSS
+                    // animations (GTK/Qt/Electron) from spinning at 600+ FPS
+                    // and starving the toolkit's D-Bus/AT-SPI event loop.
                 } else if let Some(idx) =
                     self.pending_windows.iter().position(|w| {
                         w.toplevel().is_some_and(|t| t.wl_surface() == surface)
@@ -934,8 +569,8 @@ impl XdgShellHandler for HeadlessState {
         self.next_window_id += 1;
         let id = self.next_window_id.to_string();
         self.window_ids.insert(surface.wl_surface().id(), id);
-        let win = Window::new_wayland_window(surface);
-        self.pending_windows.push(win);
+        self.pending_windows
+            .push(Window::new_wayland_window(surface));
     }
 
     fn new_popup(
