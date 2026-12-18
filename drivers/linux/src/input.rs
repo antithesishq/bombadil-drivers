@@ -118,9 +118,13 @@ impl WaylandInput {
         let km = build_xkb_keymap(extra);
         let mut f = create_memfd("bombadil-keymap")?;
         f.write_all(km.as_bytes())?;
+        f.write_all(&[0])?;
         f.seek(SeekFrom::Start(0))?;
-        self.kbd
-            .keymap(KeymapFormat::XkbV1 as u32, f.as_fd(), km.len() as u32);
+        self.kbd.keymap(
+            KeymapFormat::XkbV1 as u32,
+            f.as_fd(),
+            (km.len() + 1) as u32,
+        );
         self.sync()?;
         self.extra_chars = extra.to_vec();
         Ok(())
@@ -195,9 +199,6 @@ impl WaylandInput {
                 }
             }
         }
-        if !extra.is_empty() && extra != self.extra_chars {
-            self.upload_keymap(&extra)?;
-        }
         let mut seq = Vec::with_capacity(text.len());
         for c in text.chars() {
             if c.is_ascii() {
@@ -208,6 +209,9 @@ impl WaylandInput {
                 let (code, shift) = extra_slot_to_evdev(idx)?;
                 seq.push((code, shift, true));
             }
+        }
+        if !extra.is_empty() && extra != self.extra_chars {
+            self.upload_keymap(&extra)?;
         }
         Ok(seq)
     }

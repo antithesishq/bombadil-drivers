@@ -22,7 +22,7 @@ use crate::{
 };
 
 impl HeadlessState {
-    fn surface_under(
+    pub(crate) fn surface_under(
         &self,
         point: Point<f64, Logical>,
     ) -> Option<(WlSurface, Point<f64, Logical>)> {
@@ -35,6 +35,17 @@ impl HeadlessState {
         Some((surf, (render_loc + sub_loc).to_f64()))
     }
 
+    fn activate_window_under_pointer(&mut self) {
+        if let Some((win, _)) = self.space.element_under(self.pointer_loc) {
+            let win = win.clone();
+            if win.toplevel().map(|t| t.wl_surface())
+                != self.focused_surface.as_ref()
+            {
+                self.activate_window(&win);
+            }
+        }
+    }
+
     fn move_pointer(&mut self, x: i64, y: i64) -> Result<()> {
         let (w, h) = (
             i64::from(self.monitor.width),
@@ -44,6 +55,7 @@ impl HeadlessState {
             w > 0 && h > 0 && x >= 0 && y >= 0 && x < w && y < h,
             "coords out of bounds"
         );
+        self.sync_popup_grabs();
         let loc: Point<f64, Logical> = (x as f64, y as f64).into();
         self.pointer_loc = loc;
         let under = self.surface_under(loc);
@@ -83,16 +95,9 @@ impl HeadlessState {
                 let _ = self.display_handle.flush_clients();
                 std::thread::sleep(Duration::from_millis(5));
             }
-            if !ptr.is_grabbed()
-                && let Some((win, _)) =
-                    self.space.element_under(self.pointer_loc)
-            {
-                let win = win.clone();
-                if win.toplevel().map(|t| t.wl_surface())
-                    != self.focused_surface.as_ref()
-                {
-                    self.activate_window(&win);
-                }
+            let was_grabbed = ptr.is_grabbed();
+            if !was_grabbed {
+                self.activate_window_under_pointer();
             }
             let serial_down = SERIAL_COUNTER.next_serial();
             ptr.button(
@@ -105,6 +110,10 @@ impl HeadlessState {
                 },
             );
             ptr.frame(self);
+            if was_grabbed && !ptr.is_grabbed() {
+                self.on_pointer_grab_released();
+                self.activate_window_under_pointer();
+            }
             let serial_up = SERIAL_COUNTER.next_serial();
             ptr.button(
                 self,
@@ -128,8 +137,10 @@ impl HeadlessState {
         dy: f64,
     ) -> Result<()> {
         self.move_pointer(x, y)?;
+        const MIN_STEPS: f64 = (i32::MIN / 120) as f64;
+        const MAX_STEPS: f64 = (i32::MAX / 120) as f64;
         let steps = |d: f64| -> i32 {
-            let s = (d / 15.0).round() as i32;
+            let s = (d / 15.0).round().clamp(MIN_STEPS, MAX_STEPS) as i32;
             if s != 0 {
                 s
             } else if d > 0.0 {
@@ -206,9 +217,6 @@ impl HeadlessState {
                 }
             }
         }
-        if !extra.is_empty() && extra != self.extra_chars {
-            self.upload_keymap(&extra)?;
-        }
         let mut seq = Vec::with_capacity(text.len());
         for c in text.chars() {
             if c.is_ascii() {
@@ -219,6 +227,9 @@ impl HeadlessState {
                 let (code, shift) = extra_slot_to_evdev(idx)?;
                 seq.push((code, shift, true));
             }
+        }
+        if !extra.is_empty() && extra != self.extra_chars {
+            self.upload_keymap(&extra)?;
         }
         Ok(seq)
     }

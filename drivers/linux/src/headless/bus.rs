@@ -1,6 +1,7 @@
 use std::{
     fs,
     io::{BufRead, BufReader},
+    os::unix::process::CommandExt,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::mpsc,
@@ -12,7 +13,7 @@ use anyhow::{Context, Result, bail, ensure};
 use tokio::sync::oneshot;
 use zbus::interface;
 
-const STARTUP_TIMEOUT: Duration = Duration::from_secs(3);
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// Minimal isolated D-Bus daemon config: no host service activation, local user only.
 fn dbus_conf(addr: &str) -> String {
@@ -142,16 +143,16 @@ impl PrivateBus {
             Ok(Ok(child)) => child,
             Ok(Err(e)) => {
                 drop(stop_tx);
-                let _ = bridge_thread.join();
                 reap(&mut atspi_daemon);
                 reap(&mut session_daemon);
+                let _ = bridge_thread.join();
                 return Err(e);
             }
             Err(_) => {
                 drop(stop_tx);
-                let _ = bridge_thread.join();
                 reap(&mut atspi_daemon);
                 reap(&mut session_daemon);
+                let _ = bridge_thread.join();
                 bail!("private AT-SPI bus startup timeout");
             }
         };
@@ -179,25 +180,59 @@ impl PrivateBus {
 impl Drop for PrivateBus {
     fn drop(&mut self) {
         let _ = self.bridge_stop.take();
-        if let Some(t) = self.bridge_thread.take() {
-            let _ = t.join();
-        }
         reap(&mut self.registry);
         reap(&mut self.atspi_daemon);
         reap(&mut self.session_daemon);
+        if let Some(t) = self.bridge_thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+struct ChildGuard(Option<Child>);
+
+impl ChildGuard {
+    fn into_inner(mut self) -> Option<Child> {
+        self.0.take()
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut c) = self.0.take() {
+            reap(&mut c);
+        }
+    }
+}
+
+fn install_pdeathsig(cmd: &mut Command) {
+    // SAFETY: `getpid` is always safe; `prctl` and `getppid` are
+    // async-signal-safe syscalls safe to invoke in `pre_exec`.
+    let parent_pid = unsafe { libc::getpid() };
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if libc::getppid() != parent_pid {
+                libc::_exit(1);
+            }
+            Ok(())
+        });
     }
 }
 
 fn spawn_dbus(bin: &Path, conf: &Path) -> Result<Child> {
-    Command::new(bin)
-        .arg(format!("--config-file={}", conf.display()))
+    let mut cmd = Command::new(bin);
+    cmd.arg(format!("--config-file={}", conf.display()))
         .arg("--nofork")
         .arg("--nopidfile")
         .arg("--print-address=1")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
+        .stderr(Stdio::null());
+    install_pdeathsig(&mut cmd);
+    cmd.spawn()
         .with_context(|| format!("spawn dbus-daemon ({})", conf.display()))
 }
 
@@ -244,7 +279,8 @@ fn run_bridge_and_registry(
         }
     };
     rt.block_on(async move {
-        let init: Result<(zbus::Connection, Child)> = async {
+        let mut stop_rx = stop_rx;
+        let init_fut = async {
             let s_addr: zbus::Address = session_addr.parse()?;
             let a_addr: zbus::Address = atspi_addr.parse()?;
             let session_conn = zbus::connection::Builder::address(s_addr)?
@@ -262,8 +298,8 @@ fn run_bridge_and_registry(
             let atspi_conn =
                 zbus::connection::Builder::address(a_addr)?.build().await?;
 
-            let mut registry = Command::new(&registryd_bin)
-                .arg("--dbus-name=org.a11y.atspi.Registry")
+            let mut cmd = Command::new(&registryd_bin);
+            cmd.arg("--dbus-name=org.a11y.atspi.Registry")
                 .env_remove("DISPLAY")
                 .env_remove("WAYLAND_DISPLAY")
                 .env_remove("WAYLAND_SOCKET")
@@ -271,14 +307,16 @@ fn run_bridge_and_registry(
                 .env("AT_SPI_BUS_ADDRESS", &atspi_addr)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .context("spawn at-spi2-registryd")?;
+                .stderr(Stdio::null());
+            install_pdeathsig(&mut cmd);
+            let mut registry = ChildGuard(Some(
+                cmd.spawn().context("spawn at-spi2-registryd")?,
+            ));
 
             let dl = Instant::now() + STARTUP_TIMEOUT;
             let mut delay = Duration::from_millis(2);
             loop {
-                if let Some(st) = registry.try_wait()? {
+                if let Some(st) = registry.0.as_mut().unwrap().try_wait()? {
                     bail!("at-spi2-registryd exited early: {st}");
                 }
                 let has_owner: bool = atspi_conn
@@ -296,20 +334,30 @@ fn run_bridge_and_registry(
                     break;
                 }
                 if Instant::now() >= dl {
-                    reap(&mut registry);
                     bail!("timed out waiting for org.a11y.atspi.Registry");
                 }
                 tokio::time::sleep(delay).await;
                 delay = (delay * 2).min(Duration::from_millis(16));
             }
-            Ok((session_conn, registry))
-        }
-        .await;
+            let child =
+                registry.into_inner().context("at-spi2-registryd missing")?;
+            Ok((session_conn, child))
+        };
+
+        let init: Result<(zbus::Connection, Child)> = tokio::select! {
+            _ = &mut stop_rx => return,
+            res = init_fut => res,
+        };
 
         match init {
             Ok((_session_conn, registry)) => {
-                let _ = ready_tx.send(Ok(registry));
-                let _ = stop_rx.await;
+                if let Err(mpsc::SendError(Ok(mut child))) =
+                    ready_tx.send(Ok(registry))
+                {
+                    reap(&mut child);
+                    return;
+                }
+                let _ = (&mut stop_rx).await;
             }
             Err(e) => {
                 let _ = ready_tx.send(Err(e));
