@@ -18,11 +18,11 @@ use super::{
         ALTGR_KEYCODE, MAX_EXTRA_CHARS, ascii_to_evdev, build_xkb_keymap,
         extra_slot_to_evdev,
     },
-    state::HeadlessState,
+    state::State,
 };
 use crate::model::{Key, MouseButton};
 
-impl HeadlessState {
+impl State {
     pub(crate) fn surface_under(
         &self,
         point: Point<f64, Logical>,
@@ -48,10 +48,8 @@ impl HeadlessState {
     }
 
     fn move_pointer(&mut self, x: i64, y: i64) -> Result<()> {
-        let (w, h) = (
-            i64::from(self.monitor.width),
-            i64::from(self.monitor.height),
-        );
+        let (w, h) =
+            (i64::from(self.output_size.0), i64::from(self.output_size.1));
         ensure!(
             w > 0 && h > 0 && x >= 0 && y >= 0 && x < w && y < h,
             "coords out of bounds"

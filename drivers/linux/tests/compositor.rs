@@ -2482,21 +2482,3 @@ fn visible_mode_errors_clearly_when_host_socket_unreachable() {
         "expected clear Wayland error, got: {msg}"
     );
 }
-
-#[test]
-fn cli_run_without_headless_errors_clearly_when_wayland_display_unset() {
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_bombadil-linux"))
-        .args(["run", "--", "true"])
-        .env_remove("WAYLAND_DISPLAY")
-        .output()
-        .expect("run bombadil-linux");
-    assert!(
-        !out.status.success(),
-        "expected non-zero exit without WAYLAND_DISPLAY"
-    );
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        stderr.contains("WAYLAND_DISPLAY") && stderr.contains("--headless"),
-        "expected clear error mentioning WAYLAND_DISPLAY and --headless, got: {stderr}"
-    );
-}

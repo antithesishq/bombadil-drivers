@@ -1,9 +1,11 @@
-pub mod bus;
+mod bus;
 mod input;
 mod keymap;
 mod preview;
 mod render;
+mod shell;
 mod state;
+mod windows;
 
 use std::{
     env, fs,
@@ -19,7 +21,6 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use serde::Deserialize;
 use smithay::reexports::{
     calloop::{
         EventLoop, Interest, LoopSignal, Mode, PostAction,
@@ -35,7 +36,7 @@ use self::{
     bus::{PrivateBus, ensure_private_dir_mode},
     preview::PreviewWindow,
     render::CaptureResult,
-    state::{ClientState, HeadlessState, VisualState},
+    state::{ClientState, State, VisualState},
 };
 use crate::{
     model::{Key, MouseButton, WindowInfo},
@@ -46,16 +47,6 @@ pub const DEFAULT_WIDTH: u32 = 1280;
 pub const DEFAULT_HEIGHT: u32 = 720;
 const WAYLAND_SOCKET_NAME: &str = "wayland-0";
 const CMD_TIMEOUT: Duration = Duration::from_secs(10);
-
-#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
-pub struct Monitor {
-    pub x: i32,
-    pub y: i32,
-    pub scale: f64,
-    pub transform: i32,
-    pub width: i32,
-    pub height: i32,
-}
 
 #[derive(Clone, Debug)]
 pub struct CompositorConfig {
@@ -148,8 +139,7 @@ struct RpcChannel {
 pub struct Compositor {
     runtime_dir: TempDir,
     socket_name: String,
-    monitor: Monitor,
-    headless: bool,
+    size: (u32, u32),
     screenshots_enabled: bool,
     isolate_xdg: bool,
     timings: CompositorStartupTimings,
@@ -162,8 +152,8 @@ pub struct Compositor {
 }
 
 struct LoopData {
-    display: Display<HeadlessState>,
-    state: HeadlessState,
+    display: Display<State>,
+    state: State,
     preview: Option<PreviewWindow>,
     signal: LoopSignal,
     reply_tx: mpsc::Sender<(u64, Reply)>,
@@ -198,6 +188,18 @@ fn create_runtime_dir() -> Result<TempDir> {
 }
 
 impl Compositor {
+    /// Verifies that a host Wayland display is advertised in the environment
+    /// when opening a visible preview window.
+    pub fn require_host_display() -> Result<()> {
+        let has_display =
+            env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+        ensure!(
+            has_display,
+            "no Wayland display available (WAYLAND_DISPLAY is unset); pass --headless to run without a visible window"
+        );
+        Ok(())
+    }
+
     pub fn start(cfg: CompositorConfig) -> Result<Self> {
         ensure!(
             (64..=7680).contains(&cfg.width)
@@ -207,15 +209,10 @@ impl Compositor {
             cfg.height
         );
 
-        // Fail fast with a clear message before spawning private daemons if a
-        // visible preview window was requested without a host Wayland display.
+        // Fail fast before spawning private daemons if a visible window was
+        // requested without a host Wayland display.
         if !cfg.headless && cfg.host_wayland_socket.is_none() {
-            let has_display =
-                env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
-            ensure!(
-                has_display,
-                "no Wayland display available (WAYLAND_DISPLAY is unset); pass --headless to run without a visible window"
-            );
+            Self::require_host_display()?;
         }
 
         let runtime_dir = create_runtime_dir()?;
@@ -241,8 +238,9 @@ impl Compositor {
         let (tx, rx) = channel::channel::<(u64, Cmd)>();
         let (reply_tx, reply_rx) = mpsc::channel::<(u64, Reply)>();
         let (ready_tx, ready_rx) =
-            mpsc::sync_channel::<Result<(Monitor, LoopSignal, f64)>>(1);
+            mpsc::sync_channel::<Result<(LoopSignal, f64)>>(1);
         let vis_bg = visual.clone();
+        let size = (cfg.width, cfg.height);
         let loop_cfg = LoopConfig {
             socket_path,
             width: cfg.width,
@@ -289,9 +287,9 @@ impl Compositor {
         };
         let private_bus_ms = t_bus.elapsed().as_secs_f64() * 1000.0;
 
-        let (monitor, loop_signal, compositor_ms) =
+        let (loop_signal, compositor_ms) =
             match ready_rx.recv_timeout(CMD_TIMEOUT) {
-                Ok(Ok(triple)) => triple,
+                Ok(Ok(pair)) => pair,
                 Ok(Err(e)) => {
                     drop(tx);
                     drop(reply_rx);
@@ -309,8 +307,7 @@ impl Compositor {
         Ok(Self {
             runtime_dir,
             socket_name: WAYLAND_SOCKET_NAME.into(),
-            monitor,
-            headless: cfg.headless,
+            size,
             screenshots_enabled: cfg.screenshots,
             isolate_xdg: cfg.isolate_xdg,
             timings: CompositorStartupTimings {
@@ -330,16 +327,8 @@ impl Compositor {
         })
     }
 
-    pub fn is_headless(&self) -> bool {
-        self.headless
-    }
-
     pub fn runtime_dir(&self) -> &Path {
         self.runtime_dir.path()
-    }
-
-    pub fn wayland_display(&self) -> &str {
-        &self.socket_name
     }
 
     pub fn socket_path(&self) -> PathBuf {
@@ -354,8 +343,8 @@ impl Compositor {
         self.bus.as_ref().map(PrivateBus::session_address)
     }
 
-    pub fn monitor(&self) -> Monitor {
-        self.monitor
+    pub fn size(&self) -> (u32, u32) {
+        self.size
     }
 
     pub fn startup_timings(&self) -> CompositorStartupTimings {
@@ -576,80 +565,44 @@ impl Drop for Compositor {
     }
 }
 
-fn run_compositor_loop(
+fn init_compositor_loop(
     cfg: LoopConfig,
     rx: channel::Channel<(u64, Cmd)>,
     reply_tx: mpsc::Sender<(u64, Reply)>,
     visual: Arc<(Mutex<VisualState>, Condvar)>,
-    ready_tx: mpsc::SyncSender<Result<(Monitor, LoopSignal, f64)>>,
-) -> Result<()> {
+) -> Result<(EventLoop<'static, LoopData>, LoopData, LoopSignal, f64)> {
     let t0 = Instant::now();
-    let preview = if cfg.headless {
-        None
-    } else {
-        match PreviewWindow::connect(
-            cfg.width,
-            cfg.height,
-            &cfg.title,
-            cfg.host_wayland_socket.as_deref(),
-        ) {
-            Ok(p) => Some(p),
-            Err(e) => {
-                let _ = ready_tx.send(Err(anyhow!("{e:#}")));
-                return Err(e);
-            }
-        }
-    };
+    let preview = (!cfg.headless)
+        .then(|| {
+            PreviewWindow::connect(
+                cfg.width,
+                cfg.height,
+                &cfg.title,
+                cfg.host_wayland_socket.as_deref(),
+            )
+        })
+        .transpose()?;
 
-    let mut event_loop: EventLoop<'static, LoopData> =
-        match EventLoop::try_new() {
-            Ok(el) => el,
-            Err(e) => {
-                let err = anyhow!("create calloop EventLoop: {e}");
-                let _ = ready_tx.send(Err(anyhow!("{err:#}")));
-                return Err(err);
-            }
-        };
-
-    let mut display: Display<HeadlessState> = match Display::new() {
-        Ok(d) => d,
-        Err(e) => {
-            let err = anyhow!("create Wayland Display: {e}");
-            let _ = ready_tx.send(Err(anyhow!("{err:#}")));
-            return Err(err);
-        }
-    };
+    let event_loop: EventLoop<'static, LoopData> = EventLoop::try_new()
+        .map_err(|e| anyhow!("create calloop EventLoop: {e}"))?;
+    let mut display: Display<State> =
+        Display::new().map_err(|e| anyhow!("create Wayland Display: {e}"))?;
 
     let dirty = Arc::new(AtomicBool::new(false));
-    let dh = display.handle();
-    let state = match HeadlessState::new(
-        dh.clone(),
+    let state = State::new(
+        display.handle(),
         cfg.width,
         cfg.height,
         cfg.screenshots,
         cfg.screenshot_quality,
         visual,
         dirty.clone(),
-    ) {
-        Ok(s) => s,
-        Err(e) => {
-            let _ = ready_tx.send(Err(anyhow!("{e:#}")));
-            return Err(e);
-        }
-    };
+    )?;
 
-    let listener = match ListeningSocket::bind_absolute(cfg.socket_path.clone())
-    {
-        Ok(s) => s,
-        Err(e) => {
-            let err = anyhow!(
-                "bind Wayland socket {}: {e}",
-                cfg.socket_path.display()
-            );
-            let _ = ready_tx.send(Err(anyhow!("{err:#}")));
-            return Err(err);
-        }
-    };
+    let listener = ListeningSocket::bind_absolute(cfg.socket_path.clone())
+        .map_err(|e| {
+            anyhow!("bind Wayland socket {}: {e}", cfg.socket_path.display())
+        })?;
 
     let handle = event_loop.handle();
     let signal = event_loop.get_signal();
@@ -728,9 +681,8 @@ fn run_compositor_loop(
         })
         .map_err(|e| anyhow!("insert frame timer: {e}"))?;
 
-    let mon = state.monitor();
     let init_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    let mut data = LoopData {
+    let data = LoopData {
         display,
         state,
         preview,
@@ -738,7 +690,25 @@ fn run_compositor_loop(
         reply_tx,
         dirty,
     };
-    let _ = ready_tx.send(Ok((mon, signal, init_ms)));
+    Ok((event_loop, data, signal, init_ms))
+}
+
+fn run_compositor_loop(
+    cfg: LoopConfig,
+    rx: channel::Channel<(u64, Cmd)>,
+    reply_tx: mpsc::Sender<(u64, Reply)>,
+    visual: Arc<(Mutex<VisualState>, Condvar)>,
+    ready_tx: mpsc::SyncSender<Result<(LoopSignal, f64)>>,
+) -> Result<()> {
+    let (mut event_loop, mut data, signal, init_ms) =
+        match init_compositor_loop(cfg, rx, reply_tx, visual) {
+            Ok(ok) => ok,
+            Err(e) => {
+                let _ = ready_tx.send(Err(anyhow!("{e:#}")));
+                return Err(e);
+            }
+        };
+    let _ = ready_tx.send(Ok((signal, init_ms)));
 
     event_loop
         .run(None, &mut data, |data| {

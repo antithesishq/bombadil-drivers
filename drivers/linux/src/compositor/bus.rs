@@ -36,10 +36,10 @@ fn dbus_conf(addr: &str) -> String {
 
 /// Isolated per-run D-Bus session bus + AT-SPI2 accessibility bus.
 ///
-/// Each headless run gets its own private `dbus-daemon` pair, an in-process
+/// Each run gets its own private `dbus-daemon` pair, an in-process
 /// `org.a11y.Bus` responder on the session bus, and its own `at-spi2-registryd`,
 /// so parallel Bombadil runs (`--parallelism N`) never contend on a shared bus.
-pub struct PrivateBus {
+pub(crate) struct PrivateBus {
     session_addr: String,
     atspi_addr: String,
     session_daemon: Child,
@@ -76,7 +76,7 @@ impl A11yStatusService {
 }
 
 impl PrivateBus {
-    pub fn start(runtime_dir: &Path) -> Result<Self> {
+    pub(crate) fn start(runtime_dir: &Path) -> Result<Self> {
         let dbus_bin = find_binary("dbus-daemon", &["/usr/bin/dbus-daemon"])
             .context("dbus-daemon not found")?;
         let registryd_bin = find_registryd().context(

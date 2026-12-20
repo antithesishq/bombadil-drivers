@@ -1,6 +1,8 @@
 use std::{
+    ffi::CString,
+    fs::File,
     os::{
-        fd::{AsFd, AsRawFd, OwnedFd},
+        fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd},
         unix::net::UnixStream,
     },
     path::Path,
@@ -37,15 +39,106 @@ use wayland_protocols::{
     },
 };
 
-use crate::screenshot::create_memfd;
-
 const CONFIGURE_TIMEOUT: Duration = Duration::from_secs(2);
+
+fn create_memfd(name: &str) -> Result<File> {
+    let c = CString::new(name)?;
+    let fd = unsafe {
+        libc::syscall(libc::SYS_memfd_create, c.as_ptr(), libc::MFD_CLOEXEC)
+    };
+    ensure!(fd >= 0, std::io::Error::last_os_error());
+    Ok(File::from(unsafe { OwnedFd::from_raw_fd(fd as i32) }))
+}
+
+fn poll_readable(fd: RawFd, timeout_ms: libc::c_int) -> bool {
+    let mut pfd = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    unsafe { libc::poll(&mut pfd, 1, timeout_ms) > 0 }
+}
 
 struct ShmBacking {
     ptr: *mut u8,
     total_size: usize,
     frame_bytes: usize,
     buffers: [WlBuffer; 2],
+}
+
+impl ShmBacking {
+    fn new(
+        shm: &WlShm,
+        qh: &QueueHandle<HostState>,
+        width: u32,
+        height: u32,
+    ) -> Result<Self> {
+        let stride = width.checked_mul(4).context("preview width overflow")?;
+        let frame_bytes = (stride as usize)
+            .checked_mul(height as usize)
+            .context("preview frame size overflow")?;
+        let total_size = frame_bytes
+            .checked_mul(2)
+            .context("preview shm pool overflow")?;
+        let pool_size = i32::try_from(total_size)
+            .context("preview shm pool exceeds i32")?;
+
+        let file = create_memfd("bombadil-preview")?;
+        file.set_len(total_size as u64)?;
+        let ptr = unsafe {
+            libc::mmap(
+                ptr::null_mut(),
+                total_size,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            bail!(
+                "mmap preview shm buffer: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+
+        let pool = shm.create_pool(file.as_fd(), pool_size, qh, ());
+        let b0 = pool.create_buffer(
+            0,
+            width as i32,
+            height as i32,
+            stride as i32,
+            Format::Xrgb8888,
+            qh,
+            0usize,
+        );
+        let b1 = pool.create_buffer(
+            frame_bytes as i32,
+            width as i32,
+            height as i32,
+            stride as i32,
+            Format::Xrgb8888,
+            qh,
+            1usize,
+        );
+        pool.destroy();
+
+        Ok(Self {
+            ptr: ptr as *mut u8,
+            total_size,
+            frame_bytes,
+            buffers: [b0, b1],
+        })
+    }
+
+    fn slot_mut(&mut self, slot: usize) -> &mut [u8] {
+        unsafe {
+            slice::from_raw_parts_mut(
+                self.ptr.add(slot * self.frame_bytes),
+                self.frame_bytes,
+            )
+        }
+    }
 }
 
 impl Drop for ShmBacking {
@@ -181,18 +274,6 @@ impl Dispatch<WlBuffer, usize> for HostState {
     }
 }
 
-impl Dispatch<ZxdgToplevelDecorationV1, ()> for HostState {
-    fn event(
-        _: &mut Self,
-        _: &ZxdgToplevelDecorationV1,
-        _: zxdg_toplevel_decoration_v1::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-    }
-}
-
 macro_rules! preview_noop {
     ($($t:ty),* $(,)?) => {$(
         impl Dispatch<$t, ()> for HostState {
@@ -216,6 +297,7 @@ preview_noop!(
     WpViewporter,
     WpViewport,
     ZxdgDecorationManagerV1,
+    ZxdgToplevelDecorationV1,
 );
 
 /// Passive host Wayland window that displays the embedded Smithay compositor's
@@ -303,63 +385,7 @@ impl PreviewWindow {
             dec
         });
 
-        // Allocate double-buffered wl_shm pool (Xrgb8888).
-        let stride = width.checked_mul(4).context("preview width overflow")?;
-        let frame_bytes = (stride as usize)
-            .checked_mul(height as usize)
-            .context("preview frame size overflow")?;
-        let total_size = frame_bytes
-            .checked_mul(2)
-            .context("preview shm pool overflow")?;
-        let pool_size = i32::try_from(total_size)
-            .context("preview shm pool exceeds i32")?;
-
-        let file = create_memfd("bombadil-preview")?;
-        file.set_len(total_size as u64)?;
-        let ptr = unsafe {
-            libc::mmap(
-                ptr::null_mut(),
-                total_size,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_SHARED,
-                file.as_raw_fd(),
-                0,
-            )
-        };
-        if ptr == libc::MAP_FAILED {
-            bail!(
-                "mmap preview shm buffer: {}",
-                std::io::Error::last_os_error()
-            );
-        }
-
-        let pool = shm_global.create_pool(file.as_fd(), pool_size, &qh, ());
-        let b0 = pool.create_buffer(
-            0,
-            width as i32,
-            height as i32,
-            stride as i32,
-            Format::Xrgb8888,
-            &qh,
-            0usize,
-        );
-        let b1 = pool.create_buffer(
-            frame_bytes as i32,
-            width as i32,
-            height as i32,
-            stride as i32,
-            Format::Xrgb8888,
-            &qh,
-            1usize,
-        );
-        pool.destroy();
-
-        let shm = ShmBacking {
-            ptr: ptr as *mut u8,
-            total_size,
-            frame_bytes,
-            buffers: [b0, b1],
-        };
+        let shm = ShmBacking::new(shm_global, &qh, width, height)?;
 
         // Initial empty commit triggers xdg_surface.configure.
         surface.commit();
@@ -376,14 +402,8 @@ impl PreviewWindow {
                 break;
             }
             if let Some(guard) = conn.prepare_read() {
-                let mut pfd = libc::pollfd {
-                    fd: conn.as_fd().as_raw_fd(),
-                    events: libc::POLLIN,
-                    revents: 0,
-                };
                 let ms = rem.as_millis().min(200) as libc::c_int;
-                let rc = unsafe { libc::poll(&mut pfd, 1, ms) };
-                if rc > 0 {
+                if poll_readable(conn.as_fd().as_raw_fd(), ms) {
                     let _ = guard.read();
                 }
             }
@@ -407,7 +427,11 @@ impl PreviewWindow {
         };
 
         // Present an immediate initial background frame so the window maps right away.
-        this.present_solid(0x1F, 0x1F, 0x1F)?;
+        this.submit_frame(|dst| {
+            for chunk in dst.as_chunks_mut::<4>().0 {
+                *chunk = [0x1F, 0x1F, 0x1F, 0xFF];
+            }
+        });
         Ok(this)
     }
 
@@ -420,16 +444,10 @@ impl PreviewWindow {
 
     pub(crate) fn dispatch_nonblocking(&mut self) -> bool {
         let _ = self.queue.dispatch_pending(&mut self.state);
-        if let Some(guard) = self.conn.prepare_read() {
-            let mut pfd = libc::pollfd {
-                fd: self.conn.as_fd().as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
-            if rc > 0 {
-                let _ = guard.read();
-            }
+        if let Some(guard) = self.conn.prepare_read()
+            && poll_readable(self.conn.as_fd().as_raw_fd(), 0)
+        {
+            let _ = guard.read();
         }
         let _ = self.queue.dispatch_pending(&mut self.state);
         let _ = self.conn.flush();
@@ -460,55 +478,31 @@ impl PreviewWindow {
         visual_seq: u64,
     ) -> Result<bool> {
         self.dispatch_nonblocking();
-        if self.state.closed || !self.state.configured {
-            return Ok(false);
-        }
         ensure!(
             rgba.len() == self.shm.frame_bytes,
             "preview buffer size mismatch: got {}, expected {}",
             rgba.len(),
             self.shm.frame_bytes
         );
+        if self.submit_frame(|dst| rgba_to_xrgb8888(rgba, dst)) {
+            self.last_presented_seq = Some(visual_seq);
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    fn submit_frame(&mut self, fill: impl FnOnce(&mut [u8])) -> bool {
+        if self.state.closed || !self.state.configured {
+            return false;
+        }
         let Some(slot) = self.state.busy.iter().position(|&b| !b) else {
             // Host compositor still holds both buffers; retry next tick.
-            return Ok(false);
+            return false;
         };
-        let dst = unsafe {
-            slice::from_raw_parts_mut(
-                self.shm.ptr.add(slot * self.shm.frame_bytes),
-                self.shm.frame_bytes,
-            )
-        };
-        rgba_to_xrgb8888(rgba, dst);
-        self.commit_slot(slot)?;
-        self.last_presented_seq = Some(visual_seq);
-        Ok(true)
-    }
-
-    fn present_solid(&mut self, r: u8, g: u8, b: u8) -> Result<()> {
-        if self.state.closed || !self.state.configured {
-            return Ok(());
-        }
-        let Some(slot) = self.state.busy.iter().position(|&busy| !busy) else {
-            return Ok(());
-        };
-        let dst = unsafe {
-            slice::from_raw_parts_mut(
-                self.shm.ptr.add(slot * self.shm.frame_bytes),
-                self.shm.frame_bytes,
-            )
-        };
-        let px = [b, g, r, 0xFF];
-        for chunk in dst.as_chunks_mut::<4>().0 {
-            *chunk = px;
-        }
-        self.commit_slot(slot)
-    }
-
-    fn commit_slot(&mut self, slot: usize) -> Result<()> {
+        fill(self.shm.slot_mut(slot));
         if let Some(vp) = &self.viewport {
-            let (cw, ch) = self.state.configured_size;
-            let dst = if cw > 0 && ch > 0 { (cw, ch) } else { (-1, -1) };
+            let dst = self.desired_viewport_dst().unwrap();
             if self.last_viewport_dst != Some(dst) {
                 vp.set_destination(dst.0, dst.1);
                 self.last_viewport_dst = Some(dst);
@@ -520,7 +514,7 @@ impl PreviewWindow {
             .damage_buffer(0, 0, self.width as i32, self.height as i32);
         self.surface.commit();
         let _ = self.conn.flush();
-        Ok(())
+        true
     }
 }
 

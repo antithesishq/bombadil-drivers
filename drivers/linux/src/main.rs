@@ -12,7 +12,7 @@ use bombadil_linux::{
     accessibility::Accessibility,
     agent::{self, RemoteBackend},
     backend::{Backend, DEFAULT_SETTLE_MS, DesktopBackend, DesktopConfig},
-    compositor::{CompositorConfig, DEFAULT_HEIGHT, DEFAULT_WIDTH, parse_size},
+    compositor::{Compositor, CompositorConfig, parse_size},
     journal::LogOptions,
     machine::VmBackend,
     processes::{self, ProcessTarget},
@@ -221,21 +221,19 @@ fn main() -> Result<()> {
             })
         }
         Command::Agent { size, share_xdg } => {
-            let (w, h) = size;
+            let (width, height) = size;
             agent::serve(|args, logs| {
                 DesktopBackend::launch(
                     args,
                     DesktopConfig {
                         compositor: CompositorConfig {
-                            width: if w > 0 { w } else { DEFAULT_WIDTH },
-                            height: if h > 0 { h } else { DEFAULT_HEIGHT },
+                            width,
+                            height,
                             headless: true,
                             screenshots: false,
-                            screenshot_quality: DEFAULT_JPEG_QUALITY,
-                            private_bus: true,
                             isolate_xdg: !share_xdg,
                             title: preview_title(args),
-                            host_wayland_socket: None,
+                            ..CompositorConfig::default()
                         },
                         include_processes: true,
                         window_settle: Duration::from_millis(DEFAULT_SETTLE_MS),
@@ -290,25 +288,18 @@ fn main() -> Result<()> {
                 }),
                 (None, _) => {
                     if !headless {
-                        let has_display = std::env::var_os("WAYLAND_DISPLAY")
-                            .is_some_and(|v| !v.is_empty());
-                        ensure!(
-                            has_display,
-                            "no Wayland display available (WAYLAND_DISPLAY is unset); pass --headless to run without a visible window"
-                        );
+                        Compositor::require_host_display()?;
                     }
-                    let shots = !no_screenshots;
-                    let (w, h) = size;
+                    let (width, height) = size;
                     let compositor = CompositorConfig {
-                        width: if w > 0 { w } else { DEFAULT_WIDTH },
-                        height: if h > 0 { h } else { DEFAULT_HEIGHT },
+                        width,
+                        height,
                         headless,
-                        screenshots: shots,
+                        screenshots: !no_screenshots,
                         screenshot_quality,
-                        private_bus: true,
                         isolate_xdg: !share_xdg,
                         title: preview_title(&command),
-                        host_wayland_socket: None,
+                        ..CompositorConfig::default()
                     };
                     serve(to, stall, || {
                         DesktopBackend::launch(

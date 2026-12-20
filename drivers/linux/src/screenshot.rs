@@ -1,12 +1,9 @@
 use std::{
-    ffi::CString,
-    fs::File,
     hash::{DefaultHasher, Hasher},
-    os::fd::{FromRawFd, OwnedFd},
     sync::Arc,
 };
 
-use anyhow::{Result, ensure};
+use anyhow::Result;
 use jpeg_encoder::{ColorType, Encoder, SamplingFactor};
 
 pub const DEFAULT_JPEG_QUALITY: u8 = 50;
@@ -15,15 +12,6 @@ pub const DEFAULT_JPEG_QUALITY: u8 = 50;
 pub struct ScreenshotBlob {
     pub media_type: &'static str,
     pub bytes: Arc<Vec<u8>>,
-}
-
-pub(crate) fn create_memfd(name: &str) -> Result<File> {
-    let c = CString::new(name)?;
-    let fd = unsafe {
-        libc::syscall(libc::SYS_memfd_create, c.as_ptr(), libc::MFD_CLOEXEC)
-    };
-    ensure!(fd >= 0, std::io::Error::last_os_error());
-    Ok(File::from(unsafe { OwnedFd::from_raw_fd(fd as i32) }))
 }
 
 pub(crate) fn encode_jpeg_with_cap(
