@@ -103,6 +103,9 @@ macro_rules! dbus {
 
 impl Accessibility {
     pub fn invalidate_all(&mut self) {
+        self.st.resolved_pids.clear();
+        self.st.roots.clear();
+        self.st.root_state.clear();
         self.st.cache.clear();
     }
 
@@ -124,18 +127,25 @@ impl Accessibility {
     }
 
     pub fn connect() -> Result<Self> {
+        Self::connect_at(None)
+    }
+
+    pub fn connect_to(bus_addr: &str) -> Result<Self> {
+        Self::connect_at(Some(bus_addr))
+    }
+
+    fn connect_at(bus_addr: Option<&str>) -> Result<Self> {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
         let force_walk =
             std::env::var_os("BOMBADIL_LINUX_NO_ATSPI_CACHE").is_some();
         let conn = rt.block_on(async {
-            timeout(IO_TO, A11yConn::new())
+            timeout(IO_TO, open_a11y_conn(bus_addr))
                 .await
                 .context("AT-SPI timeout")?
-                .map_err(anyhow::Error::from)
         })?;
-        let watch = spawn_watcher()
+        let watch = spawn_watcher(bus_addr.map(str::to_owned))
             .inspect_err(|e| {
                 eprintln!("[bombadil-linux] AT-SPI watcher off ({e:#})")
             })
@@ -483,7 +493,21 @@ impl A11yState {
     }
 }
 
-fn spawn_watcher() -> Result<WatcherHandle> {
+async fn open_a11y_conn(bus_addr: Option<&str>) -> Result<A11yConn> {
+    match bus_addr {
+        Some(raw) => {
+            let addr: atspi::zbus::Address = raw
+                .parse()
+                .with_context(|| format!("invalid AT-SPI address {raw:?}"))?;
+            A11yConn::from_address(addr)
+                .await
+                .map_err(anyhow::Error::from)
+        }
+        None => A11yConn::new().await.map_err(anyhow::Error::from),
+    }
+}
+
+fn spawn_watcher(bus_addr: Option<String>) -> Result<WatcherHandle> {
     let watch = Arc::new(Watch {
         mu: Mutex::new(WatchState {
             dirty: false,
@@ -501,7 +525,7 @@ fn spawn_watcher() -> Result<WatcherHandle> {
                 let rt = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()?;
-                rt.block_on(run_watcher(w.clone(), ready_tx, stop_rx))
+                rt.block_on(run_watcher(w.clone(), bus_addr, ready_tx, stop_rx))
             })();
             if res.is_err() {
                 let mut g = w.mu.lock().unwrap_or_else(|e| e.into_inner());
@@ -530,11 +554,12 @@ fn spawn_watcher() -> Result<WatcherHandle> {
 
 async fn run_watcher(
     w: Arc<Watch>,
+    bus_addr: Option<String>,
     ready_tx: mpsc::SyncSender<Result<()>>,
     mut stop_rx: oneshot::Receiver<()>,
 ) -> Result<()> {
     let init = async {
-        let ev = timeout(IO_TO, A11yConn::new())
+        let ev = timeout(IO_TO, open_a11y_conn(bus_addr.as_deref()))
             .await
             .context("AT-SPI watcher connect timeout")??;
         let b = ev.connection().clone();
@@ -613,8 +638,10 @@ fn is_interactive_role(role: Role) -> bool {
             | Role::ComboBox
             | Role::Entry
             | Role::PasswordText
+            | Role::Text
             | Role::Link
             | Role::PageTab
+            | Role::ListItem
             | Role::TreeItem
             | Role::Slider
             | Role::SpinButton

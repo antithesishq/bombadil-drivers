@@ -1,13 +1,18 @@
-use std::{fs::File, path::PathBuf, time::Duration};
+use std::{
+    fs::File,
+    io::{BufReader, Read},
+    os::fd::RawFd,
+    path::PathBuf,
+    sync::atomic::{AtomicI32, Ordering},
+    time::Duration,
+};
 
 use anyhow::{Result, ensure};
 use bombadil_linux::{
     accessibility::Accessibility,
     agent::{self, RemoteBackend},
-    backend::{
-        Backend, DEFAULT_DAMAGE_SETTLE_MS, DEFAULT_FIXED_SETTLE_MS,
-        DesktopBackend, DesktopConfig,
-    },
+    backend::{Backend, DEFAULT_SETTLE_MS, DesktopBackend, DesktopConfig},
+    compositor::{Compositor, CompositorConfig, parse_size},
     journal::LogOptions,
     machine::VmBackend,
     processes::{self, ProcessTarget},
@@ -18,7 +23,9 @@ use clap::{Parser, Subcommand};
 use serde::de::DeserializeOwned;
 
 #[derive(Parser)]
-#[command(about = "Pure black-box Linux desktop driver (Wayland / AT-SPI2)")]
+#[command(
+    about = "Pure black-box Linux desktop driver (Smithay Wayland / AT-SPI2)"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -35,10 +42,14 @@ enum Command {
         #[arg(long)]
         vm_uuid: String,
     },
-    /// Guest transport endpoint; keep this inside a disposable desktop VM.
+    /// Guest transport endpoint; runs apps inside the embedded headless Smithay compositor.
     Agent {
+        /// Virtual output size (WxH, e.g. 1280x720).
+        #[arg(long, value_parser = parse_size, default_value = "1280x720")]
+        size: (u32, u32),
+        /// Share host XDG_{CONFIG,DATA,CACHE,STATE}_HOME instead of isolating per run.
         #[arg(long)]
-        enable_input: bool,
+        share_xdg: bool,
     },
     Inspect {
         #[arg(long)]
@@ -46,8 +57,20 @@ enum Command {
     },
     /// Host-side version-0 JSONL driver for `bombadil external`.
     Run {
-        #[arg(long)]
-        enable_input: bool,
+        /// Run headlessly without opening a preview window on the host Wayland display.
+        #[arg(long, conflicts_with_all = ["agent_command", "vm_config"])]
+        headless: bool,
+        /// Virtual output size (WxH, e.g. 1280x720).
+        #[arg(
+            long,
+            conflicts_with_all = ["agent_command", "vm_config"],
+            value_parser = parse_size,
+            default_value = "1280x720"
+        )]
+        size: (u32, u32),
+        /// Share host XDG_{CONFIG,DATA,CACHE,STATE}_HOME instead of isolating per run.
+        #[arg(long, conflicts_with_all = ["agent_command", "vm_config"])]
+        share_xdg: bool,
         #[arg(long)]
         agent_command: Option<PathBuf>,
         #[arg(long, requires = "enable_lifecycle", requires = "agent_command")]
@@ -66,6 +89,9 @@ enum Command {
         settle_ms: Option<u64>,
         #[arg(long, default_value_t = 3, value_parser = clap::value_parser!(u64).range(1..=10))]
         outcome_seconds: u64,
+        /// Emit startup, per-step, and end-of-session timing/RSS diagnostics to stderr.
+        #[arg(long)]
+        profile: bool,
         #[arg(required = true, last = true)]
         command: Vec<String>,
     },
@@ -75,18 +101,104 @@ fn read_json<T: DeserializeOwned>(p: PathBuf) -> Result<T> {
     Ok(serde_json::from_reader(File::open(p)?)?)
 }
 
+fn preview_title(command: &[String]) -> String {
+    let name = command
+        .first()
+        .and_then(|s| std::path::Path::new(s).file_name())
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty());
+    match name {
+        Some(n) => format!("Bombadil — {n}"),
+        None => "Bombadil".into(),
+    }
+}
+
+static STOP_SIGNAL: AtomicI32 = AtomicI32::new(0);
+
+extern "C" fn on_stop_signal(sig: libc::c_int) {
+    STOP_SIGNAL.store(sig, Ordering::SeqCst);
+}
+
+fn install_signal_handlers() {
+    unsafe {
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = on_stop_signal as *const () as usize;
+        // Omit SA_RESTART so blocking stdin poll/read wakes with EINTR.
+        sa.sa_flags = 0;
+        libc::sigemptyset(&mut sa.sa_mask);
+        libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut());
+        libc::sigaction(libc::SIGINT, &sa, std::ptr::null_mut());
+    }
+}
+
+struct SignalStdin {
+    fd: RawFd,
+}
+
+impl Read for SignalStdin {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            if STOP_SIGNAL.load(Ordering::SeqCst) != 0 {
+                return Ok(0);
+            }
+            let mut pfd = libc::pollfd {
+                fd: self.fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let rc = unsafe { libc::poll(&mut pfd, 1, 100) };
+            if rc == 0 {
+                continue;
+            }
+            if rc < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            }
+            if STOP_SIGNAL.load(Ordering::SeqCst) != 0 {
+                return Ok(0);
+            }
+            let n = unsafe {
+                libc::read(
+                    self.fd,
+                    buf.as_mut_ptr().cast::<libc::c_void>(),
+                    buf.len(),
+                )
+            };
+            if n < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            }
+            return Ok(n as usize);
+        }
+    }
+}
+
 fn serve<B: Backend>(
     to: Duration,
     stall: u64,
     f: impl FnOnce() -> Result<B>,
 ) -> Result<()> {
-    session::serve_with_timeout(
-        std::io::stdin().lock(),
+    install_signal_handlers();
+    let res = session::serve_with_timeout(
+        BufReader::new(SignalStdin {
+            fd: libc::STDIN_FILENO,
+        }),
         std::io::stdout().lock(),
         f,
         to,
         stall,
-    )
+    );
+    let sig = STOP_SIGNAL.load(Ordering::SeqCst);
+    if res.is_ok() && sig != 0 {
+        std::process::exit(128 + sig);
+    }
+    res
 }
 
 fn main() -> Result<()> {
@@ -108,19 +220,25 @@ fn main() -> Result<()> {
                 start_time_ticks,
             })
         }
-        Command::Agent { enable_input } => {
-            ensure!(enable_input, "input is disabled; pass --enable-input");
+        Command::Agent { size, share_xdg } => {
+            let (width, height) = size;
             agent::serve(|args, logs| {
                 DesktopBackend::launch(
                     args,
                     DesktopConfig {
-                        screenshots: false,
-                        screenshot_quality: DEFAULT_JPEG_QUALITY,
+                        compositor: CompositorConfig {
+                            width,
+                            height,
+                            headless: true,
+                            screenshots: false,
+                            isolate_xdg: !share_xdg,
+                            title: preview_title(args),
+                            ..CompositorConfig::default()
+                        },
                         include_processes: true,
-                        window_settle: Duration::from_millis(
-                            DEFAULT_FIXED_SETTLE_MS,
-                        ),
+                        window_settle: Duration::from_millis(DEFAULT_SETTLE_MS),
                         logs,
+                        profile: false,
                     },
                 )
             })
@@ -131,7 +249,9 @@ fn main() -> Result<()> {
             Ok(())
         }
         Command::Run {
-            enable_input,
+            headless,
+            size,
+            share_xdg,
             agent_command,
             vm_config,
             enable_lifecycle: _,
@@ -141,9 +261,9 @@ fn main() -> Result<()> {
             screenshot_quality,
             settle_ms,
             outcome_seconds,
+            profile,
             command,
         } => {
-            ensure!(enable_input, "input is disabled; pass --enable-input");
             let to = Duration::from_secs(outcome_seconds);
             let stall = if vm_config.is_some() {
                 session::DEFAULT_STALL_TIMEOUT_MS
@@ -167,23 +287,31 @@ fn main() -> Result<()> {
                     RemoteBackend::launch(&a, command, logs()?, processes)
                 }),
                 (None, _) => {
-                    let shots = !no_screenshots;
-                    let def = if shots {
-                        DEFAULT_DAMAGE_SETTLE_MS
-                    } else {
-                        DEFAULT_FIXED_SETTLE_MS
+                    if !headless {
+                        Compositor::require_host_display()?;
+                    }
+                    let (width, height) = size;
+                    let compositor = CompositorConfig {
+                        width,
+                        height,
+                        headless,
+                        screenshots: !no_screenshots,
+                        screenshot_quality,
+                        isolate_xdg: !share_xdg,
+                        title: preview_title(&command),
+                        ..CompositorConfig::default()
                     };
                     serve(to, stall, || {
                         DesktopBackend::launch(
                             &command,
                             DesktopConfig {
-                                screenshots: shots,
-                                screenshot_quality,
+                                compositor,
                                 include_processes: processes,
                                 window_settle: Duration::from_millis(
-                                    settle_ms.unwrap_or(def),
+                                    settle_ms.unwrap_or(DEFAULT_SETTLE_MS),
                                 ),
                                 logs: logs()?,
+                                profile,
                             },
                         )
                     })

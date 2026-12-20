@@ -183,6 +183,14 @@ impl<B: Backend> Session<B> {
         if !eager && ok(&m) {
             procs = self.read_procs(&mut m, &mut alive, &mut nodes)?;
         }
+        if outcome == Some(true)
+            && ok(&m)
+            && alive == Some(true)
+            && let Some((Operation::Desktop(a), ..)) = &self.pending
+            && let Err(e) = self.backend.sync_after_action(a, &nodes)
+        {
+            fault(&mut m, "guest window sync failed", e)?;
+        }
         let journals = if ok(&m) {
             match self.backend.logs() {
                 Ok(l) => Some(l),

@@ -10,34 +10,37 @@ use anyhow::{Context, Result, bail, ensure};
 
 use crate::{
     accessibility::Accessibility,
-    compositor::{Compositor, Monitor},
-    input::WaylandInput,
+    compositor::{Compositor, CompositorConfig},
     journal::{Journal, LogBatch, LogOptions},
     model::{
         Action, Input, LifecycleAction, MachineState, MouseButton, Node,
-        NotApplied, Segment, WindowAction, WindowInfo, resolve,
+        NotApplied, Segment, WindowAction, WindowInfo,
     },
     processes::{self, ProcessInfo, SignalAction},
-    screenshot::{ScreenshotBlob, WaylandScreencast},
+    profile::{Profiler, StartupProfile, StepProfile, ms},
+    screenshot::ScreenshotBlob,
+    targeting::{
+        is_popup_win, is_target_focused, node_click_point,
+        resolve_window_for_target, resolve_window_none, window_sync_satisfied,
+    },
 };
 
 const IO_TO: Duration = Duration::from_secs(3);
 const A11Y_STARTUP_MS: u64 = 1_500;
 const A11Y_RETRY_MS: u64 = 200;
 const MAX_A11Y_FAIL_STREAK: u8 = 5;
-pub const DEFAULT_DAMAGE_SETTLE_MS: u64 = 40;
-pub const DEFAULT_FIXED_SETTLE_MS: u64 = 16;
+pub const DEFAULT_SETTLE_MS: u64 = 40;
 
 fn not_applied(msg: impl Into<String>) -> anyhow::Error {
     NotApplied(msg.into()).into()
 }
 
 pub struct DesktopConfig {
-    pub screenshots: bool,
-    pub screenshot_quality: u8,
+    pub compositor: CompositorConfig,
     pub include_processes: bool,
     pub window_settle: Duration,
     pub logs: Vec<LogOptions>,
+    pub profile: bool,
 }
 
 pub trait Backend {
@@ -71,6 +74,13 @@ pub trait Backend {
         sleep(d);
         Ok(())
     }
+    fn sync_after_action(
+        &mut self,
+        _action: &Action,
+        _nodes: &[Node],
+    ) -> Result<()> {
+        Ok(())
+    }
 }
 
 pub struct DesktopBackend {
@@ -79,88 +89,114 @@ pub struct DesktopBackend {
     a11y_retry: Instant,
     a11y_fail_streak: u8,
     last_a11y_err: Option<String>,
-    comp: Compositor,
-    input: WaylandInput,
-    shots: Option<WaylandScreencast>,
+    compositor: Compositor,
     journal: Option<Journal>,
-    mon: Monitor,
+    output_size: (u32, u32),
     settle: Duration,
     procs: bool,
     nodes: Vec<Node>,
     wins: Vec<WindowInfo>,
     win_ids: HashSet<String>,
     last_win: Option<String>,
-    seen: HashSet<String>,
     pid: u32,
     child: Child,
+    profiler: Profiler,
+    cur_step: Option<(Instant, StepProfile)>,
+    terminated: bool,
 }
 
 impl DesktopBackend {
     pub fn launch(args: &[String], cfg: DesktopConfig) -> Result<Self> {
         ensure!(!args.is_empty(), "missing application command");
+        let t_all = Instant::now();
+        let profiler = Profiler::new(cfg.profile);
         let journal = Journal::start(cfg.logs)?;
-        let mut comp = Compositor::connect()?;
-        let mon = Monitor::validate_single(&comp.monitors()?)?;
-        let input = WaylandInput::connect()?;
-        let shots = cfg
-            .screenshots
-            .then(|| {
-                WaylandScreencast::start(cfg.screenshot_quality)
-                    .inspect_err(|e| {
-                        eprintln!("[bombadil-linux] shots off ({e:#})")
-                    })
-                    .ok()
-            })
-            .flatten();
+        let mode = if cfg.compositor.headless {
+            "headless"
+        } else {
+            "visible"
+        };
+        let compositor = Compositor::start(cfg.compositor)?;
+        let output_size = compositor.size();
+        let timings = compositor.startup_timings();
         let fd = std::os::fd::AsFd::as_fd(&std::io::stderr())
             .try_clone_to_owned()?;
         let mut cmd = Command::new(&args[0]);
         cmd.args(&args[1..])
             .stdin(Stdio::null())
             .stdout(Stdio::from(fd));
+        compositor.configure_child(&mut cmd);
         // Isolate the target app in its own process group so terminate() reaps
-        // spawned renderers/WebContent/wrapper children cleanly.
+        // spawned renderers/WebContent/wrapper children cleanly, and arm
+        // PR_SET_PDEATHSIG so a SIGKILL of bombadil-linux cannot orphan it.
+        let parent_pid = unsafe { libc::getpid() };
         unsafe {
-            cmd.pre_exec(|| {
+            cmd.pre_exec(move || {
                 if libc::setpgid(0, 0) != 0 {
                     return Err(std::io::Error::last_os_error());
+                }
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::getppid() != parent_pid {
+                    libc::_exit(1);
                 }
                 Ok(())
             });
         }
+        let t_spawn = Instant::now();
         let child = cmd.spawn().context("launch application")?;
-        let a11y = Accessibility::connect()
-            .inspect_err(|e| eprintln!("[bombadil-linux] AT-SPI off ({e:#})"))
-            .ok();
+        let spawn_ms = ms(t_spawn.elapsed());
+
+        let t_a11y = Instant::now();
+        let a11y = compositor.atspi_address().and_then(|addr| {
+            Accessibility::connect_to(addr)
+                .inspect_err(|e| {
+                    eprintln!("[bombadil-linux] private AT-SPI off ({e:#})")
+                })
+                .ok()
+        });
+        let a11y_connect_ms = ms(t_a11y.elapsed());
+
         let mut this = Self {
             a11y,
             has_a11y: false,
             a11y_retry: Instant::now(),
             a11y_fail_streak: 0,
             last_a11y_err: None,
-            comp,
-            input,
-            shots,
+            compositor,
             journal,
-            mon,
+            output_size,
             settle: cfg.window_settle,
             procs: cfg.include_processes,
             nodes: Vec::new(),
             wins: Vec::new(),
             win_ids: HashSet::new(),
             last_win: None,
-            seen: HashSet::new(),
             pid: child.id(),
             child,
+            profiler,
+            cur_step: None,
+            terminated: false,
         };
-        this.wait_ready()?;
+        let (first_window_ms, a11y_ready_ms) = this.wait_ready()?;
+        this.profiler.log_startup(&StartupProfile {
+            mode,
+            private_bus_ms: timings.private_bus_ms,
+            compositor_ms: timings.compositor_ms,
+            spawn_ms,
+            a11y_connect_ms,
+            first_window_ms,
+            a11y_ready_ms,
+            total_ms: ms(t_all.elapsed()),
+        });
         Ok(this)
     }
 
     fn app_wins(&mut self, vis: bool) -> Result<Vec<WindowInfo>> {
         let pid = self.pid;
         Ok(self
-            .comp
+            .compositor
             .windows()?
             .into_iter()
             .filter(|w| {
@@ -199,9 +235,11 @@ impl DesktopBackend {
         pids
     }
 
-    fn wait_ready(&mut self) -> Result<()> {
+    fn wait_ready(&mut self) -> Result<(f64, f64)> {
         let (start, mut mapped) = (Instant::now(), None);
         let a11y_budget = Duration::from_millis(A11Y_STARTUP_MS);
+        let mut win_delay = Duration::from_millis(2);
+        let mut a11y_delay = Duration::from_millis(4);
         loop {
             if let Some(st) = self.child.try_wait()? {
                 bail!("app exited: {st}");
@@ -209,6 +247,7 @@ impl DesktopBackend {
             let wins = self.app_wins(true).unwrap_or_default();
             if !wins.is_empty() {
                 let first = *mapped.get_or_insert_with(Instant::now);
+                let first_win_ms = ms(first.duration_since(start));
                 self.sync_wins(wins);
                 let pids = self.app_pids();
                 if let Some(a) = &mut self.a11y {
@@ -218,12 +257,16 @@ impl DesktopBackend {
                             self.has_a11y = true;
                         }
                         Ok(_) if first.elapsed() < a11y_budget => {
-                            sleep(Duration::from_millis(25));
+                            a.wait_for_event(a11y_delay);
+                            a11y_delay =
+                                (a11y_delay * 2).min(Duration::from_millis(20));
                             continue;
                         }
                         Err(e) if first.elapsed() < a11y_budget => {
                             self.last_a11y_err = Some(format!("{e:#}"));
-                            sleep(Duration::from_millis(25));
+                            a.wait_for_event(a11y_delay);
+                            a11y_delay =
+                                (a11y_delay * 2).min(Duration::from_millis(20));
                             continue;
                         }
                         Err(e) => {
@@ -242,14 +285,15 @@ impl DesktopBackend {
                         }
                     }
                 }
-                self.seen.extend(self.wins.iter().map(|w| w.id.clone()));
-                return Ok(());
+                return Ok((first_win_ms, ms(first.elapsed())));
             }
             ensure!(
                 start.elapsed() < Duration::from_secs(15),
                 "startup timeout"
             );
-            sleep(Duration::from_millis(25));
+            let seq = self.compositor.visual_seq();
+            self.compositor.wait_for_frame(seq, win_delay);
+            win_delay = (win_delay * 2).min(Duration::from_millis(20));
         }
     }
 
@@ -264,53 +308,49 @@ impl DesktopBackend {
         Ok(ns)
     }
 
-    fn find_win(&mut self, title: Option<&str>) -> Result<WindowInfo> {
-        let dl = Instant::now() + Duration::from_millis(500);
+    fn find_win_none(&mut self) -> Result<WindowInfo> {
+        let ws = self.app_wins(true)?;
+        self.sync_wins(ws.clone());
+        resolve_window_none(&ws).ok_or_else(|| not_applied("no window"))
+    }
+
+    fn find_win_for_target(
+        &mut self,
+        target: &[Segment],
+        win_pos: usize,
+        node: Option<&Node>,
+    ) -> Result<(WindowInfo, usize)> {
+        let started = Instant::now();
+        let fallback_after = Duration::from_millis(250);
+        let dl = started + Duration::from_millis(500);
         loop {
+            let seq = self.compositor.visual_seq();
             let ws = self.app_wins(true)?;
             self.sync_wins(ws.clone());
-            let win = match title {
-                Some(t) => {
-                    let mut m: Vec<_> =
-                        ws.iter().filter(|w| w.title == t).cloned().collect();
-                    if m.is_empty() && ws.len() == 1 {
-                        ws.into_iter().next()
-                    } else if m.len() > 1 {
-                        let foc: Vec<_> =
-                            m.into_iter().filter(|w| w.focused).collect();
-                        if foc.len() == 1 {
-                            foc.into_iter().next()
-                        } else {
-                            return Err(not_applied(format!(
-                                "ambiguous windows for {t:?}"
-                            )));
-                        }
-                    } else {
-                        m.pop()
-                    }
-                }
-                None => ws
-                    .iter()
-                    .find(|w| w.focused)
-                    .or_else(|| ws.first())
-                    .cloned(),
-            };
-            if let Some(w) = win {
-                return Ok(w);
+            if let Some(found) = resolve_window_for_target(
+                &ws,
+                target,
+                win_pos,
+                node,
+                &self.nodes,
+                started.elapsed() >= fallback_after,
+            )? {
+                return Ok(found);
             }
-            if title.is_none() || Instant::now() >= dl {
+            if Instant::now() >= dl {
                 return Err(not_applied("no window"));
             }
-            sleep(Duration::from_millis(5));
+            self.compositor
+                .wait_for_frame(seq, Duration::from_millis(5));
         }
     }
 
     fn focus(&mut self, id: &str) -> Result<()> {
-        if !self.comp.focus_window(id)? {
+        if !self.compositor.focus_window(id)? {
             return Err(not_applied("window vanished before focus"));
         }
         let dl = Instant::now() + IO_TO;
-        while self.comp.active_window()?.as_deref() != Some(id) {
+        while self.compositor.active_window()?.as_deref() != Some(id) {
             if Instant::now() >= dl {
                 return Err(not_applied("window did not acquire focus"));
             }
@@ -319,28 +359,13 @@ impl DesktopBackend {
         Ok(())
     }
 
-    fn node_click_point(node: &Node, win: &WindowInfo) -> Result<(f64, f64)> {
-        let [x, y, w, h] =
-            node.window_bounds.ok_or_else(|| not_applied("no bounds"))?;
-        let [_, _, ww, wh] = win.bounds;
-        // Clamp partially-clipped or GTK4 CSD negative-origin widgets to
-        // their visible intersection within the window before clicking.
-        let x0 = x.max(0);
-        let y0 = y.max(0);
-        let x1 = x.saturating_add(w).min(ww);
-        let y1 = y.saturating_add(h).min(wh);
-        if x1 <= x0 || y1 <= y0 {
-            return Err(not_applied("outside window"));
-        }
-        Ok((f64::from(x0 + (x1 - x0) / 2), f64::from(y0 + (y1 - y0) / 2)))
-    }
-
     fn coords(
-        &mut self,
+        &self,
         w: &WindowInfo,
         x: f64,
         y: f64,
         norm: bool,
+        allow_outside_window: bool,
     ) -> Result<(i64, i64)> {
         let [wx, wy, ww, wh] = w.bounds.map(i64::from);
         let (lx, ly) = if norm {
@@ -351,19 +376,16 @@ impl DesktopBackend {
         } else {
             (x.round() as i64, y.round() as i64)
         };
-        if !(lx >= 0 && ly >= 0 && lx < ww && ly < wh) {
+        let (ax, ay) = (wx + lx, wy + ly);
+        let in_win = lx >= 0 && ly >= 0 && lx < ww && ly < wh;
+        if !in_win && !allow_outside_window {
             return Err(not_applied("outside window"));
         }
-        let (ax, ay) = (wx + lx, wy + ly);
-        let fits = |m: &Monitor| {
-            (0..i64::from(m.width)).contains(&ax)
-                && (0..i64::from(m.height)).contains(&ay)
-        };
-        if !fits(&self.mon) {
-            self.mon = Monitor::validate_single(&self.comp.monitors()?)?;
-            if !fits(&self.mon) {
-                return Err(not_applied("target outside monitor"));
-            }
+        let (ow, oh) = self.output_size;
+        let fits = (0..i64::from(ow)).contains(&ax)
+            && (0..i64::from(oh)).contains(&ay);
+        if !fits {
+            return Err(not_applied("target outside output"));
         }
         Ok((ax, ay))
     }
@@ -377,34 +399,21 @@ impl DesktopBackend {
             && self.a11y.as_ref().is_some_and(Accessibility::has_watcher);
         match action {
             WindowAction::Wait => {
-                if let Some(sc) = &self.shots {
-                    sc.wait_for_frame(seq, self.settle);
-                } else {
-                    sleep(self.settle);
-                }
+                self.compositor.wait_for_frame(seq, self.settle);
             }
             WindowAction::Scroll { .. } => {
                 // Smooth scroll animations span multiple frames; wait for
                 // visual quiescence so AT-SPI extents are not cached mid-scroll.
                 let budget = self.settle.max(Duration::from_millis(80));
-                if let Some(sc) = &self.shots {
-                    let mut cur = seq;
-                    let mut quiet = Duration::from_millis(25);
-                    while started.elapsed() < budget {
-                        let rem = budget.saturating_sub(started.elapsed());
-                        let wait = rem.min(quiet);
-                        if !sc.wait_for_frame(cur, wait) {
-                            break;
-                        }
-                        cur = sc.visual_seq();
-                        quiet = Duration::from_millis(25);
+                let mut cur = seq;
+                let quiet = Duration::from_millis(25);
+                while started.elapsed() < budget {
+                    let rem = budget.saturating_sub(started.elapsed());
+                    let wait = rem.min(quiet);
+                    if !self.compositor.wait_for_frame(cur, wait) {
+                        break;
                     }
-                } else if has_watch {
-                    if let Some(a) = &self.a11y {
-                        a.wait_for_event(budget);
-                    }
-                } else {
-                    sleep(budget);
+                    cur = self.compositor.visual_seq();
                 }
             }
             WindowAction::Click { double: true, .. }
@@ -414,46 +423,28 @@ impl DesktopBackend {
                     if let Some(a) = &self.a11y {
                         a.wait_for_event(budget);
                     }
-                } else if let Some(sc) = &self.shots {
-                    sc.wait_for_frame(seq, self.settle);
                 } else {
-                    sleep(self.settle);
+                    self.compositor.wait_for_frame(seq, self.settle);
                 }
             }
             WindowAction::Click { .. } => {
-                if let Some(sc) = &self.shots {
-                    sc.wait_for_frame(seq, self.settle);
-                    // Avoid snapping AT-SPI immediately on a ~14ms hover/ripple
-                    // damage frame before Electron/Qt commits DOM/a11y updates.
-                    if has_watch {
-                        let rem = self
-                            .settle
-                            .saturating_sub(started.elapsed())
-                            .min(Duration::from_millis(16));
-                        if !rem.is_zero()
-                            && let Some(a) = &self.a11y
-                        {
-                            a.wait_for_event(rem);
-                        }
+                self.compositor.wait_for_frame(seq, self.settle);
+                // Avoid snapping AT-SPI immediately on a ~14ms hover/ripple
+                // damage frame before Electron/Qt commits DOM/a11y updates.
+                if has_watch {
+                    let rem = self
+                        .settle
+                        .saturating_sub(started.elapsed())
+                        .min(Duration::from_millis(16));
+                    if !rem.is_zero()
+                        && let Some(a) = &self.a11y
+                    {
+                        a.wait_for_event(rem);
                     }
-                } else if has_watch {
-                    if let Some(a) = &self.a11y {
-                        a.wait_for_event(self.settle);
-                    }
-                } else {
-                    sleep(self.settle);
                 }
             }
             _ => {
-                if let Some(sc) = &self.shots {
-                    sc.wait_for_frame(seq, self.settle);
-                } else if has_watch {
-                    if let Some(a) = &self.a11y {
-                        a.wait_for_event(self.settle);
-                    }
-                } else {
-                    sleep(self.settle);
-                }
+                self.compositor.wait_for_frame(seq, self.settle);
             }
         }
     }
@@ -478,16 +469,19 @@ impl Backend for DesktopBackend {
         self.procs.then(processes::snapshot).transpose()
     }
     fn screenshot(&mut self) -> Result<Option<ScreenshotBlob>> {
-        let Some(sc) = &self.shots else {
-            return Ok(None);
-        };
-        match sc.latest_blob() {
-            Ok(b) => Ok(Some(b)),
-            Err(e) => {
-                eprintln!("[bombadil-linux] screencast stopped ({e:#})");
-                self.shots = None;
-                Ok(None)
-            }
+        let t0 = self.profiler.enabled().then(Instant::now);
+        let (blob, cached) = self.compositor.screenshot_with_meta()?;
+        if let (Some(t0), Some((_, step))) = (t0, self.cur_step.as_mut()) {
+            step.screenshot_ms = ms(t0.elapsed());
+            step.screenshot_cached = cached;
+            step.screenshot_bytes = blob.as_ref().map_or(0, |b| b.bytes.len());
+        }
+        Ok(blob)
+    }
+    fn commit_observation(&mut self) {
+        if let Some((started, mut step)) = self.cur_step.take() {
+            step.total_ms = ms(started.elapsed());
+            self.profiler.record_step(step);
         }
     }
     fn wait_for_change(&mut self, d: Duration) -> Result<()> {
@@ -499,7 +493,94 @@ impl Backend for DesktopBackend {
         Ok(())
     }
 
+    fn sync_after_action(
+        &mut self,
+        action: &Action,
+        nodes: &[Node],
+    ) -> Result<()> {
+        let dl = Instant::now() + Duration::from_millis(60);
+        loop {
+            let seq = self.compositor.visual_seq();
+            let ws = self.app_wins(false)?;
+            if window_sync_satisfied(action, nodes, &ws) {
+                self.sync_wins(ws);
+                return Ok(());
+            }
+            let rem = dl.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                self.sync_wins(ws);
+                return Ok(());
+            }
+            let step = rem.min(Duration::from_millis(10));
+            self.compositor.wait_for_frame(seq, step);
+        }
+    }
+
     fn observe(&mut self) -> Result<(bool, Vec<Node>)> {
+        let t0 = self.profiler.enabled().then(Instant::now);
+        let res = self.observe_inner();
+        if let Some(t0) = t0 {
+            let dt = ms(t0.elapsed());
+            let (_, step) = self.cur_step.get_or_insert_with(|| {
+                (
+                    t0,
+                    StepProfile {
+                        kind: "init",
+                        ..StepProfile::default()
+                    },
+                )
+            });
+            step.observe_ms += dt;
+        }
+        res
+    }
+
+    fn apply(&mut self, action: &Action) -> Result<()> {
+        let t0 = self.profiler.enabled().then(Instant::now);
+        let res = self.apply_inner(action);
+        if let Some(t0) = t0
+            && res.is_ok()
+        {
+            self.cur_step = Some((
+                t0,
+                StepProfile {
+                    kind: "desktop",
+                    apply_ms: ms(t0.elapsed()),
+                    ..StepProfile::default()
+                },
+            ));
+        }
+        res
+    }
+
+    fn apply_window(&mut self, action: &WindowAction) -> Result<()> {
+        let t0 = self.profiler.enabled().then(Instant::now);
+        let res = self.apply_window_inner(action);
+        if let Some(t0) = t0
+            && let Ok((apply_ms, settle_ms)) = res
+        {
+            self.cur_step = Some((
+                t0,
+                StepProfile {
+                    kind: "window",
+                    apply_ms,
+                    settle_ms,
+                    ..StepProfile::default()
+                },
+            ));
+        }
+        res.map(|_| ())
+    }
+
+    fn terminate(&mut self) -> Result<()> {
+        terminate_once(&mut self.terminated, self.pid, &mut self.child, || {
+            self.profiler.log_summary();
+        })
+    }
+}
+
+impl DesktopBackend {
+    fn observe_inner(&mut self) -> Result<(bool, Vec<Node>)> {
         if self.child.try_wait()?.is_some() {
             self.nodes.clear();
             self.wins.clear();
@@ -563,7 +644,7 @@ impl Backend for DesktopBackend {
         Ok((true, Vec::new()))
     }
 
-    fn apply(&mut self, action: &Action) -> Result<()> {
+    fn apply_inner(&mut self, action: &Action) -> Result<()> {
         action
             .validate()
             .map_err(|e| not_applied(format!("{e:#}")))?;
@@ -592,8 +673,9 @@ impl Backend for DesktopBackend {
                 )
             })
             .ok_or_else(|| not_applied("target has no window ancestor"))?;
-        let name = action.target[pos].name.as_str();
-        let mut win = self.find_win(Some(name))?;
+        let (mut win, mut clip_depth) =
+            self.find_win_for_target(&action.target, pos, Some(&node))?;
+        let mut popup_win = is_popup_win(&win);
         let kbd = matches!(
             action.input,
             Input::Key { .. } | Input::ReplaceText { .. }
@@ -605,60 +687,70 @@ impl Backend for DesktopBackend {
         if !matches!(action.input, Input::Chord { .. })
             && (!kbd || !node.focused)
         {
-            let (cx, cy) = Self::node_click_point(&node, &win)?;
-            self.coords(&win, cx, cy, false)?;
+            let (cx, cy) =
+                node_click_point(&node, &win, &self.nodes, clip_depth)?;
+            self.coords(&win, cx, cy, false, false)?;
         }
-        let switched = self.last_win.as_deref() != Some(win.id.as_str());
-        if !win.focused {
-            self.focus(&win.id)?;
-        }
-        if switched {
-            let (sel, dl) = (
-                &action.target[..=pos],
-                Instant::now() + Duration::from_millis(250),
-            );
-            while !self.nodes.iter().any(|n| n.selector == sel && n.active)
-                && Instant::now() < dl
-            {
-                self.wait_for_change(Duration::from_millis(5))?;
-                let _ = self.snapshot();
+        // Never call focus_window on a mapped xdg_popup — activating a toplevel
+        // or focusing a popup dismisses the active popup grab.
+        if !popup_win {
+            let switched = self.last_win.as_deref() != Some(win.id.as_str());
+            let had_focus = win.focused;
+            if !had_focus {
+                self.focus(&win.id)?;
             }
-            if self.seen.insert(win.id.clone()) {
-                sleep(Duration::from_millis(20));
+            let mut waited_active = false;
+            if switched {
+                let (sel, dl) = (
+                    &action.target[..=pos],
+                    Instant::now() + Duration::from_millis(250),
+                );
+                while !self.nodes.iter().any(|n| n.selector == sel && n.active)
+                    && Instant::now() < dl
+                {
+                    waited_active = true;
+                    self.wait_for_change(Duration::from_millis(5))?;
+                    let _ = self.snapshot();
+                }
+                self.last_win = Some(win.id.clone());
             }
-            self.last_win = Some(win.id.clone());
-        }
-        if !win.focused || switched {
-            win = self.find_win(Some(name))?;
-            let snap =
-                self.snapshot().map_err(|e| not_applied(format!("{e:#}")))?;
-            node = action
-                .resolve(&snap)
-                .map_err(|e| not_applied(format!("{e:#}")))?
-                .clone();
+            if !had_focus || waited_active {
+                let snap = self
+                    .snapshot()
+                    .map_err(|e| not_applied(format!("{e:#}")))?;
+                node = action
+                    .resolve(&snap)
+                    .map_err(|e| not_applied(format!("{e:#}")))?
+                    .clone();
+                (win, clip_depth) =
+                    self.find_win_for_target(&action.target, pos, Some(&node))?;
+                popup_win = is_popup_win(&win);
+            }
         }
         if let Input::Chord { keys } = &action.input {
-            return self.input.press_chord(keys);
+            return self.compositor.press_chord(keys);
         }
         if matches!(action.input, Input::ReplaceText { .. }) && !node.editable {
             return Err(not_applied("not editable"));
         }
         if !kbd || !node.focused {
-            let (cx, cy) = Self::node_click_point(&node, &win)?;
-            let (ax, ay) = self.coords(&win, cx, cy, false)?;
+            let (cx, cy) =
+                node_click_point(&node, &win, &self.nodes, clip_depth)?;
+            let (ax, ay) = self.coords(&win, cx, cy, false, false)?;
             let prev_focused = self
                 .nodes
                 .iter()
                 .find(|n| n.focused)
                 .map(|n| n.selector.clone());
             let dbl = matches!(action.input, Input::DoubleClick);
-            self.input
-                .click(ax, ay, &self.mon, MouseButton::Left, dbl)?;
+            self.compositor.click(ax, ay, MouseButton::Left, dbl)?;
             if kbd {
                 let (dl, mut d) =
                     (Instant::now() + IO_TO, Duration::from_millis(2));
                 loop {
-                    let snap = self.snapshot()?;
+                    let snap = self
+                        .snapshot()
+                        .map_err(|e| not_applied(format!("{e:#}")))?;
                     if is_target_focused(
                         &snap,
                         action,
@@ -668,283 +760,169 @@ impl Backend for DesktopBackend {
                     ) {
                         break;
                     }
-                    let act = self.comp.active_window()?;
-                    ensure!(
-                        act.as_deref() == Some(win.id.as_str()),
-                        "unfocused"
-                    );
-                    ensure!(Instant::now() < dl, "target did not focus");
+                    if popup_win {
+                        let still_open =
+                            self.app_wins(true)?.iter().any(|w| w.id == win.id);
+                        if !still_open {
+                            return Err(not_applied("unfocused"));
+                        }
+                    } else {
+                        let act = self.compositor.active_window()?;
+                        if act.as_deref() != Some(win.id.as_str()) {
+                            return Err(not_applied("unfocused"));
+                        }
+                    }
+                    if Instant::now() >= dl {
+                        return Err(not_applied("target did not focus"));
+                    }
                     self.wait_for_change(d)?;
                     d = (d * 2).min(Duration::from_millis(25));
                 }
             }
         }
         match &action.input {
-            Input::ReplaceText { text } => self.input.replace_text(text),
-            Input::Key { key } => self.input.press_chord(&[*key]),
+            Input::ReplaceText { text } => self.compositor.replace_text(text),
+            Input::Key { key } => self.compositor.press_chord(&[*key]),
             _ => Ok(()),
         }
     }
 
-    fn apply_window(&mut self, action: &WindowAction) -> Result<()> {
+    fn apply_window_inner(
+        &mut self,
+        action: &WindowAction,
+    ) -> Result<(f64, f64)> {
+        let t_apply = self.profiler.enabled().then(Instant::now);
         action
             .validate()
             .map_err(|e| not_applied(format!("{e:#}")))?;
-        if let Some(a) = &mut self.a11y {
-            a.drain_events();
-        }
-        let seq = self.shots.as_ref().map_or(0, WaylandScreencast::visual_seq);
-        if !matches!(action, WindowAction::Wait) {
-            let win = self.find_win(None)?;
-            if !win.focused {
-                self.focus(&win.id)?;
+        let seq = if matches!(action, WindowAction::Wait) {
+            if let Some(a) = &mut self.a11y {
+                a.drain_events();
             }
+            self.compositor.visual_seq()
+        } else {
+            let win = self.find_win_none()?;
             use WindowAction as W;
-            match *action {
+            // Pre-validate coordinates before changing compositor focus.
+            let target_pt = match *action {
                 W::Click {
                     x,
                     y,
                     normalized: n,
+                    ..
+                }
+                | W::Scroll {
+                    x,
+                    y,
+                    normalized: n,
+                    ..
+                }
+                | W::Hover {
+                    x,
+                    y,
+                    normalized: n,
+                } => Some(self.coords(&win, x, y, n, true)?),
+                _ => None,
+            };
+            if !win.focused && !is_popup_win(&win) {
+                self.focus(&win.id)?;
+            }
+            // Capture visual_seq and drain AT-SPI events AFTER focus so a focus
+            // frame does not prematurely satisfy settle_after_window_input.
+            if let Some(a) = &mut self.a11y {
+                a.drain_events();
+            }
+            let seq = self.compositor.visual_seq();
+            match *action {
+                W::Click {
                     double: d,
                     button: b,
+                    ..
                 } => {
-                    let (ax, ay) = self.coords(&win, x, y, n)?;
-                    self.input.click(ax, ay, &self.mon, b, d)?;
+                    let (ax, ay) = target_pt.unwrap();
+                    self.compositor.click(ax, ay, b, d)?;
                 }
                 W::Scroll {
-                    x,
-                    y,
-                    normalized: n,
                     delta_x: dx,
                     delta_y: dy,
+                    ..
                 } => {
-                    let (ax, ay) = self.coords(&win, x, y, n)?;
-                    self.input.scroll(ax, ay, &self.mon, dx, dy)?;
+                    let (ax, ay) = target_pt.unwrap();
+                    self.compositor.scroll(ax, ay, dx, dy)?;
                 }
-                W::Hover {
-                    x,
-                    y,
-                    normalized: n,
-                } => {
-                    let (ax, ay) = self.coords(&win, x, y, n)?;
-                    self.input.hover(ax, ay, &self.mon)?;
+                W::Hover { .. } => {
+                    let (ax, ay) = target_pt.unwrap();
+                    self.compositor.hover(ax, ay)?;
                 }
-                W::Key { key } => self.input.press_chord(&[key])?,
-                W::Chord { ref keys } => self.input.press_chord(keys)?,
-                W::TypeText { ref text } => self.input.type_text(text)?,
+                W::Key { key } => self.compositor.press_chord(&[key])?,
+                W::Chord { ref keys } => self.compositor.press_chord(keys)?,
+                W::TypeText { ref text } => self.compositor.type_text(text)?,
                 W::Wait => {}
             }
-        }
+            seq
+        };
+        let apply_ms = t_apply.map_or(0.0, |t| ms(t.elapsed()));
+        let t_settle = self.profiler.enabled().then(Instant::now);
         self.settle_after_window_input(action, seq);
-        Ok(())
-    }
-
-    fn terminate(&mut self) -> Result<()> {
-        unsafe {
-            libc::kill(-(self.pid as libc::pid_t), libc::SIGKILL);
-        }
-        if self.child.try_wait()?.is_none() {
-            let _ = self.child.kill();
-        }
-        let _ = self.child.wait();
-        Ok(())
+        let settle_ms = t_settle.map_or(0.0, |t| ms(t.elapsed()));
+        Ok((apply_ms, settle_ms))
     }
 }
 
-fn focus_scope(target: &[Segment], win_pos: usize) -> &[Segment] {
-    let pos = target
-        .iter()
-        .rposition(|s| {
-            matches!(s.role.as_str(), "Dialog" | "Alert" | "Frame" | "Window")
-        })
-        .unwrap_or(win_pos);
-    &target[..=pos]
-}
-
-fn is_target_focused(
-    snap: &[Node],
-    action: &Action,
-    win_pos: usize,
-    (cx, cy): (f64, f64),
-    prev_focused: Option<&[Segment]>,
-) -> bool {
-    if resolve(snap, &action.target).is_ok_and(|n| n.focused) {
-        return true;
+fn terminate_once(
+    terminated: &mut bool,
+    pid: u32,
+    child: &mut Child,
+    on_first: impl FnOnce(),
+) -> Result<()> {
+    if *terminated {
+        return Ok(());
     }
-    let hit_bounds = |n: &Node| {
-        n.window_bounds.is_some_and(|[bx, by, bw, bh]| {
-            let (x0, y0) = (f64::from(bx), f64::from(by));
-            let (x1, y1) = (
-                f64::from(bx.saturating_add(bw)),
-                f64::from(by.saturating_add(bh)),
-            );
-            cx >= x0 && cx <= x1 && cy >= y0 && cy <= y1
-        })
-    };
-    if snap.iter().any(|n| {
-        n.focused
-            && (n.selector.starts_with(&action.target)
-                || (matches!(action.input, Input::ReplaceText { .. })
-                    && n.editable
-                    && prev_focused != Some(n.selector.as_slice())
-                    && hit_bounds(n)))
-    }) {
-        return true;
+    *terminated = true;
+    on_first();
+    unsafe {
+        libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
     }
-    // WAI-ARIA comboboxes with aria-activedescendant (e.g. Electron/Chromium
-    // command palettes) expose AT-SPI STATE_FOCUSED on the active popup option
-    // while DOM keyboard focus stays on the expanded editable ComboBox input.
-    let aria_combobox = resolve(snap, &action.target).is_ok_and(|t| {
-        t.editable
-            && t.expanded == Some(true)
-            && t.selector.last().is_some_and(|s| s.role == "ComboBox")
-    });
-    if aria_combobox {
-        let scope = focus_scope(&action.target, win_pos);
-        return snap.iter().any(|n| {
-            n.focused
-                && n.selector.starts_with(scope)
-                && n.selector.last().is_some_and(|s| {
-                    matches!(
-                        s.role.as_str(),
-                        "ListItem" | "MenuItem" | "TreeItem" | "TableCell"
-                    )
-                })
-        });
+    if child.try_wait()?.is_none() {
+        let _ = child.kill();
     }
-    false
+    let _ = child.wait();
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::Expectation;
-
-    fn seg(role: &str, name: &str) -> Segment {
-        Segment {
-            role: role.into(),
-            name: name.into(),
-            index: None,
-        }
-    }
-
-    fn node(
-        selector: Vec<Segment>,
-        focused: bool,
-        editable: bool,
-        expanded: Option<bool>,
-        window_bounds: Option<[i32; 4]>,
-    ) -> Node {
-        Node {
-            selector,
-            enabled: true,
-            showing: true,
-            focused,
-            selected: false,
-            editable,
-            checked: None,
-            expanded,
-            pressed: None,
-            actions: Vec::new(),
-            window_bounds,
-            text: Some(String::new()),
-            value: None,
-            active: false,
-        }
-    }
 
     #[test]
-    fn aria_combobox_activedescendant_focus_is_scoped_and_requires_expanded() {
-        let combo_sel = vec![
-            seg("Application", "electron"),
-            seg("Frame", "T3 Code"),
-            seg("Dialog", "Command palette"),
-            seg("ComboBox", "Search..."),
-        ];
-        let item_in_dlg = vec![
-            seg("Application", "electron"),
-            seg("Frame", "T3 Code"),
-            seg("Dialog", "Command palette"),
-            seg("ListBox", ""),
-            seg("ListItem", "New project"),
-        ];
-        let item_outside_dlg = vec![
-            seg("Application", "electron"),
-            seg("Frame", "T3 Code"),
-            seg("ListItem", "Sidebar item"),
-        ];
-        let action = Action {
-            target: combo_sel.clone(),
-            input: Input::ReplaceText {
-                text: "hello".into(),
-            },
-            expect: Expectation::Text {
-                target: combo_sel.clone(),
-                value: "hello".into(),
-            },
-        };
+    fn terminate_once_is_idempotent() {
+        let mut cmd = Command::new("sleep");
+        cmd.arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setpgid(0, 0) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut child = cmd.spawn().unwrap();
+        let pid = child.id();
+        let mut terminated = false;
+        let mut calls = 0u32;
 
-        // Expanded editable ComboBox + focused ListItem inside same Dialog => focused.
-        let snap_ok = vec![
-            node(
-                combo_sel.clone(),
-                false,
-                true,
-                Some(true),
-                Some([345, 76, 556, 35]),
-            ),
-            node(
-                item_in_dlg.clone(),
-                true,
-                false,
-                None,
-                Some([345, 150, 552, 48]),
-            ),
-        ];
-        assert!(is_target_focused(
-            &snap_ok,
-            &action,
-            1,
-            (623.0, 93.0),
-            Some(&item_in_dlg)
-        ));
+        terminate_once(&mut terminated, pid, &mut child, || calls += 1)
+            .unwrap();
+        assert!(terminated);
+        assert_eq!(calls, 1);
 
-        // Collapsed ComboBox must NOT match.
-        let snap_collapsed = vec![
-            node(
-                combo_sel.clone(),
-                false,
-                true,
-                Some(false),
-                Some([345, 76, 556, 35]),
-            ),
-            node(item_in_dlg, true, false, None, Some([345, 150, 552, 48])),
-        ];
-        assert!(!is_target_focused(
-            &snap_collapsed,
-            &action,
-            1,
-            (623.0, 93.0),
-            None
-        ));
-
-        // Focused ListItem outside the ComboBox's Dialog must NOT match.
-        let snap_outside = vec![
-            node(combo_sel, false, true, Some(true), Some([345, 76, 556, 35])),
-            node(
-                item_outside_dlg,
-                true,
-                false,
-                None,
-                Some([10, 100, 200, 30]),
-            ),
-        ];
-        assert!(!is_target_focused(
-            &snap_outside,
-            &action,
-            1,
-            (623.0, 93.0),
-            None
-        ));
+        // Second call (e.g. DesktopBackend::drop after Session::drop) is a pure no-op
+        // and must NOT re-signal the reaped PGID.
+        terminate_once(&mut terminated, pid, &mut child, || calls += 1)
+            .unwrap();
+        assert_eq!(calls, 1);
     }
 }
