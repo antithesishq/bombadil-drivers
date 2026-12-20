@@ -13,14 +13,14 @@ use smithay::{
     wayland::{compositor::get_role, shell::xdg::XDG_POPUP_ROLE},
 };
 
-use super::state::HeadlessState;
-use crate::{
-    input::{
+use super::{
+    keymap::{
         ALTGR_KEYCODE, MAX_EXTRA_CHARS, ascii_to_evdev, build_xkb_keymap,
         extra_slot_to_evdev,
     },
-    model::{Key, MouseButton},
+    state::HeadlessState,
 };
+use crate::model::{Key, MouseButton};
 
 impl HeadlessState {
     pub(crate) fn surface_under(

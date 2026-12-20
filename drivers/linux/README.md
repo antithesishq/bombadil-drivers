@@ -1,58 +1,41 @@
 # bombadil-linux
 
-Pure black-box Linux Wayland driver using AT-SPI2 over D-Bus and standard
-Wayland protocols, with an **opt-in embedded headless Wayland compositor
-(`--headless`)** powered by Smithay for compositor-agnostic parallel fuzzing
-(`--parallelism N`) on any Linux host or CI runner. The target app requires
-zero instrumentation, zero in-process hooks, and zero `LD_PRELOAD` or injected
-agents.
+Pure black-box Linux desktop driver using an embedded
+[Smithay](https://github.com/Smithay/smithay) Wayland compositor and AT-SPI2
+over D-Bus. Works on any Linux desktop (GNOME, KDE, Sway, Hyprland, Niri) and
+in headless CI/SSH runners with full `--parallelism N` isolation. Target apps
+require zero instrumentation, zero in-process hooks, and zero `LD_PRELOAD`.
 
 Build from the repository root with `nix build .#linux`, or enter
 `nix develop .#linux` and run `cargo test --manifest-path drivers/linux/Cargo.toml`.
 
-## Architecture (Pure Black-Box OS Boundaries)
+## Architecture
 
-- **Embedded Headless Wayland Compositor (`headless/`, opt-in `--headless`)**:
-  In-process [Smithay](https://github.com/Smithay/smithay) Wayland compositor
-  with `PixmanRenderer` offscreen screenshots, `xdg-shell` toplevel/popup
-  management, `xdg-decoration`, `wl_shm`, `wl_seat` pointer/keyboard (sharing
-  the dynamic XKB `FOUR_LEVEL` Unicode keymap), `wl_data_device`,
-  `wp_viewporter`, and commit-driven visual settling. Each run gets its own
-  private `XDG_RUNTIME_DIR`, `WAYLAND_DISPLAY` socket, isolated
-  `XDG_{CONFIG,DATA,CACHE,STATE}_HOME` (disable with `--share-xdg`), and
-  private `dbus-daemon` + `at-spi2-registryd` bus (`headless/bus.rs`), enabling
-  safe concurrent `--parallelism N` fuzzing without an external compositor.
-
+- **Embedded Wayland Compositor (`compositor/`)**: In-process Smithay Wayland
+  compositor (`PixmanRenderer`, `xdg-shell` toplevel/popup management,
+  `xdg-decoration`, `wl_shm`, `wl_seat` pointer/keyboard with dynamic XKB
+  `FOUR_LEVEL` Unicode keymaps, `wl_data_device`, `wp_viewporter`, and
+  commit-driven visual settling). Every run gets a private `XDG_RUNTIME_DIR`,
+  private `WAYLAND_DISPLAY` socket, isolated `XDG_{CONFIG,DATA,CACHE,STATE}_HOME`
+  (disable with `--share-xdg`), and private `dbus-daemon` + `at-spi2-registryd`
+  bus (`compositor/bus.rs`).
+- **Visible Preview & Headless Mode (`compositor/preview.rs`)**: Like
+  `bombadil` for browsers, `bombadil-linux run` opens a passive host Wayland
+  preview window by default so you can watch the session without hijacking your
+  host mouse or keyboard. Pass `--headless` to skip the preview window for
+  parallel fuzzing or headless CI/SSH environments (if `WAYLAND_DISPLAY` is
+  unset without `--headless`, `bombadil-linux` fails with a clear error).
 - **Accessibility & Settling (`accessibility.rs`)**: Reads the target app's
-  AT-SPI2 tree over `org.a11y.Bus` via single-RTT `org.a11y.atspi.Cache.GetItems`
-  (supporting both modern and Qt 6 legacy cache signatures, with automatic
-  pipelined BFS fallback for Chromium/Electron or apps without a populated
-  cache), hydrates fresh `Component.GetExtents`, `Text`, and `Value` plus cached
-  `Action` names concurrently, and watches coalesced
-  `org.a11y.atspi.Event.{Object,Window}` signals on a dedicated bus thread for
-  sub-millisecond settling. Apps that do not
-  expose an AT-SPI2 tree (such as native Wayland / GPUI / wgpu / SDL apps)
-  automatically operate in window-only mode using live compositor window
-  metadata (`state.windows`) and `WindowAction` inputs. Use
-  `bombadil-linux inspect --pid <PID>` to dump a process's AT-SPI2 nodes.
-- **Compositor IPC (`compositor.rs`)**: Auto-detects Hyprland
-  (`$XDG_RUNTIME_DIR/hypr/$HYPRLAND_INSTANCE_SIGNATURE/.socket.sock`) or Sway
-  (`$SWAYSOCK`, i3-IPC binary protocol) over direct Unix sockets. Single
-  unrotated scale-1 monitor at `(0, 0)` is supported.
-- **Input (`input.rs`)**: Persistent pure-Rust Wayland
-  `zwlr_virtual_pointer_manager_v1` and `zwp_virtual_keyboard_manager_v1`
-  client (works unprivileged on headless Sway / wlroots / Hyprland without
-  `/dev/uinput`), supporting left/right/middle click, double-click, scroll,
-  hover, full keyboard keys, modifier chords, multiline ASCII, and Unicode text
-  typing via dynamic XKB `FOUR_LEVEL` keymaps.
-- **Screenshots & Damage Settling (`screenshot.rs`)**: Enabled by default in
-  local mode (matching `bombadil-browser`: JPEG Q=50, graceful fallback if
-  screencopy is absent, `--no-screenshots` to disable). Runs an asynchronous
-  background `WaylandScreencast` thread over `zwlr-screencopy-v1`
-  (`copy_with_damage`) with a reused `memfd` SHM buffer, frame-hash
-  deduplication, and damage-driven quiescence (`wait_for_frame` wakes
-  immediately on compositor damage up to `--settle-ms`, default `40ms` matching
-  `bombadil-browser`).
+  AT-SPI2 tree over its private `org.a11y.Bus` via single-RTT
+  `org.a11y.atspi.Cache.GetItems` (with pipelined BFS fallback for apps without
+  a populated cache), hydrates `Component.GetExtents`, `Text`, `Value`, and
+  cached `Action` names concurrently, and watches coalesced AT-SPI2 signals on
+  a dedicated bus thread. Apps without AT-SPI2 automatically run in window-only
+  mode using compositor window metadata (`state.windows`) and `WindowAction`.
+  Use `bombadil-linux inspect --pid <PID>` to dump a process's AT-SPI2 nodes.
+- **Screenshots (`compositor/render.rs`, `screenshot.rs`)**: Enabled by default
+  (JPEG Q=50 matching `bombadil-browser`, `--no-screenshots` to disable) with
+  incremental Pixman damage tracking and `visual_seq` + content-hash caching.
 - **Journals, Processes & VM Control**: Scoped `journalctl` collection
   (`journal.rs`), `/proc` process snapshots and `pidfd` SIGKILL
   (`processes.rs`), and host-side QEMU QMP + guest transport (`machine.rs`,
@@ -60,10 +43,20 @@ Build from the repository root with `nix build .#linux`, or enter
 
 ## Run
 
-### Headless Mode (Embedded Smithay Compositor — Parallel-Safe)
+### Local Run (Visible Preview Window)
 
-Run any Wayland app without an external compositor, on GNOME/KDE/X11/SSH/CI,
-with full `--parallelism N` isolation:
+Opens a single isolated Wayland window showing the target app without touching
+your host cursor or keyboard:
+
+```sh
+bombadil external test --specification drivers/linux/examples/fixture.spec.ts \
+  --time-limit 30s -- \
+  ./result/bin/bombadil-linux run -- python3 drivers/linux/examples/fixture.py
+```
+
+### Headless & Parallel Fuzzing
+
+Pass `--headless` for CI, SSH, or concurrent `--parallelism N` fuzzing:
 
 ```sh
 bombadil external fuzz --specification drivers/linux/examples/fixture.spec.ts \
@@ -72,41 +65,27 @@ bombadil external fuzz --specification drivers/linux/examples/fixture.spec.ts \
   -- python3 drivers/linux/examples/fixture.py
 ```
 
-Headless flags on `bombadil-linux run`:
-- `--headless` (starts an embedded Smithay Wayland compositor + private per-run D-Bus/AT-SPI2 bus; does not require `--enable-input`)
-- `--headless-size <WxH>` (virtual output dimensions, default `1280x720`)
-- `--share-xdg` (keep host `XDG_{CONFIG,DATA,CACHE,STATE}_HOME` instead of isolating per run)
-
-### Existing Wayland Session (Sway / Hyprland)
-
-Run directly inside a disposable Sway or Hyprland session with
-`at-spi-bus-launcher` running:
-
-```sh
-bombadil external test --specification drivers/linux/examples/fixture.spec.ts \
-  --time-limit 30s -- \
-  ./result/bin/bombadil-linux run --enable-input \
-  -- python3 drivers/linux/examples/fixture.py
-```
-
 Common flags on `bombadil-linux run`:
-- `--processes` (`/proc` snapshots are opt-in for local runs and enabled automatically with `--vm-config`)
-- `--no-screenshots`, `--screenshot-quality <1..=100>` (default: enabled in local/headless mode at JPEG Q=50, matching `bombadil-browser`)
-- `--settle-ms <0..=5000>` (max damage/commit-wait budget for `WindowAction` inputs, default `40ms` with screenshots or `--headless`, `16ms` fixed otherwise)
+- `--headless` (run without opening a preview window on the host Wayland display)
+- `--size <WxH>` (virtual output dimensions, default `1280x720`)
+- `--share-xdg` (keep host `XDG_{CONFIG,DATA,CACHE,STATE}_HOME` instead of isolating per run)
+- `--processes` (`/proc` snapshots; opt-in locally, automatic with `--vm-config`)
+- `--no-screenshots`, `--screenshot-quality <1..=100>` (default JPEG Q=50)
+- `--settle-ms <0..=5000>` (max commit-wait budget for `WindowAction`, default `40ms`)
 - `--outcome-seconds <1..=10>` (deadline for action expectations, default `3`)
 - `--profile` (log startup breakdown, per-step latencies, screenshot cache hits, and peak RSS to `stderr`)
 
 ### Remote / Disposable VM Agent Mode
 
-Run `bombadil-linux agent --enable-input` inside the disposable desktop guest.
-Supply its transport as a JSON argv array, for example
-`["ssh","-T","guest","/path/to/bombadil-linux","agent","--enable-input"]`.
-The transport must preserve stdin/stdout; diagnostics go to stderr. Then:
+Run `bombadil-linux agent` inside the disposable guest (uses the same embedded
+headless Smithay compositor; no desktop session required in the VM). Supply its
+transport as a JSON argv array, for example
+`["ssh","-T","guest","/path/to/bombadil-linux","agent"]`:
 
 ```sh
 bombadil external fuzz --specification drivers/linux/examples/fixture.spec.ts \
   --time-limit-fuzz 2m --time-limit-run 30s -- \
-  ./result/bin/bombadil-linux run --enable-input \
+  ./result/bin/bombadil-linux run \
   --agent-command /path/to/agent.json -- python3 /guest/path/fixture.py
 ```
 

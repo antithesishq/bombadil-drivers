@@ -1,10 +1,12 @@
 pub mod bus;
 mod input;
+mod keymap;
+mod preview;
 mod render;
 mod state;
 
 use std::{
-    fs,
+    env, fs,
     path::{Path, PathBuf},
     process::Command,
     sync::{
@@ -17,6 +19,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
+use serde::Deserialize;
 use smithay::reexports::{
     calloop::{
         EventLoop, Interest, LoopSignal, Mode, PostAction,
@@ -30,45 +33,66 @@ use tempfile::TempDir;
 
 use self::{
     bus::{PrivateBus, ensure_private_dir_mode},
+    preview::PreviewWindow,
     render::CaptureResult,
     state::{ClientState, HeadlessState, VisualState},
 };
 use crate::{
-    compositor::Monitor,
     model::{Key, MouseButton, WindowInfo},
     screenshot::ScreenshotBlob,
 };
 
-pub const DEFAULT_HEADLESS_WIDTH: u32 = 1280;
-pub const DEFAULT_HEADLESS_HEIGHT: u32 = 720;
+pub const DEFAULT_WIDTH: u32 = 1280;
+pub const DEFAULT_HEIGHT: u32 = 720;
 const WAYLAND_SOCKET_NAME: &str = "wayland-0";
 const CMD_TIMEOUT: Duration = Duration::from_secs(10);
 
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
+pub struct Monitor {
+    pub x: i32,
+    pub y: i32,
+    pub scale: f64,
+    pub transform: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
 #[derive(Clone, Debug)]
-pub struct HeadlessConfig {
+pub struct CompositorConfig {
     pub width: u32,
     pub height: u32,
+    /// When `false`, opens a passive host Wayland preview window showing the
+    /// live framebuffer (requires `WAYLAND_DISPLAY` unless `host_wayland_socket`
+    /// is set). When `true`, runs completely offscreen.
+    pub headless: bool,
     pub screenshots: bool,
     pub screenshot_quality: u8,
     pub private_bus: bool,
     pub isolate_xdg: bool,
+    pub title: String,
+    /// Optional explicit host Wayland socket path for the preview window (used
+    /// by tests to avoid mutating process-global environment variables).
+    pub host_wayland_socket: Option<PathBuf>,
 }
 
-impl Default for HeadlessConfig {
+impl Default for CompositorConfig {
     fn default() -> Self {
         Self {
-            width: DEFAULT_HEADLESS_WIDTH,
-            height: DEFAULT_HEADLESS_HEIGHT,
+            width: DEFAULT_WIDTH,
+            height: DEFAULT_HEIGHT,
+            headless: true,
             screenshots: true,
             screenshot_quality: crate::screenshot::DEFAULT_JPEG_QUALITY,
             private_bus: true,
             isolate_xdg: true,
+            title: "Bombadil".into(),
+            host_wayland_socket: None,
         }
     }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
-pub struct HeadlessStartupTimings {
+pub struct CompositorStartupTimings {
     pub private_bus_ms: f64,
     pub compositor_ms: f64,
 }
@@ -81,7 +105,7 @@ pub fn parse_size(raw: &str) -> Result<(u32, u32)> {
     let h: u32 = h.parse().context("invalid height")?;
     ensure!(
         (64..=7680).contains(&w) && (64..=4320).contains(&h),
-        "headless size {w}x{h} out of range (64..=7680 x 64..=4320)"
+        "size {w}x{h} out of range (64..=7680 x 64..=4320)"
     );
     Ok((w, h))
 }
@@ -114,19 +138,21 @@ struct RpcChannel {
     next_id: u64,
 }
 
-/// Embedded in-process Smithay headless Wayland compositor.
+/// Embedded in-process Smithay Wayland compositor.
 ///
 /// Each instance owns a private `XDG_RUNTIME_DIR`, a private `WAYLAND_DISPLAY`
 /// socket, and (optionally) a private D-Bus + AT-SPI2 bus, allowing arbitrary
-/// parallel Bombadil runs (`--parallelism N`) on any Linux host without an
-/// external Wayland compositor.
-pub struct HeadlessCompositor {
+/// parallel Bombadil runs (`--parallelism N`) on any Linux host. When
+/// `headless` is `false`, frames are also presented to a passive host Wayland
+/// preview window without hijacking host input.
+pub struct Compositor {
     runtime_dir: TempDir,
     socket_name: String,
     monitor: Monitor,
+    headless: bool,
     screenshots_enabled: bool,
     isolate_xdg: bool,
-    timings: HeadlessStartupTimings,
+    timings: CompositorStartupTimings,
     rpc: Mutex<RpcChannel>,
     shot_cache: Mutex<Option<(u64, ScreenshotBlob)>>,
     loop_signal: LoopSignal,
@@ -138,36 +164,59 @@ pub struct HeadlessCompositor {
 struct LoopData {
     display: Display<HeadlessState>,
     state: HeadlessState,
+    preview: Option<PreviewWindow>,
     signal: LoopSignal,
     reply_tx: mpsc::Sender<(u64, Reply)>,
     dirty: Arc<AtomicBool>,
+}
+
+struct LoopConfig {
+    socket_path: PathBuf,
+    width: u32,
+    height: u32,
+    headless: bool,
+    title: String,
+    host_wayland_socket: Option<PathBuf>,
+    screenshots: bool,
+    screenshot_quality: u8,
 }
 
 fn create_runtime_dir() -> Result<TempDir> {
     let dir = tempfile::Builder::new()
         .prefix("bombadil-wl-")
         .tempdir()
-        .context("create headless runtime dir")?;
+        .context("create compositor runtime dir")?;
     // Linux `sockaddr_un::sun_path` is 108 bytes including NUL; leave room for
     // `/session.bus` / `/wayland-0`. Fall back to `/tmp` if `$TMPDIR` is long.
     if dir.path().join("session.bus").as_os_str().len() >= 100 {
         return tempfile::Builder::new()
             .prefix("bwl-")
             .tempdir_in("/tmp")
-            .context("create short headless runtime dir in /tmp");
+            .context("create short compositor runtime dir in /tmp");
     }
     Ok(dir)
 }
 
-impl HeadlessCompositor {
-    pub fn start(cfg: HeadlessConfig) -> Result<Self> {
+impl Compositor {
+    pub fn start(cfg: CompositorConfig) -> Result<Self> {
         ensure!(
             (64..=7680).contains(&cfg.width)
                 && (64..=4320).contains(&cfg.height),
-            "invalid headless size {}x{}",
+            "invalid size {}x{}",
             cfg.width,
             cfg.height
         );
+
+        // Fail fast with a clear message before spawning private daemons if a
+        // visible preview window was requested without a host Wayland display.
+        if !cfg.headless && cfg.host_wayland_socket.is_none() {
+            let has_display =
+                env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+            ensure!(
+                has_display,
+                "no Wayland display available (WAYLAND_DISPLAY is unset); pass --headless to run without a visible window"
+            );
+        }
 
         let runtime_dir = create_runtime_dir()?;
         ensure_private_dir_mode(runtime_dir.path())?;
@@ -187,42 +236,42 @@ impl HeadlessCompositor {
             Condvar::new(),
         ));
 
-        // Spawn the Smithay compositor thread FIRST so its XKB + socket setup
-        // overlaps concurrently with PrivateBus startup.
+        // Spawn the Smithay compositor thread FIRST so its XKB + socket +
+        // optional preview setup overlaps concurrently with PrivateBus startup.
         let (tx, rx) = channel::channel::<(u64, Cmd)>();
         let (reply_tx, reply_rx) = mpsc::channel::<(u64, Reply)>();
         let (ready_tx, ready_rx) =
             mpsc::sync_channel::<Result<(Monitor, LoopSignal, f64)>>(1);
         let vis_bg = visual.clone();
-        let w = cfg.width;
-        let h = cfg.height;
-        let shots = cfg.screenshots;
-        let qual = cfg.screenshot_quality;
+        let loop_cfg = LoopConfig {
+            socket_path,
+            width: cfg.width,
+            height: cfg.height,
+            headless: cfg.headless,
+            title: cfg.title,
+            host_wayland_socket: cfg.host_wayland_socket,
+            screenshots: cfg.screenshots,
+            screenshot_quality: cfg.screenshot_quality,
+        };
 
         let thread = thread::Builder::new()
-            .name("smithay-headless".into())
+            .name("smithay-compositor".into())
             .spawn(move || {
                 let res = run_compositor_loop(
-                    socket_path,
-                    w,
-                    h,
-                    shots,
-                    qual,
+                    loop_cfg,
                     rx,
                     reply_tx,
                     vis_bg.clone(),
                     ready_tx,
                 );
                 if let Err(e) = res {
-                    eprintln!(
-                        "[bombadil-linux] headless compositor error: {e:#}"
-                    );
+                    eprintln!("[bombadil-linux] compositor error: {e:#}");
                 }
                 let (mu, cv) = &*vis_bg;
                 mu.lock().unwrap_or_else(|e| e.into_inner()).alive = false;
                 cv.notify_all();
             })
-            .context("spawn smithay headless thread")?;
+            .context("spawn smithay compositor thread")?;
 
         let t_bus = Instant::now();
         let bus = if cfg.private_bus {
@@ -253,7 +302,7 @@ impl HeadlessCompositor {
                     drop(tx);
                     drop(reply_rx);
                     let _ = thread.join();
-                    bail!("headless compositor startup timeout");
+                    bail!("compositor startup timeout");
                 }
             };
 
@@ -261,9 +310,10 @@ impl HeadlessCompositor {
             runtime_dir,
             socket_name: WAYLAND_SOCKET_NAME.into(),
             monitor,
+            headless: cfg.headless,
             screenshots_enabled: cfg.screenshots,
             isolate_xdg: cfg.isolate_xdg,
-            timings: HeadlessStartupTimings {
+            timings: CompositorStartupTimings {
                 private_bus_ms,
                 compositor_ms,
             },
@@ -278,6 +328,10 @@ impl HeadlessCompositor {
             bus,
             thread: Some(thread),
         })
+    }
+
+    pub fn is_headless(&self) -> bool {
+        self.headless
     }
 
     pub fn runtime_dir(&self) -> &Path {
@@ -304,11 +358,11 @@ impl HeadlessCompositor {
         self.monitor
     }
 
-    pub fn startup_timings(&self) -> HeadlessStartupTimings {
+    pub fn startup_timings(&self) -> CompositorStartupTimings {
         self.timings
     }
 
-    /// Configures a child process to attach exclusively to this headless
+    /// Configures a child process to attach exclusively to this embedded
     /// Wayland compositor and its isolated runtime/D-Bus environment.
     pub fn configure_child(&self, cmd: &mut Command) {
         let dir = self.runtime_dir.path();
@@ -356,23 +410,23 @@ impl HeadlessCompositor {
         let tx = rpc
             .tx
             .as_ref()
-            .ok_or_else(|| anyhow!("headless compositor shut down"))?;
+            .ok_or_else(|| anyhow!("compositor shut down"))?;
         tx.send((id, cmd))
-            .map_err(|_| anyhow!("headless compositor stopped"))?;
+            .map_err(|_| anyhow!("compositor stopped"))?;
         let dl = Instant::now() + CMD_TIMEOUT;
         loop {
             let rem = dl.saturating_duration_since(Instant::now());
             if rem.is_zero() {
-                bail!("headless compositor request timed out");
+                bail!("compositor request timed out");
             }
             match rpc.rx.recv_timeout(rem) {
                 Ok((rid, reply)) if rid == id => return Ok(reply),
                 Ok(_) => continue,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                    bail!("headless compositor request timed out");
+                    bail!("compositor request timed out");
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    bail!("headless compositor stopped");
+                    bail!("compositor stopped");
                 }
             }
         }
@@ -508,7 +562,7 @@ impl HeadlessCompositor {
     }
 }
 
-impl Drop for HeadlessCompositor {
+impl Drop for Compositor {
     fn drop(&mut self) {
         if let Some(tx) =
             self.rpc.lock().unwrap_or_else(|e| e.into_inner()).tx.take()
@@ -522,19 +576,31 @@ impl Drop for HeadlessCompositor {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn run_compositor_loop(
-    socket_path: PathBuf,
-    width: u32,
-    height: u32,
-    screenshots: bool,
-    screenshot_quality: u8,
+    cfg: LoopConfig,
     rx: channel::Channel<(u64, Cmd)>,
     reply_tx: mpsc::Sender<(u64, Reply)>,
     visual: Arc<(Mutex<VisualState>, Condvar)>,
     ready_tx: mpsc::SyncSender<Result<(Monitor, LoopSignal, f64)>>,
 ) -> Result<()> {
     let t0 = Instant::now();
+    let preview = if cfg.headless {
+        None
+    } else {
+        match PreviewWindow::connect(
+            cfg.width,
+            cfg.height,
+            &cfg.title,
+            cfg.host_wayland_socket.as_deref(),
+        ) {
+            Ok(p) => Some(p),
+            Err(e) => {
+                let _ = ready_tx.send(Err(anyhow!("{e:#}")));
+                return Err(e);
+            }
+        }
+    };
+
     let mut event_loop: EventLoop<'static, LoopData> =
         match EventLoop::try_new() {
             Ok(el) => el,
@@ -558,10 +624,10 @@ fn run_compositor_loop(
     let dh = display.handle();
     let state = match HeadlessState::new(
         dh.clone(),
-        width,
-        height,
-        screenshots,
-        screenshot_quality,
+        cfg.width,
+        cfg.height,
+        cfg.screenshots,
+        cfg.screenshot_quality,
         visual,
         dirty.clone(),
     ) {
@@ -572,11 +638,14 @@ fn run_compositor_loop(
         }
     };
 
-    let listener = match ListeningSocket::bind_absolute(socket_path.clone()) {
+    let listener = match ListeningSocket::bind_absolute(cfg.socket_path.clone())
+    {
         Ok(s) => s,
         Err(e) => {
-            let err =
-                anyhow!("bind Wayland socket {}: {e}", socket_path.display());
+            let err = anyhow!(
+                "bind Wayland socket {}: {e}",
+                cfg.socket_path.display()
+            );
             let _ = ready_tx.send(Err(anyhow!("{err:#}")));
             return Err(err);
         }
@@ -615,6 +684,25 @@ fn run_compositor_loop(
         })
         .map_err(|e| anyhow!("insert display source: {e}"))?;
 
+    if let Some(p) = &preview {
+        let preview_fd = p.poll_fd()?;
+        let preview_source =
+            Generic::new(preview_fd, Interest::READ, Mode::Level);
+        handle
+            .insert_source(preview_source, |_, _, data: &mut LoopData| {
+                let Some(p) = data.preview.as_mut() else {
+                    return Ok(PostAction::Remove);
+                };
+                if !p.dispatch_nonblocking() {
+                    data.preview = None;
+                    return Ok(PostAction::Remove);
+                }
+                let _ = data.state.present_preview(p);
+                Ok(PostAction::Continue)
+            })
+            .map_err(|e| anyhow!("insert preview source: {e}"))?;
+    }
+
     handle
         .insert_source(rx, |event, _, data: &mut LoopData| match event {
             channel::Event::Msg((id, cmd)) => {
@@ -632,6 +720,9 @@ fn run_compositor_loop(
     handle
         .insert_source(timer, |_, _, data: &mut LoopData| {
             data.state.send_all_frames();
+            if let Some(p) = data.preview.as_mut() {
+                let _ = data.state.present_preview(p);
+            }
             let _ = data.display.flush_clients();
             TimeoutAction::ToDuration(Duration::from_millis(16))
         })
@@ -642,6 +733,7 @@ fn run_compositor_loop(
     let mut data = LoopData {
         display,
         state,
+        preview,
         signal: signal.clone(),
         reply_tx,
         dirty,
@@ -654,9 +746,12 @@ fn run_compositor_loop(
             if data.dirty.load(Ordering::Acquire) {
                 data.state.prune_dead();
             }
+            if let Some(p) = data.preview.as_mut() {
+                let _ = data.state.present_preview(p);
+            }
             let _ = data.display.flush_clients();
         })
-        .map_err(|e| anyhow!("headless event loop error: {e}"))?;
+        .map_err(|e| anyhow!("compositor event loop error: {e}"))?;
     Ok(())
 }
 

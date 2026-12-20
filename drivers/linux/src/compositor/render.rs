@@ -17,22 +17,29 @@ use smithay::{
     utils::Size,
 };
 
+use super::preview::PreviewWindow;
 use crate::screenshot::{ScreenshotBlob, encode_jpeg_with_cap, frame_hash};
 
-/// Encapsulated Pixman offscreen screenshot capture with:
-/// - `visual_seq` fast-path (skips rendering & encoding when no surface committed)
+/// Encapsulated Pixman offscreen renderer shared by JPEG screenshot capture and
+/// the optional host Wayland preview window:
+/// - `visual_seq` fast-path (skips rendering when no surface committed)
 /// - persistent offscreen `pixman::Image` with incremental damage (`age = 1`)
-/// - zero-copy pixel readback directly from Pixman memory (no `copy_framebuffer` blit)
-/// - content-hash deduplication
+/// - zero-copy pixel readback directly from Pixman memory
+/// - `render_gen` + content-hash deduplication so preview + screenshot never
+///   double-render the same frame
 pub(crate) struct PixmanCapture {
     renderer: PixmanRenderer,
     damage_tracker: OutputDamageTracker,
     offscreen: Option<pixman::Image<'static, 'static>>,
+    packed_scratch: Vec<u8>,
     width: u32,
     height: u32,
     quality: u8,
     enabled: bool,
-    last_seq: Option<u64>,
+    last_render_seq: Option<u64>,
+    render_gen: u64,
+    last_encoded_seq: Option<u64>,
+    last_encoded_gen: u64,
     last_hash: Option<u64>,
     last_blob: Option<ScreenshotBlob>,
     last_jpeg_cap: usize,
@@ -59,39 +66,31 @@ impl PixmanCapture {
             renderer,
             damage_tracker,
             offscreen: None,
+            packed_scratch: Vec::new(),
             width,
             height,
             quality,
             enabled,
-            last_seq: None,
+            last_render_seq: None,
+            render_gen: 0,
+            last_encoded_seq: None,
+            last_encoded_gen: 0,
             last_hash: None,
             last_blob: None,
             last_jpeg_cap: 32 * 1024,
         })
     }
 
-    pub(crate) fn capture(
+    fn ensure_rendered(
         &mut self,
         output: &Output,
         space: &Space<Window>,
         visual_seq: u64,
-    ) -> Result<CaptureResult> {
-        if !self.enabled {
-            return Ok(CaptureResult {
-                blob: None,
-                cached: false,
-            });
-        }
-        // Fast path: nothing committed since last render -> zero render/encode cost.
-        if self.last_seq == Some(visual_seq)
-            && let Some(blob) = &self.last_blob
+    ) -> Result<()> {
+        if self.last_render_seq == Some(visual_seq) && self.offscreen.is_some()
         {
-            return Ok(CaptureResult {
-                blob: Some(blob.clone()),
-                cached: true,
-            });
+            return Ok(());
         }
-
         let size: Size<i32, _> = (self.width as i32, self.height as i32).into();
         let fresh = self.offscreen.is_none();
         if fresh {
@@ -125,19 +124,15 @@ impl PixmanCapture {
             .map_err(|e| anyhow!("pixman render_output: {e}"))?;
             res.damage.is_some()
         };
-
-        if !fresh
-            && !damaged
-            && let Some(blob) = &self.last_blob
-        {
-            self.last_seq = Some(visual_seq);
-            return Ok(CaptureResult {
-                blob: Some(blob.clone()),
-                cached: true,
-            });
+        self.last_render_seq = Some(visual_seq);
+        if fresh || damaged {
+            self.render_gen = self.render_gen.wrapping_add(1);
         }
+        Ok(())
+    }
 
-        // Zero-copy readback directly from Pixman's CPU-backed image memory.
+    fn read_packed_rgba(&mut self) -> Result<&[u8]> {
+        let img = self.offscreen.as_mut().unwrap();
         let stride = img.stride();
         let h = img.height();
         let row_bytes = (self.width as usize) * 4;
@@ -148,26 +143,84 @@ impl PixmanCapture {
                 h
             );
         }
-        // SAFETY: `fb` is dropped above, `img` is exclusively borrowed, and
-        // `img.data()` points to `stride * h` valid bytes for `img`'s lifetime.
+        // SAFETY: no active renderer bind exists, `img` is exclusively borrowed,
+        // and `img.data()` points to `stride * h` valid bytes for `img`'s lifetime.
         let raw = unsafe {
             slice::from_raw_parts(img.data() as *const u8, stride * h)
         };
-        let mut packed = Vec::new();
-        let pixels = if stride == row_bytes {
-            &raw[..row_bytes * self.height as usize]
+        if stride == row_bytes {
+            Ok(&raw[..row_bytes * self.height as usize])
         } else {
-            packed.reserve(row_bytes * self.height as usize);
+            self.packed_scratch.clear();
+            self.packed_scratch
+                .reserve(row_bytes * self.height as usize);
             for r in 0..self.height as usize {
-                packed.extend_from_slice(
+                self.packed_scratch.extend_from_slice(
                     &raw[r * stride..r * stride + row_bytes],
                 );
             }
-            &packed
-        };
+            Ok(&self.packed_scratch)
+        }
+    }
 
-        let hash = frame_hash(pixels, self.width, self.height);
-        self.last_seq = Some(visual_seq);
+    pub(crate) fn present_preview(
+        &mut self,
+        output: &Output,
+        space: &Space<Window>,
+        visual_seq: u64,
+        preview: &mut PreviewWindow,
+    ) -> Result<()> {
+        if !preview.needs_present(visual_seq) {
+            return Ok(());
+        }
+        self.ensure_rendered(output, space, visual_seq)?;
+        let pixels = self.read_packed_rgba()?;
+        let _ = preview.present_rgba(pixels, visual_seq)?;
+        Ok(())
+    }
+
+    pub(crate) fn capture(
+        &mut self,
+        output: &Output,
+        space: &Space<Window>,
+        visual_seq: u64,
+    ) -> Result<CaptureResult> {
+        if !self.enabled {
+            return Ok(CaptureResult {
+                blob: None,
+                cached: false,
+            });
+        }
+        // Fast path: nothing committed since last capture -> zero render/encode cost.
+        if self.last_encoded_seq == Some(visual_seq)
+            && let Some(blob) = &self.last_blob
+        {
+            return Ok(CaptureResult {
+                blob: Some(blob.clone()),
+                cached: true,
+            });
+        }
+
+        self.ensure_rendered(output, space, visual_seq)?;
+
+        if self.last_encoded_gen == self.render_gen
+            && let Some(blob) = &self.last_blob
+        {
+            self.last_encoded_seq = Some(visual_seq);
+            return Ok(CaptureResult {
+                blob: Some(blob.clone()),
+                cached: true,
+            });
+        }
+
+        let (w, h, quality, cap) =
+            (self.width, self.height, self.quality, self.last_jpeg_cap);
+        let hash = {
+            let pixels = self.read_packed_rgba()?;
+            frame_hash(pixels, w, h)
+        };
+        self.last_encoded_seq = Some(visual_seq);
+        self.last_encoded_gen = self.render_gen;
         if self.last_hash == Some(hash)
             && let Some(blob) = &self.last_blob
         {
@@ -177,14 +230,10 @@ impl PixmanCapture {
             });
         }
 
-        let blob = encode_jpeg_with_cap(
-            pixels,
-            self.width,
-            self.height,
-            ColorType::Rgba,
-            self.quality,
-            self.last_jpeg_cap,
-        )?;
+        let blob = {
+            let pixels = self.read_packed_rgba()?;
+            encode_jpeg_with_cap(pixels, w, h, ColorType::Rgba, quality, cap)?
+        };
         self.last_jpeg_cap = self
             .last_jpeg_cap
             .max(blob.bytes.len().saturating_add(4096));

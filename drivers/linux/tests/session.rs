@@ -489,22 +489,19 @@ fn window_actions_deserialize_and_validate_camel_case() {
 }
 
 #[test]
-fn cli_requires_explicit_input_before_touching_transport() {
+fn cli_requires_wayland_display_or_headless_before_starting_session() {
     let refused =
         std::process::Command::new(env!("CARGO_BIN_EXE_bombadil-linux"))
-            .args([
-                "run",
-                "--agent-command",
-                "does-not-exist.json",
-                "--",
-                "fixture",
-            ])
+            .args(["run", "--", "fixture"])
+            .env_remove("WAYLAND_DISPLAY")
             .output()
             .unwrap();
     assert!(!refused.status.success());
     assert!(refused.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&refused.stderr);
     assert!(
-        String::from_utf8_lossy(&refused.stderr).contains("input is disabled")
+        stderr.contains("WAYLAND_DISPLAY") && stderr.contains("--headless"),
+        "expected clear Wayland/--headless error, got: {stderr}"
     );
 }
 

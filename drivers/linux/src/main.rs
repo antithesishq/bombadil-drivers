@@ -11,14 +11,8 @@ use anyhow::{Result, ensure};
 use bombadil_linux::{
     accessibility::Accessibility,
     agent::{self, RemoteBackend},
-    backend::{
-        Backend, DEFAULT_DAMAGE_SETTLE_MS, DEFAULT_FIXED_SETTLE_MS,
-        DesktopBackend, DesktopConfig,
-    },
-    headless::{
-        DEFAULT_HEADLESS_HEIGHT, DEFAULT_HEADLESS_WIDTH, HeadlessConfig,
-        parse_size,
-    },
+    backend::{Backend, DEFAULT_SETTLE_MS, DesktopBackend, DesktopConfig},
+    compositor::{CompositorConfig, DEFAULT_HEIGHT, DEFAULT_WIDTH, parse_size},
     journal::LogOptions,
     machine::VmBackend,
     processes::{self, ProcessTarget},
@@ -29,7 +23,9 @@ use clap::{Parser, Subcommand};
 use serde::de::DeserializeOwned;
 
 #[derive(Parser)]
-#[command(about = "Pure black-box Linux desktop driver (Wayland / AT-SPI2)")]
+#[command(
+    about = "Pure black-box Linux desktop driver (Smithay Wayland / AT-SPI2)"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -46,10 +42,14 @@ enum Command {
         #[arg(long)]
         vm_uuid: String,
     },
-    /// Guest transport endpoint; keep this inside a disposable desktop VM.
+    /// Guest transport endpoint; runs apps inside the embedded headless Smithay compositor.
     Agent {
+        /// Virtual output size (WxH, e.g. 1280x720).
+        #[arg(long, value_parser = parse_size, default_value = "1280x720")]
+        size: (u32, u32),
+        /// Share host XDG_{CONFIG,DATA,CACHE,STATE}_HOME instead of isolating per run.
         #[arg(long)]
-        enable_input: bool,
+        share_xdg: bool,
     },
     Inspect {
         #[arg(long)]
@@ -57,24 +57,19 @@ enum Command {
     },
     /// Host-side version-0 JSONL driver for `bombadil external`.
     Run {
-        #[arg(long)]
-        enable_input: bool,
-        /// Run the app inside an embedded Smithay headless Wayland compositor
-        /// with an isolated Wayland socket and private D-Bus/AT-SPI bus (safe
-        /// for `--parallelism N`).
+        /// Run headlessly without opening a preview window on the host Wayland display.
         #[arg(long, conflicts_with_all = ["agent_command", "vm_config"])]
         headless: bool,
-        /// Virtual output size for `--headless` (WxH, e.g. 1280x720).
+        /// Virtual output size (WxH, e.g. 1280x720).
         #[arg(
             long,
-            requires = "headless",
+            conflicts_with_all = ["agent_command", "vm_config"],
             value_parser = parse_size,
             default_value = "1280x720"
         )]
-        headless_size: (u32, u32),
-        /// Share host XDG_{CONFIG,DATA,CACHE,STATE}_HOME in `--headless` mode
-        /// instead of isolating per run.
-        #[arg(long, requires = "headless")]
+        size: (u32, u32),
+        /// Share host XDG_{CONFIG,DATA,CACHE,STATE}_HOME instead of isolating per run.
+        #[arg(long, conflicts_with_all = ["agent_command", "vm_config"])]
         share_xdg: bool,
         #[arg(long)]
         agent_command: Option<PathBuf>,
@@ -104,6 +99,18 @@ enum Command {
 
 fn read_json<T: DeserializeOwned>(p: PathBuf) -> Result<T> {
     Ok(serde_json::from_reader(File::open(p)?)?)
+}
+
+fn preview_title(command: &[String]) -> String {
+    let name = command
+        .first()
+        .and_then(|s| std::path::Path::new(s).file_name())
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty());
+    match name {
+        Some(n) => format!("Bombadil — {n}"),
+        None => "Bombadil".into(),
+    }
 }
 
 static STOP_SIGNAL: AtomicI32 = AtomicI32::new(0);
@@ -213,20 +220,26 @@ fn main() -> Result<()> {
                 start_time_ticks,
             })
         }
-        Command::Agent { enable_input } => {
-            ensure!(enable_input, "input is disabled; pass --enable-input");
+        Command::Agent { size, share_xdg } => {
+            let (w, h) = size;
             agent::serve(|args, logs| {
                 DesktopBackend::launch(
                     args,
                     DesktopConfig {
-                        screenshots: false,
-                        screenshot_quality: DEFAULT_JPEG_QUALITY,
+                        compositor: CompositorConfig {
+                            width: if w > 0 { w } else { DEFAULT_WIDTH },
+                            height: if h > 0 { h } else { DEFAULT_HEIGHT },
+                            headless: true,
+                            screenshots: false,
+                            screenshot_quality: DEFAULT_JPEG_QUALITY,
+                            private_bus: true,
+                            isolate_xdg: !share_xdg,
+                            title: preview_title(args),
+                            host_wayland_socket: None,
+                        },
                         include_processes: true,
-                        window_settle: Duration::from_millis(
-                            DEFAULT_FIXED_SETTLE_MS,
-                        ),
+                        window_settle: Duration::from_millis(DEFAULT_SETTLE_MS),
                         logs,
-                        headless: None,
                         profile: false,
                     },
                 )
@@ -238,9 +251,8 @@ fn main() -> Result<()> {
             Ok(())
         }
         Command::Run {
-            enable_input,
             headless,
-            headless_size,
+            size,
             share_xdg,
             agent_command,
             vm_config,
@@ -254,10 +266,6 @@ fn main() -> Result<()> {
             profile,
             command,
         } => {
-            ensure!(
-                enable_input || headless,
-                "input is disabled; pass --enable-input (or --headless)"
-            );
             let to = Duration::from_secs(outcome_seconds);
             let stall = if vm_config.is_some() {
                 session::DEFAULT_STALL_TIMEOUT_MS
@@ -281,43 +289,37 @@ fn main() -> Result<()> {
                     RemoteBackend::launch(&a, command, logs()?, processes)
                 }),
                 (None, _) => {
+                    if !headless {
+                        let has_display = std::env::var_os("WAYLAND_DISPLAY")
+                            .is_some_and(|v| !v.is_empty());
+                        ensure!(
+                            has_display,
+                            "no Wayland display available (WAYLAND_DISPLAY is unset); pass --headless to run without a visible window"
+                        );
+                    }
                     let shots = !no_screenshots;
-                    let def = if shots || headless {
-                        DEFAULT_DAMAGE_SETTLE_MS
-                    } else {
-                        DEFAULT_FIXED_SETTLE_MS
+                    let (w, h) = size;
+                    let compositor = CompositorConfig {
+                        width: if w > 0 { w } else { DEFAULT_WIDTH },
+                        height: if h > 0 { h } else { DEFAULT_HEIGHT },
+                        headless,
+                        screenshots: shots,
+                        screenshot_quality,
+                        private_bus: true,
+                        isolate_xdg: !share_xdg,
+                        title: preview_title(&command),
+                        host_wayland_socket: None,
                     };
-                    let headless_cfg = headless.then(|| {
-                        let (w, h) = headless_size;
-                        HeadlessConfig {
-                            width: if w > 0 {
-                                w
-                            } else {
-                                DEFAULT_HEADLESS_WIDTH
-                            },
-                            height: if h > 0 {
-                                h
-                            } else {
-                                DEFAULT_HEADLESS_HEIGHT
-                            },
-                            screenshots: shots,
-                            screenshot_quality,
-                            private_bus: true,
-                            isolate_xdg: !share_xdg,
-                        }
-                    });
                     serve(to, stall, || {
                         DesktopBackend::launch(
                             &command,
                             DesktopConfig {
-                                screenshots: shots,
-                                screenshot_quality,
+                                compositor,
                                 include_processes: processes,
                                 window_settle: Duration::from_millis(
-                                    settle_ms.unwrap_or(def),
+                                    settle_ms.unwrap_or(DEFAULT_SETTLE_MS),
                                 ),
                                 logs: logs()?,
-                                headless: headless_cfg,
                                 profile,
                             },
                         )

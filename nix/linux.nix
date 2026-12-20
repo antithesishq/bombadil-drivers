@@ -30,8 +30,6 @@ let
         --prefix PATH : ${
           pkgs.lib.makeBinPath [
             pkgs.dbus
-            pkgs.hyprland
-            pkgs.ydotool
             pkgs.systemd
             pkgs.openssh
           ]

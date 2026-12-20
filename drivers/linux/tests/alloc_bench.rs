@@ -14,7 +14,7 @@ use std::{
 };
 
 use bombadil_linux::{
-    headless::{HeadlessCompositor, HeadlessConfig},
+    compositor::{Compositor, CompositorConfig},
     model::{Key, MouseButton},
 };
 use wayland_client::{
@@ -246,13 +246,14 @@ fn make_buf(
 #[test]
 #[ignore]
 fn profile_allocations_and_hotpaths() {
-    let hc = HeadlessCompositor::start(HeadlessConfig {
+    let hc = Compositor::start(CompositorConfig {
         width: 1280,
         height: 720,
         screenshots: true,
         screenshot_quality: 50,
         private_bus: false,
         isolate_xdg: true,
+        ..Default::default()
     })
     .unwrap();
 
@@ -283,14 +284,15 @@ fn profile_allocations_and_hotpaths() {
     q.roundtrip(&mut st).unwrap();
 
     // Measure startup allocations too.
-    measure_alloc("HeadlessCompositor::start(nobus)", 5, || {
-        let _c = HeadlessCompositor::start(HeadlessConfig {
+    measure_alloc("Compositor::start(nobus)", 5, || {
+        let _c = Compositor::start(CompositorConfig {
             width: 1280,
             height: 720,
             screenshots: true,
             screenshot_quality: 50,
             private_bus: false,
             isolate_xdg: true,
+            ..Default::default()
         })
         .unwrap();
     });

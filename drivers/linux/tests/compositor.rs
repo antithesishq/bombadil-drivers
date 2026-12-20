@@ -10,7 +10,7 @@ use std::{
 
 use bombadil_linux::{
     accessibility::Accessibility,
-    headless::{HeadlessCompositor, HeadlessConfig, parse_size},
+    compositor::{Compositor, CompositorConfig, parse_size},
     model::{Key, MouseButton},
 };
 use wayland_client::{
@@ -493,13 +493,14 @@ fn parse_size_accepts_valid_and_rejects_invalid() {
 
 #[test]
 fn headless_window_lifecycle_input_and_screenshots() {
-    let hc = HeadlessCompositor::start(HeadlessConfig {
+    let hc = Compositor::start(CompositorConfig {
         width: 640,
         height: 480,
         screenshots: true,
         screenshot_quality: 90,
         private_bus: false,
         isolate_xdg: true,
+        ..Default::default()
     })
     .expect("start headless compositor");
 
@@ -607,12 +608,12 @@ fn headless_window_lifecycle_input_and_screenshots() {
 
 #[test]
 fn headless_multi_window_focus_and_close_restores_focus() {
-    let hc = HeadlessCompositor::start(HeadlessConfig {
+    let hc = Compositor::start(CompositorConfig {
         width: 640,
         height: 480,
         screenshots: false,
         private_bus: false,
-        ..HeadlessConfig::default()
+        ..CompositorConfig::default()
     })
     .expect("start headless");
 
@@ -666,16 +667,16 @@ fn headless_multi_window_focus_and_close_restores_focus() {
 
 #[test]
 fn headless_private_dbus_and_atspi_isolation() {
-    let hc1 = HeadlessCompositor::start(HeadlessConfig {
+    let hc1 = Compositor::start(CompositorConfig {
         screenshots: false,
         private_bus: true,
-        ..HeadlessConfig::default()
+        ..CompositorConfig::default()
     })
     .expect("start hc1");
-    let hc2 = HeadlessCompositor::start(HeadlessConfig {
+    let hc2 = Compositor::start(CompositorConfig {
         screenshots: false,
         private_bus: true,
-        ..HeadlessConfig::default()
+        ..CompositorConfig::default()
     })
     .expect("start hc2");
 
@@ -722,13 +723,14 @@ fn headless_parallel_sessions_do_not_interfere() {
     let handles: Vec<_> = (0..4)
         .map(|idx| {
             thread::spawn(move || {
-                let hc = HeadlessCompositor::start(HeadlessConfig {
+                let hc = Compositor::start(CompositorConfig {
                     width: 320,
                     height: 240,
                     screenshots: true,
                     screenshot_quality: 60,
                     private_bus: true,
                     isolate_xdg: true,
+                    ..Default::default()
                 })
                 .expect("start parallel compositor");
 
@@ -770,12 +772,12 @@ fn headless_parallel_sessions_do_not_interfere() {
 
 #[test]
 fn headless_csd_dialog_geometry_maps_surface_coords_1_to_1() {
-    let hc = HeadlessCompositor::start(HeadlessConfig {
+    let hc = Compositor::start(CompositorConfig {
         width: 1280,
         height: 720,
         screenshots: false,
         private_bus: false,
-        ..HeadlessConfig::default()
+        ..CompositorConfig::default()
     })
     .expect("start headless");
 
@@ -842,13 +844,14 @@ fn headless_csd_dialog_geometry_maps_surface_coords_1_to_1() {
 
 #[test]
 fn headless_screenshot_cache_hits_when_unchanged() {
-    let hc = HeadlessCompositor::start(HeadlessConfig {
+    let hc = Compositor::start(CompositorConfig {
         width: 320,
         height: 240,
         screenshots: true,
         screenshot_quality: 75,
         private_bus: false,
         isolate_xdg: true,
+        ..Default::default()
     })
     .expect("start headless");
 
@@ -907,9 +910,9 @@ fn bench_headless_micro() {
     let mut start_bus = Vec::new();
     for _ in 0..5 {
         let t0 = Instant::now();
-        let hc = HeadlessCompositor::start(HeadlessConfig {
+        let hc = Compositor::start(CompositorConfig {
             private_bus: false,
-            ..HeadlessConfig::default()
+            ..CompositorConfig::default()
         })
         .unwrap();
         start_nobus
@@ -917,9 +920,9 @@ fn bench_headless_micro() {
     }
     for _ in 0..5 {
         let t0 = Instant::now();
-        let hc = HeadlessCompositor::start(HeadlessConfig {
+        let hc = Compositor::start(CompositorConfig {
             private_bus: true,
-            ..HeadlessConfig::default()
+            ..CompositorConfig::default()
         })
         .unwrap();
         start_bus
@@ -937,13 +940,14 @@ fn bench_headless_micro() {
     );
 
     // 2. Per-primitive latencies at 1280x720.
-    let hc = HeadlessCompositor::start(HeadlessConfig {
+    let hc = Compositor::start(CompositorConfig {
         width: 1280,
         height: 720,
         screenshots: true,
         screenshot_quality: 50,
         private_bus: false,
         isolate_xdg: true,
+        ..Default::default()
     })
     .unwrap();
     let (_conn, mut queue, mut st) = connect_client(&hc.socket_path());
@@ -1121,12 +1125,12 @@ fn map_popup(
 
 #[test]
 fn headless_first_click_after_grabbed_popup_close_hits_new_location() {
-    let hc = HeadlessCompositor::start(HeadlessConfig {
+    let hc = Compositor::start(CompositorConfig {
         width: 640,
         height: 480,
         screenshots: false,
         private_bus: false,
-        ..HeadlessConfig::default()
+        ..CompositorConfig::default()
     })
     .expect("start headless");
 
@@ -1221,12 +1225,12 @@ fn headless_first_click_after_grabbed_popup_close_hits_new_location() {
 
 #[test]
 fn headless_untitled_dialog_title_and_popup_window_info() {
-    let hc = HeadlessCompositor::start(HeadlessConfig {
+    let hc = Compositor::start(CompositorConfig {
         width: 800,
         height: 600,
         screenshots: false,
         private_bus: false,
-        ..HeadlessConfig::default()
+        ..CompositorConfig::default()
     })
     .expect("start headless");
 
@@ -1339,12 +1343,12 @@ fn headless_untitled_dialog_title_and_popup_window_info() {
 
 #[test]
 fn headless_popup_grab_focus_on_window_switch_and_same_serial_nested_grab() {
-    let hc = HeadlessCompositor::start(HeadlessConfig {
+    let hc = Compositor::start(CompositorConfig {
         width: 640,
         height: 480,
         screenshots: false,
         private_bus: false,
-        ..HeadlessConfig::default()
+        ..CompositorConfig::default()
     })
     .expect("start headless");
 
@@ -1465,13 +1469,14 @@ fn headless_popup_grab_focus_on_window_switch_and_same_serial_nested_grab() {
 
 #[test]
 fn headless_shot_cache_invalidates_on_unmap_and_z_order_raise() {
-    let hc = HeadlessCompositor::start(HeadlessConfig {
+    let hc = Compositor::start(CompositorConfig {
         width: 320,
         height: 240,
         screenshots: true,
         screenshot_quality: 80,
         private_bus: false,
         isolate_xdg: true,
+        ..Default::default()
     })
     .expect("start headless");
 
@@ -1559,12 +1564,12 @@ fn headless_shot_cache_invalidates_on_unmap_and_z_order_raise() {
 
 #[test]
 fn headless_decoration_and_state_requests_before_initial_commit() {
-    let hc = HeadlessCompositor::start(HeadlessConfig {
+    let hc = Compositor::start(CompositorConfig {
         width: 640,
         height: 480,
         screenshots: false,
         private_bus: false,
-        ..HeadlessConfig::default()
+        ..CompositorConfig::default()
     })
     .expect("start headless");
 
@@ -1608,12 +1613,12 @@ fn headless_decoration_and_state_requests_before_initial_commit() {
 
 #[test]
 fn headless_popup_reposition_and_nested_constraint_offsets() {
-    let hc = HeadlessCompositor::start(HeadlessConfig {
+    let hc = Compositor::start(CompositorConfig {
         width: 640,
         height: 480,
         screenshots: false,
         private_bus: false,
-        ..HeadlessConfig::default()
+        ..CompositorConfig::default()
     })
     .expect("start headless");
 
@@ -1709,12 +1714,12 @@ fn headless_popup_reposition_and_nested_constraint_offsets() {
 
 #[test]
 fn headless_scroll_large_delta_does_not_overflow() {
-    let hc = HeadlessCompositor::start(HeadlessConfig {
+    let hc = Compositor::start(CompositorConfig {
         width: 640,
         height: 480,
         screenshots: false,
         private_bus: false,
-        ..HeadlessConfig::default()
+        ..CompositorConfig::default()
     })
     .expect("start headless");
 
@@ -1746,12 +1751,12 @@ fn headless_scroll_large_delta_does_not_overflow() {
 
 #[test]
 fn headless_csd_dynamic_resize_and_maximize_reclamps_placement() {
-    let hc = HeadlessCompositor::start(HeadlessConfig {
+    let hc = Compositor::start(CompositorConfig {
         width: 640,
         height: 480,
         screenshots: false,
         private_bus: false,
-        ..HeadlessConfig::default()
+        ..CompositorConfig::default()
     })
     .expect("start headless");
 
@@ -1846,12 +1851,12 @@ fn headless_csd_dynamic_resize_and_maximize_reclamps_placement() {
 
 #[test]
 fn headless_modal_stacking_and_unsync_subsurface_commit() {
-    let hc = HeadlessCompositor::start(HeadlessConfig {
+    let hc = Compositor::start(CompositorConfig {
         width: 640,
         height: 480,
         screenshots: false,
         private_bus: false,
-        ..HeadlessConfig::default()
+        ..CompositorConfig::default()
     })
     .expect("start headless");
 
@@ -1943,12 +1948,12 @@ fn headless_modal_stacking_and_unsync_subsurface_commit() {
 #[test]
 fn headless_configure_child_unsets_hidpi_and_invalid_text_skips_keymap_upload()
 {
-    let hc = HeadlessCompositor::start(HeadlessConfig {
+    let hc = Compositor::start(CompositorConfig {
         width: 320,
         height: 240,
         screenshots: false,
         private_bus: false,
-        ..HeadlessConfig::default()
+        ..CompositorConfig::default()
     })
     .expect("start headless");
 
@@ -1986,12 +1991,12 @@ fn headless_configure_child_unsets_hidpi_and_invalid_text_skips_keymap_upload()
 
 #[test]
 fn headless_activate_window_sends_activated_configure_to_both_windows() {
-    let hc = HeadlessCompositor::start(HeadlessConfig {
+    let hc = Compositor::start(CompositorConfig {
         width: 640,
         height: 480,
         screenshots: false,
         private_bus: false,
-        ..HeadlessConfig::default()
+        ..CompositorConfig::default()
     })
     .expect("start headless");
 
@@ -2057,12 +2062,12 @@ fn headless_activate_window_sends_activated_configure_to_both_windows() {
 
 #[test]
 fn headless_popup_click_advances_timestamp_and_emits_motion() {
-    let hc = HeadlessCompositor::start(HeadlessConfig {
+    let hc = Compositor::start(CompositorConfig {
         width: 640,
         height: 480,
         screenshots: false,
         private_bus: false,
-        ..HeadlessConfig::default()
+        ..CompositorConfig::default()
     })
     .expect("start headless");
 
@@ -2134,12 +2139,12 @@ fn headless_popup_click_advances_timestamp_and_emits_motion() {
 
 #[test]
 fn headless_mapped_subsurfaces_exposed_as_popup_sub_and_removed_on_unmap() {
-    let hc = HeadlessCompositor::start(HeadlessConfig {
+    let hc = Compositor::start(CompositorConfig {
         width: 800,
         height: 600,
         screenshots: false,
         private_bus: false,
-        ..HeadlessConfig::default()
+        ..CompositorConfig::default()
     })
     .expect("start headless");
 
@@ -2305,12 +2310,12 @@ fn headless_mapped_subsurfaces_exposed_as_popup_sub_and_removed_on_unmap() {
 
 #[test]
 fn headless_nested_popup_before_parent_commit_uses_server_state_offset() {
-    let hc = HeadlessCompositor::start(HeadlessConfig {
+    let hc = Compositor::start(CompositorConfig {
         width: 640,
         height: 480,
         screenshots: false,
         private_bus: false,
-        ..HeadlessConfig::default()
+        ..CompositorConfig::default()
     })
     .expect("start headless");
 
@@ -2367,4 +2372,131 @@ fn headless_nested_popup_before_parent_commit_uses_server_state_offset() {
         "nested popup before parent commit must still respect server-state parent offset: nx={nx} nw={nw}"
     );
     drop((p2, p2_xdg, p2_surf, p1, p1_xdg, p1_surf, dlg, main));
+}
+
+#[test]
+fn visible_preview_window_maps_and_renders_to_host_compositor() {
+    let outer = Compositor::start(CompositorConfig {
+        width: 400,
+        height: 300,
+        headless: true,
+        screenshots: true,
+        private_bus: false,
+        ..Default::default()
+    })
+    .expect("start outer host compositor");
+
+    let inner = Compositor::start(CompositorConfig {
+        width: 320,
+        height: 240,
+        headless: false,
+        screenshots: true,
+        private_bus: false,
+        title: "Bombadil — PreviewTest".into(),
+        host_wayland_socket: Some(outer.socket_path()),
+        ..Default::default()
+    })
+    .expect("start inner visible compositor");
+
+    // Outer host compositor should immediately see the mapped preview toplevel.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut found_preview = None;
+    while Instant::now() < deadline {
+        let ws = outer.windows().expect("outer windows");
+        if let Some(w) = ws
+            .into_iter()
+            .find(|w| w.title == "Bombadil — PreviewTest" && w.is_visible())
+        {
+            found_preview = Some(w);
+            break;
+        }
+        outer.wait_for_frame(outer.visual_seq(), Duration::from_millis(20));
+    }
+    let preview_win = found_preview.expect("preview window mapped on host");
+    // Outer compositor configures the first toplevel to its output size (400x300),
+    // and PreviewWindow scales its 320x240 buffer cleanly via wp_viewporter.
+    assert_eq!(preview_win.bounds[2], 400);
+    assert_eq!(preview_win.bounds[3], 300);
+
+    let outer_before = outer
+        .screenshot()
+        .expect("outer screenshot before")
+        .expect("outer blob before");
+
+    // Launch a client inside the inner compositor drawing a solid red frame.
+    let (_conn, mut queue, mut st) = connect_client(&inner.socket_path());
+    let seq_outer_before = outer.visual_seq();
+    let app_win =
+        map_window(&mut queue, &mut st, "RedApp", 200, 150, 0x00FF_0000, None);
+
+    // Wait for the inner frame to be presented to the outer host compositor.
+    assert!(
+        outer.wait_for_frame(seq_outer_before, Duration::from_secs(3)),
+        "outer host compositor did not receive preview frame update"
+    );
+
+    let outer_after = outer
+        .screenshot()
+        .expect("outer screenshot after")
+        .expect("outer blob after");
+    assert_ne!(
+        outer_before.bytes.as_slice(),
+        outer_after.bytes.as_slice(),
+        "outer host screenshot must change after inner app renders"
+    );
+
+    drop(app_win);
+    drop(inner);
+
+    // Dropping the inner compositor should cleanly unmap its preview window.
+    let dl = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < dl {
+        if outer.windows().expect("outer windows").is_empty() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        outer.windows().expect("outer windows").is_empty(),
+        "preview window should disappear when inner compositor drops"
+    );
+}
+
+#[test]
+fn visible_mode_errors_clearly_when_host_socket_unreachable() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let missing = dir.path().join("no-such-wayland-socket");
+    let err = Compositor::start(CompositorConfig {
+        width: 320,
+        height: 240,
+        headless: false,
+        private_bus: false,
+        host_wayland_socket: Some(missing),
+        ..Default::default()
+    })
+    .err()
+    .expect("visible mode with unreachable socket must fail");
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("host Wayland display") || msg.contains("WAYLAND_DISPLAY"),
+        "expected clear Wayland error, got: {msg}"
+    );
+}
+
+#[test]
+fn cli_run_without_headless_errors_clearly_when_wayland_display_unset() {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_bombadil-linux"))
+        .args(["run", "--", "true"])
+        .env_remove("WAYLAND_DISPLAY")
+        .output()
+        .expect("run bombadil-linux");
+    assert!(
+        !out.status.success(),
+        "expected non-zero exit without WAYLAND_DISPLAY"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("WAYLAND_DISPLAY") && stderr.contains("--headless"),
+        "expected clear error mentioning WAYLAND_DISPLAY and --headless, got: {stderr}"
+    );
 }

@@ -76,8 +76,12 @@ use smithay::{
     },
 };
 
-use super::render::{CaptureResult, PixmanCapture};
-use crate::{compositor::Monitor, model::WindowInfo};
+use super::{
+    Monitor,
+    preview::PreviewWindow,
+    render::{CaptureResult, PixmanCapture},
+};
+use crate::model::WindowInfo;
 
 pub(crate) struct ClientState {
     pub(crate) compositor_state: CompositorClientState,
@@ -292,6 +296,15 @@ impl HeadlessState {
         let seq = self.current_visual_seq();
         let res = self.capture.capture(&self.output, &self.space, seq)?;
         Ok((res, seq))
+    }
+
+    pub(crate) fn present_preview(
+        &mut self,
+        preview: &mut PreviewWindow,
+    ) -> Result<()> {
+        let seq = self.current_visual_seq();
+        self.capture
+            .present_preview(&self.output, &self.space, seq, preview)
     }
 
     fn popup_id_for(

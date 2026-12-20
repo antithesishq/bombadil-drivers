@@ -317,8 +317,6 @@ dependencies = [
  "tokio",
  "wayland-client",
  "wayland-protocols",
- "wayland-protocols-misc",
- "wayland-protocols-wlr",
  "zbus",
 ]
 
@@ -1492,7 +1490,6 @@ checksum = "6e9567599ef23e09b8dad6e429e5738d4509dfc46b3b21f32841a304d16b29c8"
 dependencies = [
  "bitflags",
  "wayland-backend",
- "wayland-client",
  "wayland-protocols",
  "wayland-scanner",
  "wayland-server",
@@ -1506,7 +1503,6 @@ checksum = "eb04e52f7836d7c7976c78ca0250d61e33873c34156a2a1fc9474828ec268234"
 dependencies = [
  "bitflags",
  "wayland-backend",
- "wayland-client",
  "wayland-protocols",
  "wayland-scanner",
  "wayland-server",
