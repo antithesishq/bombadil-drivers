@@ -115,6 +115,30 @@ Keep normal startup intact and enable the driver only in a test build. See
 the Rune README for the runtime callback, dependency override, and settling
 contract. Headless execution does not test native OS input or the compositor.
 
+## TypeScript: Effect UI
+
+The [Effect UI driver](https://github.com/antithesishq/bombadil-drivers/tree/main/drivers/effect-ui)
+runs an `effect/ui` app headlessly on `TestHost` and `HtmlPlay`, exposing both
+the rendered element tree and Wire-encoded component Models from
+`@effect/ui-devtools`'s `Inspector`, with no browser or desktop session.
+
+Install Node.js 22.6+ and pnpm, install dependencies, and run the counter
+specification:
+
+```sh
+pnpm --dir drivers/effect-ui install
+"$BOMBADIL" external fuzz \
+  --specification drivers/effect-ui/examples/counter.spec.ts \
+  --parallelism 1 --time-limit-fuzz 5m --time-limit-run 10s \
+  --output-path runs/effect-ui-counter.bin \
+  -- node drivers/effect-ui/examples/counter.ts
+```
+
+The property checks DOM-to-Model consistency and zero `effect/ui` failures, and
+deliberately fails at count four to demonstrate violation, shrinking, and
+replay. See the Effect UI README for action shapes, `TestClock`, and
+redaction details.
+
 ## Dart: Flutter
 
 The [Flutter driver](https://github.com/antithesishq/bombadil-drivers/tree/main/drivers/flutter)
